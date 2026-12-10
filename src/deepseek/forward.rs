@@ -138,6 +138,9 @@ impl<'a> DsModel<'a> {
         // gives a tensor that fits nowhere else to the last GPU. The Engram table is 110 GB (IQ4_NL), so on a card
         // that large (H200, B200) it would take the VRAM the routed experts need, for rows the GPU never reads.
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load_host(g, "per_layer_token_embd.weight")?) } else { None };
+        // A lookup reads one 144-byte row: without MADV_RANDOM its page fault reads a whole readahead window, ~12 MB
+        // a decode token for 96 rows, and those pages push the useful ones out of the page cache.
+        if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
         // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
         // 80% default below that so a smaller card keeps room to stage experts.
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
@@ -216,6 +219,30 @@ impl<'a> DsModel<'a> {
     fn engram_rows(&self, e: usize, pos: usize) -> Vec<f32> {
         let en = self.cfg.engram.as_ref().unwrap();
         let tab = self.engram_tab.unwrap();
+        let ids = self.engram_ids(e, pos);
+        let mut rows = vec![0f32; ids.len() * en.head_dim];
+        for (r, id) in rows.chunks_exact_mut(en.head_dim).zip(ids) { tab.row_into(id, r); }
+        rows
+    }
+
+    /// Ask the kernel now for every table row the Engram layers will read for the tokens `p0..p0 + nt`: the table
+    /// (110 GB in the GSQ-RCO builds) does not stay in the page cache of a 128 GB machine, and a row read at its use
+    /// is one page fault at a time, the SSD at queue depth one. Asked together, the reads queue at once, and the
+    /// later Engram layers' rows come in while the layers before them run.
+    fn engram_prefetch(&self, p0: usize, nt: usize) {
+        if crate::weights::preloaded() { return; }
+        let (Some(en), Some(tab)) = (&self.cfg.engram, self.engram_tab) else { return };
+        let rb = tab.ty.row_bytes(tab.cols as u64);
+        for e in 0..en.layers.len() {
+            for pos in p0..p0 + nt {
+                for id in self.engram_ids(e, pos) { crate::weights::will_need(tab.data[id * rb..].as_ptr() as usize, rb); }
+            }
+        }
+    }
+
+    /// The table row of each (n-gram order, head) column of the token at `pos` (layer slot `e`), column by column.
+    fn engram_ids(&self, e: usize, pos: usize) -> Vec<usize> {
+        let en = self.cfg.engram.as_ref().unwrap();
         let (ng, nh) = (en.ngram, en.heads_per_ngram);
         let ncol = (ng - 1) * nh;
         let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
@@ -231,16 +258,15 @@ impl<'a> DsModel<'a> {
         }
         let mult = &en.multipliers[e * ng..];
         let mut rolling = toks[0].wrapping_mul(mult[0]);
-        let mut rows = vec![0f32; ncol * en.head_dim];
+        let mut ids = Vec::with_capacity(ncol);
         for o in 1..ng {
             rolling ^= toks[o].wrapping_mul(mult[o]);
             for h in 0..nh {
                 let col = (o - 1) * nh + h;
-                let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
-                tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
+                ids.push((rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col]) as usize);
             }
         }
-        rows
+        ids
     }
 
     /// Add the gated Engram value `kv` (`engram_kv` of the token's rows) to the streams `x`.
@@ -698,6 +724,7 @@ impl<'a> DsModel<'a> {
             let eps = self.cfg.eps;
             if let Some(e) = self.cfg.engram_index(il) {
                 let t = std::time::Instant::now();
+                if e == 0 { self.engram_prefetch(p0, nt); }
                 let rs: Vec<Vec<f32>> = (0..nt).map(|i| self.engram_rows(e, p0 + i)).collect();
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
                 let kv = rows(&[kvw], &rs.iter().map(|r| r.as_slice()).collect::<Vec<_>>()).swap_remove(0);
