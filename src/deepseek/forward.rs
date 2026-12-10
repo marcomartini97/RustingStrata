@@ -134,7 +134,10 @@ impl<'a> DsModel<'a> {
                 comp, engram, rope: rope_for(cfg.attn[il]),
             });
         }
-        let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        // Both tables are only read a row at a time on the host (`row_into`): `load` would hand them to `pick`, which
+        // gives a tensor that fits nowhere else to the last GPU. The Engram table is 110 GB (IQ4_NL), so on a card
+        // that large (H200, B200) it would take the VRAM the routed experts need, for rows the GPU never reads.
+        let engram_tab = if cfg.engram.is_some() { Some(Mat::load_host(g, "per_layer_token_embd.weight")?) } else { None };
         // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
         // 80% default below that so a smaller card keeps room to stage experts.
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
@@ -145,7 +148,7 @@ impl<'a> DsModel<'a> {
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
             .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
-            tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
+            tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             cpu_share: std::cell::Cell::new(0.5), gkv, card,
         };
