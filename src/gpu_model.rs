@@ -1527,7 +1527,10 @@ impl<'a> GpuModel<'a> {
         if auto.is_some() && arena_bytes <= pf_slab_rest + (64 << 20) {
             crate::say!("--chunk dynamic: the {} MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk", arena_bytes >> 20);
         }
-        let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
+        // The anonymous GGUF arena is already a host copy of every expert.
+        // With it, lending slots to the prompt needs no download or parking buffer.
+        let direct = qwen_arena && !m.w.g.anon_spans().is_empty();
+        let want = if direct { 0 } else { prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest) };
         let ram = crate::memory::available_ram().unwrap_or(0) as usize;
         let share = (crate::memory::total_ram().unwrap_or(0) / 4) as usize;
         let evict = want.min(ram.saturating_sub(2 << 30)).min(share);
@@ -1538,7 +1541,7 @@ impl<'a> GpuModel<'a> {
             match gpu.zeros::<u8>(arena_bytes) {
                 Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
-                        c.uncap();
+                        if !direct { c.uncap(); }
                         if evict > 0 && evict < want {
                             crate::say!("--chunk dynamic: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
                         }
@@ -1551,7 +1554,8 @@ impl<'a> GpuModel<'a> {
                             }
                             crate::say!("--chunk dynamic: arena {} MB of VRAM (expert pool {} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
                                 a.len() >> 20, c.slot_bytes_total() >> 20, held >> 20,
-                                if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
+                                if direct { "restore experts from the model arena".to_string() }
+                                else if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
                                 else { "no room to grow the buffer, so no host cache".to_string() },
                                 (&*gpu).mem_info()?.0 >> 20);
                             arena_cache = Some(c);
@@ -2412,7 +2416,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.fit_below(&*q.gpu, limit) {
+                let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, limit) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -2445,7 +2449,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.fit_below(&*q.gpu, end.saturating_sub(want as u64) & !15) {
+                            let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, end.saturating_sub(want as u64) & !15) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };

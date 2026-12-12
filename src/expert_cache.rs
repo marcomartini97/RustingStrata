@@ -161,7 +161,8 @@ pub struct ExpertCache {
     pub swaps: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
-    arena: bool,
+    /// End of the original slot allocation, independent of subsequent view lengths.
+    arena_end: Option<u64>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -346,10 +347,11 @@ impl ExpertCache {
         }
         let prompt = vec![0.0; counts.len()];
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped };
+            arena_end: None };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
+        if arena.is_some() { cache.arena_end = Some(cache.pools_end()); }
         Ok(cache)
     }
 
@@ -388,7 +390,7 @@ impl ExpertCache {
     /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
-        if self.mapped || self.arena { return Ok(false); }
+        if self.mapped || self.arena_end.is_some() { return Ok(false); }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
@@ -407,7 +409,7 @@ impl ExpertCache {
     pub fn full(&self) -> (usize, usize) { self.full }
 
     pub fn keep_evicted(&mut self, gpu: &dyn Backend, bytes: usize) -> bool {
-        debug_assert!(self.arena && !self.mapped, "a host cache belongs to the pools of one arena");
+        debug_assert!(self.arena_end.is_some() && !self.mapped, "a host cache belongs to the pools of one arena");
         if self.evict.is_some() {
             crate::say!("prefill host cache: already reserved; the second request for {bytes} MB is ignored");
             return false;
@@ -431,9 +433,54 @@ impl ExpertCache {
         self.pools.first().map_or(0, |p| p.buf.addr() + self.pools.iter().map(|q| q.buf.len()).sum::<usize>() as u64)
     }
 
-    pub(crate) fn fit_below(&mut self, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+    /// When weights are in the host arena, lending slots to prefill just shortens
+    /// pool views. Return the slots directly to hot experts on the way back. Every
+    /// pool keeps its original base and may reach at most the next pool's base.
+    fn fit_from_model(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
+        let end = self.arena_end.expect("fit_from_model requires an arena");
+        let n = self.n_expert;
+        let mut dirty = vec![false; self.layers.len()];
+        for p in 0..self.pools.len() {
+            let bound = self.pools.get(p + 1).map_or(end, |q| q.buf.addr()).min(limit);
+            let pool = &mut self.pools[p];
+            let stride = pool.slot_bytes;
+            let slots = bound.saturating_sub(pool.buf.addr()) as usize / stride;
+            let old = pool.owner.len();
+            if old == slots { continue; }
+            pool.buf.set_view_len(slots * stride);
+            if slots < old {
+                for (il, e) in pool.owner.drain(slots..) {
+                    self.layers[il].as_mut().unwrap().table[e] = -1;
+                    dirty[il] = true;
+                }
+                continue;
+            }
+            let mut ids: Vec<_> = (0..self.layers.len() * n)
+                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0))
+                .collect();
+            let hot = |i: usize| if self.profile.is_some() { self.prompt[i] + self.counts[i] } else { 0.0 };
+            smallest(&mut ids, slots - old, |&a, &b| hot(b).total_cmp(&hot(a)));
+            debug_assert_eq!(ids.len(), slots - old);
+            for i in ids {
+                let (il, e) = (i / n, i % n);
+                let slot = self.pools[p].owner.len();
+                if let Err(err) = self.place(m, gpu, il, e, slot, false, Pages::Cold) {
+                    self.pools[p].buf.set_view_len(slot * stride);
+                    self.sync_dirty(gpu, &dirty)?;
+                    return Err(err);
+                }
+                self.pools[p].owner.push((il, e));
+                dirty[il] = true;
+            }
+        }
+        self.sync_dirty(gpu, &dirty)?;
+        Ok((self.pools_end(), dirty.contains(&true)))
+    }
+
+    pub(crate) fn fit_below(&mut self, m: &Model, gpu: &dyn Backend, limit: u64) -> anyhow::Result<(u64, bool)> {
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
-        anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
+        anyhow::ensure!(self.arena_end.is_some(), "fit_below moves the pools of one arena, not separately allocated ones");
+        if self.evict.is_none() { return self.fit_from_model(m, gpu, limit); }
         let Some(base) = self.pools.first().map(|p| p.buf.addr()) else { return Ok((limit, false)) };
         let mut changed = false;
         let (mut out, mut back) = (0, 0);
@@ -915,6 +962,39 @@ mod tests {
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
     }
 
+    #[test]
+    fn model_arena_lends_slots_without_an_eviction_cache() -> anyhow::Result<()> {
+        let p = std::env::temp_dir().join(format!("strata-{}-slot-loan.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&p);
+        let g = crate::gguf::Gguf::open(&p)?;
+        let m = Model::load(&g)?;
+        let gpu = StubPin::new(|_| Ok(false), vec![]);
+        let a = gpu.alloc(128 << 20)?;
+        let mut c = ExpertCache::new_in(&m, &gpu, 0, 0, 0..m.cfg.n_layer, Some((&a, a.len())))?;
+        let end = c.pools_end();
+        assert!(c.fully_resident() && end > a.addr());
+        for bytes in [0, (end - a.addr()) / 2, 1, end - a.addr() - 1, a.len() as u64] {
+            let limit = a.addr() + bytes;
+            c.fit_below(&m, &gpu, limit)?;
+            assert!(c.pools_end() <= limit.min(end));
+            assert!(c.evict.is_none());
+            for (il, lx) in c.layers.iter().enumerate() {
+                let Some(l) = lx else { continue };
+                let pool = &c.pools[l.pool];
+                assert_eq!(pool.buf.len(), pool.owner.len() * pool.slot_bytes);
+                for (e, &slot) in l.table.iter().enumerate() {
+                    if slot >= 0 { assert_eq!(pool.owner[slot as usize], (il, e)); }
+                }
+            }
+        }
+        assert!(c.fully_resident());
+        assert_eq!(c.pools_end(), end);
+        drop(m);
+        drop(g);
+        std::fs::remove_file(p)?;
+        Ok(())
+    }
+
     /// Every way `map_experts` gives up ends in the pools and not in a half-registered file: no host mapping, a
     /// register error, a register that fails partway, and a model that does not fit in RAM. A success returns the
     /// tensors' device addresses. The switch and the fit answer are parameters, so no process-wide state moves here.
@@ -1022,7 +1102,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena_end: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1056,7 +1136,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena_end: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
