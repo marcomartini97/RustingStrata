@@ -175,13 +175,14 @@ fn profile_at_depth() -> anyhow::Result<()> {
         let select = |count, masked| g.qsa_select(query.addr(), pool.addr(), score.addr(), if masked { 0 } else { list.addr() },
             if masked { mask.addr() } else { 0 }, step.addr(), 0, count, nbs, TOP, if masked { 0 } else { STRIDE }, if masked { mw } else { 0 }, 0);
         let decode_time = measure(&|| select(1, false))?;
+        let decode_score = measure(&|| gpu.qsa_score_launch(false, query.addr(), pool.addr(), score.addr(), step.addr(), rows - 1, 1, nbs, TOP))?;
         let index = measure(&|| select(rows, false))?;
         let gather = measure(&|| g.attn_prefill_gather(q.addr(), kc.addr(), vc.addr(), gate.addr(), out.addr(), step.addr(), rows, NH, NKV,
                                                       HD, 0.0625, list.addr(), STRIDE))?;
         select(rows, true)?;
         let sweep = measure(&|| g.attn_prefill_m(q.addr(), kc.addr(), vc.addr(), gate.addr(), out.addr(), step.addr(), rows, NH, NKV,
                                                 HD, 0.0625, mask.addr(), mw, 0, 0))?;
-        eprintln!("depth {depth:6}: decode index {decode_time:8.1} us, {rows} queries: score {score_time:8.1} us, index {index:8.1} us, gather {gather:8.1} us, sweep {sweep:8.1} us");
+        eprintln!("depth {depth:6}: decode index {decode_time:8.1} us (score {decode_score:6.1} us), {rows} queries: score {score_time:8.1} us, index {index:8.1} us, gather {gather:8.1} us, sweep {sweep:8.1} us");
     }
     Ok(())
 }
@@ -308,6 +309,46 @@ fn hc_read_fused_matches_kernels() -> anyhow::Result<()> {
             eprintln!("nt {nt} pre {pre}: inj {e_inj:.2e}, h {e_h:.2e}, hq {e_hq:.2e} ({flips} of {} int8 differ)", nt * n);
             assert!(e_inj < 1e-5 && e_h < 2e-3 && e_hq < 2e-2, "fused hyper-connection read drifted");
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "RTX Turing"]
+fn hc_read_fused_timing() -> anyhow::Result<()> {
+    use crate::backend::HcFused;
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    let (n, hc, rank) = (2048usize, 4usize, 256usize);
+    let d = hc * n;
+    // 80 layers' worth of distinct matrices, as decode reads them (no L2 reuse between calls).
+    let mats: Vec<_> = (0..80u32).map(|i| Ok((q8_0(g, rank, d, 7 + i)?, q8_0(g, hc, d, 1000 + i)?, q8_0(g, d, rank, 2000 + i)?))).collect::<anyhow::Result<_>>()?;
+    let norm = floats(g, &vec![1.0; d])?;
+    for nt in [1usize, 2] {
+        let (r, out, inj) = (floats(g, &random(nt * d, 3))?, floats(g, &random(nt * n, 5))?, floats(g, &random(nt * hc, 9))?);
+        let (xn, lo, hg, h) = (g.zeros::<f32>(nt * d)?, g.zeros::<f32>(nt * rank)?, g.zeros::<f32>(nt * d)?, g.zeros::<f32>(nt * n)?);
+        let (hq, xq, part, cnt) = (g.zeros::<u8>(nt * n * 9 / 8)?, g.zeros::<u8>(nt * d * 9 / 8)?, g.zeros::<f32>(nt * 8 * (rank + hc))?, g.zeros::<u32>(nt)?);
+        let time = |f: &dyn Fn(usize) -> anyhow::Result<()>| -> anyhow::Result<f64> {
+            for i in 0..80 { f(i)?; }
+            g.sync()?;
+            let t = std::time::Instant::now();
+            for _ in 0..5 { for i in 0..80 { f(i)?; } }
+            g.sync()?;
+            Ok(t.elapsed().as_secs_f64() * 1e6 / 400.0)
+        };
+        let fused = time(&|i| {
+            let (down, inject, up) = &mats[i];
+            let f = HcFused { r: r.addr(), pre: Some((out.addr(), false)), cnt: cnt.addr(), norm: norm.addr(), xn: xn.addr(), xq: xq.addr(), part: part.addr(),
+                down, inject, up, inj: inj.addr(), h: h.addr(), hq: hq.addr(), n, hc, nt, eps: 1e-6 };
+            g.hc_read_fused(&f).map(|_| ())
+        })?;
+        let wn = time(&|_| g.hc_write_norm(r.addr(), out.addr(), inj.addr(), norm.addr(), xn.addr(), n, hc, nt, false, 1e-6, cnt.addr()))?;
+        let down_old = time(&|i| g.gemvq2(&mats[i].0, &mats[i].1, xn.addr(), d, 0, lo.addr(), inj.addr(), nt))?;
+        let silu = time(&|_| g.hc_silu(lo.addr(), 0.25, nt * rank))?;
+        let up_old = time(&|i| if nt == 1 { g.gemv(&mats[i].2, lo.addr(), hg.addr()) } else { g.gemvn(&mats[i].2, lo.addr(), rank, hg.addr(), d, nt) })?;
+        let mix = time(&|_| g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, nt, hq.addr()))?;
+        eprintln!("nt {nt}: fused {fused:.1} us | separate: write_norm {wn:.1} + down/inject {down_old:.1} + silu {silu:.1} + up {up_old:.1} + mix {mix:.1} = {:.1} us",
+                  wn + down_old + silu + up_old + mix);
     }
     Ok(())
 }
