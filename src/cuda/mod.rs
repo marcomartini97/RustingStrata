@@ -178,6 +178,8 @@ pub struct Gpu {
     turing: bool,
     /// RTX Turing QSA kernels available and enabled. Evaluated once, outside graph capture.
     qsa_tc: bool,
+    /// Dense Qwen4 projections use a fixed workspace on the main stream only.
+    dense_tc: std::sync::OnceLock<Option<dense_turing::Dense>>,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -424,7 +426,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
-        concat!(include_str!("kernels.cu"), "\n", include_str!("qsa_turing.cu")),
+        concat!(include_str!("kernels.cu"), "\n", include_str!("qsa_turing.cu"), "\n", include_str!("dense_turing.cu")),
     )
 }
 
@@ -779,6 +781,8 @@ fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
 
+mod dense_turing;
+
 /// The UUID of every CUDA device in CUDA's order, the order `Gpu::new` counts in: `None` for a device the driver
 /// gives none for, empty when CUDA does not load. No context is created. NVIDIA's Vulkan driver reports the same 16
 /// bytes as `deviceUUID` (NVIDIA's simpleVulkan sample picks its CUDA device by comparing the two), so `Vk::new`
@@ -825,8 +829,8 @@ impl Gpu {
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
-        let qsa_tc = (maj, min) == (7, 5) && !mma_fma && !llama_numerics()
-            && !std::env::var("STRATA_QSA_TC").is_ok_and(|v| v == "0");
+        let rtx_turing = (maj, min) == (7, 5) && !mma_fma && !llama_numerics();
+        let qsa_tc = rtx_turing && !std::env::var("STRATA_QSA_TC").is_ok_and(|v| v == "0");
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -838,6 +842,9 @@ impl Gpu {
         names.extend(["minicpm5_moe_route", "minicpm5_router_topk", "minicpm5_sigmoid_mul"].map(String::from));
         if qsa_tc {
             names.extend(["qsa_score_tc", "qsa_select_list", "attn_gather_tc"].map(String::from));
+        }
+        if rtx_turing {
+            names.extend(dense_turing::TYPES.map(|ty| kname("expand_half", ty)));
         }
         for n in names {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
@@ -876,7 +883,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, qsa_tc, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, qsa_tc, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1541,6 +1548,7 @@ impl Backend for Gpu {
             int8_mma: self.int8_mma,
             turing: self.turing,
             qsa_tc: self.qsa_tc,
+            dense_tc: Default::default(),
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -1934,7 +1942,15 @@ impl Backend for Gpu {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
 
+    fn prepare_qwen4_prefill(&self) {
+        self.dense_tc.get_or_init(|| dense_turing::Dense::prepare(self));
+    }
+
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if let Some(Some(dense)) = self.dense_tc.get()
+            && dense.supports(self, w, n, x, x_stride, y_stride, act) {
+            return dense.run(self, w, n, x, x_stride, y, y_stride, act);
+        }
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 

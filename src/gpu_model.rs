@@ -1016,6 +1016,9 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        if c.arch == "qwen4exp" && chunk >= 256 && c.idx_top_k > 0 {
+            gpu.prepare_qwen4_prefill();
+        }
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);

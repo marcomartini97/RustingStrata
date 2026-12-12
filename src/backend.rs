@@ -358,6 +358,8 @@ pub trait Backend: Send {
     /// Whether `gemm` and `gemm_dense` run on int8 tensor cores for `ty` (the alternative is f16 products), so tests
     /// and callers build their reference the way this backend will.
     fn int8_gemm(&self, ty: GgmlType) -> bool;
+    /// Reserve optional dense projection workspace before sizing the expert cache.
+    fn prepare_qwen4_prefill(&self) {}
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }

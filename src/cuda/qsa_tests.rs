@@ -185,3 +185,54 @@ fn profile_at_depth() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "RTX Turing with cuBLAS"]
+fn dense_projections_match_fused() -> anyhow::Result<()> {
+    use crate::backend::{GEMM_BM, GpuTensor};
+    use crate::quant::GgmlType::*;
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    g.prepare_qwen4_prefill();
+    let dense = gpu.dense_tc.get().unwrap().as_ref().expect("cuBLAS prefill enabled");
+    // Padded input/output strides and a second, partial, input panel.
+    let (n, rows, cols) = (2079usize, 2048usize, 4096usize);
+    let (xs, ys) = (cols + 16, rows + 8);
+    let x = floats(g, &random(n * xs, 913))?;
+    let out = g.zeros::<f32>(n * ys)?;
+    let reference = g.zeros::<f32>(n * ys)?;
+    for ty in super::dense_turing::TYPES {
+        let bytes = ty.block_bytes();
+        let mut state = 0xcafeu32;
+        let mut data = vec![0u8; rows * cols / ty.block_elems() * bytes];
+        for b in data.chunks_exact_mut(bytes) {
+            for v in b.iter_mut() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (state >> 24) as u8;
+            }
+            // Small, exactly representable scales (2^-12).
+            let d = 0x0c00u16.to_le_bytes();
+            let at = if ty == Q6K { bytes - 2 } else { 0 };
+            b[at..at + 2].copy_from_slice(&d);
+            if matches!(ty, Q4K | Q5K) { b[2..4].copy_from_slice(&d); }
+        }
+        let weights = g.zeros::<u8>(data.len())?;
+        g.put(&data, &weights, 0)?;
+        let w = GpuTensor::new(ty, rows, cols, weights);
+        assert!(dense.supports(&gpu, &w, n, x.addr(), xs, ys, 0));
+        assert!(!dense.supports(&gpu, &w, n, x.addr(), xs, ys, 1));
+        assert!(!dense.supports(&gpu, &w, 1, x.addr(), xs, ys, 0));
+        g.gemm_dense(&w, n, x.addr(), xs, out.addr(), ys, 0)?;
+        gpu.gemm_raw(ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x.addr(), xs, n, 0, reference.addr(), ys, 0, 1.0)?;
+        let a = g.get::<f32>(&out, 0, n * ys)?;
+        let b = g.get::<f32>(&reference, 0, n * ys)?;
+        let mut max_err = 0.0f32;
+        for (&v, &r) in a.iter().zip(&b) {
+            assert!(v.is_finite() && r.is_finite());
+            max_err = max_err.max((v - r).abs() / (1.0 + r.abs()));
+        }
+        eprintln!("{} projection, max scaled error {max_err:e}", ty.name());
+        assert!(max_err < 5e-4);
+    }
+    Ok(())
+}
