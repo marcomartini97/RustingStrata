@@ -139,6 +139,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 
 For [Qwen4-35B-A3B UD-IQ1_S on a four-core Intel CPU](docs/MODELS.md#qwen4-35b-a3b-ud-iq1_s-on-cpu),
 run `./run-qwen4.sh` from the checkout. It looks for the two shards in `../llama-cpp/models/`.
+[LFM3-VL-2B](docs/MODELS.md#lfm3-vl-2b-on-cpu), with image input, runs the same way with `./run-lfm.sh`.
 
 ## Docs
 

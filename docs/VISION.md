@@ -12,6 +12,7 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |
+| LFM3-VL (`lfm3vl`) | `LFM3-VL-2B` Q4_K_M with `mmproj-LFM3-VL-F16.gguf`, CPU only |
 
 The target is the whole Qwen family: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
 
@@ -95,6 +96,11 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
   A 1920x1080 screenshot is not scaled down; it takes about 2000 tokens. `STRATA_IMAGE_MIN_TOKENS` and
   `STRATA_IMAGE_MAX_TOKENS` change the range: more tokens show small text better but cost prefill time and context.
 - A Gemma 4 image takes at least 40 tokens: a 64x64 image grows to 336x336.
+- An LFM3-VL image takes one token per 32x32 pixels, from 64 tokens up to the file's limit of 16,384. That limit
+  would mean minutes per photo on a laptop CPU: `run-lfm.sh` sets `STRATA_IMAGE_MAX_TOKENS=1024`. The image is
+  resized bicubic, as LiquidAI's processor does.
+- The LFM3-VL tower runs on the CPU. Its matrices are quantized to Q8_0 at the first image (about 190 MiB, kept
+  for the process) and use the packed AVX2 int8 kernels of the text model.
 
 ## Not working or planned
 
@@ -107,4 +113,5 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 | Variable | Meaning |
 |---|---|
 | `STRATA_VISION_CPU=1` | Keep the whole image encoder on the CPU. |
+| `STRATA_VISION_F16=1` | LFM3-VL: use the file's F16 matrices instead of the Q8_0 copies. About 1.6 times slower. |
 | `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` | Turn the address check off, for a trusted local setup. |

@@ -235,6 +235,10 @@ pub enum Template {
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
     // Clients send results in call order, so add ids to Msg only if one does not.
     Qwen4 { effort: Option<&'static str> },
+    /// LFM3: a `<|startoftext|>` BOS, the tools as JSON lines in the system turn, `<think>` without newlines, one
+    /// `tool` turn per result and Qwen3.6's `<function=name>` calls.
+    // ponytail: consecutive results of one tool_call_id print as separate turns (Msg keeps no ids).
+    Lfm3,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -346,6 +350,56 @@ fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool,
             }
             "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content),
             _ => {}
+        }
+    }
+    if generate { s += if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" }; }
+    s
+}
+
+/// A tool-call argument as LFM3's `render_value` prints it: strings raw, everything else as JSON.
+fn lfm3_value(v: &Json) -> String { v.as_str().map_or_else(|| v.dump(), String::from) }
+
+fn render_lfm3(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
+    let mut s = String::from("<|startoftext|>"); // Chat tokenization uses encode(), which does not add BOS.
+    let (first, rest) = match msgs.split_first() {
+        Some((m, rest)) if m.role == "system" => (m.content.as_str(), rest),
+        _ => ("", msgs),
+    };
+    let mut sys = first.to_string();
+    if !tools.is_empty() {
+        let defs: Vec<String> = tools.iter().map(|t| match t.get("function") { Json::Null => t.dump(), f => f.dump() }).collect();
+        if !sys.is_empty() { sys += "\n\n"; }
+        sys += &format!("<tools>\n{}\n</tools>", defs.join("\n"));
+    }
+    if !sys.is_empty() { s += &format!("<|im_start|>system\n{sys}<|im_end|>\n"); }
+    let last_user = rest.iter().rposition(|m| m.role == "user");
+    for (i, m) in rest.iter().enumerate() {
+        match m.role.as_str() {
+            "assistant" => {
+                s += "<|im_start|>assistant\n";
+                let keep = preserve || last_user.is_none_or(|u| i > u);
+                let mut c = m.content.clone();
+                if keep {
+                    if let Some(r) = &m.reasoning { s += &format!("<think>{r}</think>"); }
+                    else if !c.contains("</think>") { s += "<think></think>"; }
+                } else {
+                    if c.contains("</think>") { c = c.rsplit("</think>").next().unwrap().trim().to_string(); }
+                    c.insert_str(0, "<think></think>");
+                }
+                s += &c;
+                for (k, call) in m.calls.iter().enumerate() {
+                    if k > 0 { s += "\n\n"; }
+                    s += &format!("<tool_call>\n<function={}>\n", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o { s += &format!("<parameter={k}>\n{}\n</parameter>\n", lfm3_value(v)); }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" if m.content.contains("<tool_response>") => s += &format!("<|im_start|>tool\n{}<|im_end|>\n", m.content),
+            "tool" => s += &format!("<|im_start|>tool\n<tool_response>\n{}\n</tool_response><|im_end|>\n", m.content),
+            role => s += &format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content),
         }
     }
     if generate { s += if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" }; }
@@ -682,6 +736,7 @@ impl Template {
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
             Some(s) if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") => Template::Qwen4 { effort: None },
+            Some(s) if s.contains("<additional_tools>") && s.contains("<|im_start|>") && s.contains("<function=") => Template::Lfm3,
             Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
@@ -704,6 +759,7 @@ impl Template {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
+            Template::Lfm3 => s += &render_lfm3(msgs, tools, think, preserve, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -1424,6 +1480,28 @@ mod qwen4_tests {
         a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
         let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
         assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
+    }
+
+    /// Expected strings follow the LFM3-VL-2B GGUF's Jinja template by hand.
+    #[test]
+    fn lfm3_template() {
+        let t = Template::Lfm3;
+        let mut a = Msg::new("assistant", "Hello.");
+        a.reasoning = Some("greet".into());
+        let m = [Msg::new("system", "S"), Msg::new("user", "Hi"), a.clone(), Msg::new("user", "Again")];
+        // An earlier reply loses its reasoning, the generation prompt opens a think block.
+        assert_eq!(t.render(&m, &[], true, false, true), "<|startoftext|><|im_start|>system\nS<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>");
+        assert_eq!(t.render(&m[..3], &[], false, false, false), "<|startoftext|><|im_start|>system\nS<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n");
+        assert!(t.render(&m[1..2], &[], false, false, true).ends_with("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+
+        let tool: Json = serde_json::from_str(r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather.","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#).unwrap();
+        let tool = tool_def(&tool).unwrap();
+        let mut a = Msg::new("assistant", "");
+        a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
+        let m = [Msg::new("user", "Weather?"), a, Msg::new("tool", "Sunny")];
+        assert_eq!(t.render(&m, &[tool], true, false, true), "<|startoftext|><|im_start|>system\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}\n</tools><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\nSunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>");
+        let src = "{%- macro render_tool_response(c) -%}<additional_tools>{%- endmacro -%}<|im_start|><tool_call>\n<function=";
+        assert_eq!(Template::detect(Some(src)), Template::Lfm3);
     }
 
     #[test]

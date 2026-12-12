@@ -1,4 +1,4 @@
-//! Optional resident copies of the hot Qwen4 projections in the eight-row CPU layout.
+//! Optional resident copies of the hot Qwen4 and LFM3 projections in the eight-row CPU layout.
 //! The file mapping stays intact. The OS can reclaim the original pages as they go cold.
 use super::{avx2, GgmlType, Q8K, Q8_X8_BLOCK, Tensor, X8_BLOCK};
 use crate::weights::Weights;
@@ -39,6 +39,9 @@ impl Cache {
                 "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "ssm_beta.weight", "ssm_alpha.weight",
                 "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
                 "hc_attn_down.weight", "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight",
+                // LFM3 is dense: its short convolutions and FFNs are most of the bytes a token reads.
+                "shortconv.in_proj.weight", "shortconv.out_proj.weight",
+                "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
             ] {
                 if let Ok(t) = w.layer(il, name) { add(t); }
             }
@@ -62,7 +65,7 @@ pub(crate) struct Matrix {
 }
 
 impl Matrix {
-    fn pack(t: Tensor, budget: usize) -> Option<Self> {
+    pub(crate) fn pack(t: Tensor, budget: usize) -> Option<Self> {
         if t.cols == 0 || t.rows == 0 || t.rows % 8 != 0 || t.cols % 256 != 0 { return None; }
         let (tile, pack) = match t.ty {
             GgmlType::Q4K => (t.cols / 256 * X8_BLOCK, avx2::repack_q4k_x8 as fn(&[u8], usize, &mut [u8])),
