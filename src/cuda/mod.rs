@@ -176,6 +176,8 @@ pub struct Gpu {
     pub int8_mma: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
     turing: bool,
+    /// RTX Turing QSA kernels available and enabled. Evaluated once, outside graph capture.
+    qsa_tc: bool,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -422,7 +424,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
-        include_str!("kernels.cu"),
+        concat!(include_str!("kernels.cu"), "\n", include_str!("qsa_turing.cu")),
     )
 }
 
@@ -707,16 +709,15 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
-/// `STRATA_QSA_SCORE=old`: prefill chunks score with the per-8-rows `qsa_score` instead of `qsa_score_s` (A/B; the
-/// scores are the same bits either way).
+/// `STRATA_QSA_SCORE=old` forces the original FP32 scoring kernel for comparisons.
 static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
 /// `STRATA_QSA_SCORE_ROWS`: query rows a `qsa_score_s` CTA scores per key read, a multiple of 8 from 8 to 24 (the rows'
 /// queries sit in the 48 KiB of shared memory every CUDA device gives a block without opt-in, 2 KiB a row). Default 16.
 static QSA_SCORE_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     std::env::var("STRATA_QSA_SCORE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |r| (r / 8 * 8).clamp(8, 24))
 });
-/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks): on the first 64 rows of each chunk, run `qsa_score` and `qsa_score_s`
-/// and print how many scores differ in any bit (expected 0) and how many rows pick a different top-k block set.
+/// `STRATA_QSA_SCORE_CHECK=1` compares the fast prefill kernel with FP32 on the first 64 rows
+/// of each chunk. On RTX Turing, close scores can exchange places due to tensor core rounding.
 static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
@@ -824,6 +825,8 @@ impl Gpu {
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
+        let qsa_tc = (maj, min) == (7, 5) && !mma_fma && !llama_numerics()
+            && !std::env::var("STRATA_QSA_TC").is_ok_and(|v| v == "0");
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -831,7 +834,12 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        let mut names = kernel_names_with(i8_gemm, dp4a_gemm);
+        names.extend(["minicpm5_moe_route", "minicpm5_router_topk", "minicpm5_sigmoid_mul"].map(String::from));
+        if qsa_tc {
+            names.extend(["qsa_score_tc", "qsa_select_list", "attn_gather_tc"].map(String::from));
+        }
+        for n in names {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -868,7 +876,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, qsa_tc, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1432,11 +1440,15 @@ impl Gpu {
     }
 
     fn qsa_score_launch(&self, s: bool, q: u64, pool: u64, score: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
-        if s {
+        if s && self.qsa_tc {
+            launch!(self, "qsa_score_tc", cfg((nbs.div_ceil(64) as u32, rows.div_ceil(16) as u32), 128, 0),
+                    q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else if s {
             let r = *QSA_SCORE_ROWS;
             launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(r) as u32), 256, (r * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, r as i32);
         } else {
-            launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+            let blocks = if self.qsa_tc { 512 } else { 64 };
+            launch!(self, "qsa_score", cfg((blocks, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         }
         Ok(())
     }
@@ -1528,6 +1540,7 @@ impl Backend for Gpu {
             kv_v_mode: self.kv_v_mode,
             int8_mma: self.int8_mma,
             turing: self.turing,
+            qsa_tc: self.qsa_tc,
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -2387,6 +2400,11 @@ impl Backend for Gpu {
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
         anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) && attn_prefill_gather_fits(nh, nkv, hd),
                         "unsupported QSA gather layout (heads {nh}/{nkv}, width {hd}, KV mode {})", self.kv_mode);
+        if self.qsa_tc && hd == 256 && nh == 8 * nkv {
+            launch!(self, "attn_gather_tc", cfg((t as u32, nkv as u32), 32, 0),
+                    q, kc, vc, qg, out, step, nh as i32, nkv as i32, scale, sel, sst as i32);
+            return Ok(());
+        }
         let smem = attn_prefill_gather_smem(nh / nkv, hd) as u32;
         launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
@@ -2478,10 +2496,15 @@ impl Backend for Gpu {
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
         if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.qsa_score_check(q, pool, score, step, rows, nbs, top)?; }
-        // Decode and verify steps (a few rows) keep qsa_score; both kernels give the same bits.
+        // A single query has too little reuse for the tiled score kernel.
         self.qsa_score_launch(!*QSA_SCORE_OLD && rows >= 16, q, pool, score, step, r0, rows, nbs, top)?;
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        if self.qsa_tc && mw == 0 && win == 0 && sst > 0 && top > 0 && nbs <= 65536 {
+            launch!(self, "qsa_select_list", cfg((rows as u32, 1), 1024, 0),
+                    score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        }
         Ok(())
     }
 

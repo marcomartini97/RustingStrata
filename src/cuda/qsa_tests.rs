@@ -38,7 +38,7 @@ fn kv(n: usize, seed: u32, mode: u32) -> Vec<f32> {
 fn gather_matches_causal_reference() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let g: &dyn Backend = &gpu;
-    for (pos, t) in [(2046usize, 9usize), (4093, 5)] {
+    for (pos, t) in [(0usize, 3usize), (2046, 9), (4093, 5)] {
         let q = random(t * NH * HD, 17);
         let gate = random(2 * q.len(), 23);
         let nq = floats(g, &q)?;
@@ -101,24 +101,32 @@ fn gather_matches_causal_reference() -> anyhow::Result<()> {
 fn selection_matches_sorted_scores() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let g: &dyn Backend = &gpu;
-    let (nbs, rows) = (65536usize, 17usize);
+    let (nbs, rows) = (65536usize, 64usize);
     let pool = floats(g, &random(nbs * 128, 19))?;
     let score = g.zeros::<f32>(rows * nbs)?;
     let list = g.zeros::<i32>(rows * STRIDE)?;
     let step = g.zeros::<i32>(2)?;
-    for (pos, count, ties) in [(2046usize, rows, false), (262144 - rows, rows, false), (262144 - rows, rows, true), (262143, 1, false)] {
+    for (pos, count, ties, offset) in [(2046usize, 17usize, false, 64usize), (262144 - rows, rows, false, 128),
+                                        (262144 - 3, 3, true, 0), (262143, 1, false, 0)] {
         let queries = if ties { vec![0.0; count * 512] } else { random(count * 512, 97) };
         let q = floats(g, &queries)?;
-        g.put(&[pos as i32], &step, 0)?;
-        g.qsa_select(q.addr(), pool.addr(), score.addr(), list.addr(), 0, step.addr(), 0, count, nbs, TOP, STRIDE, 0, 0)?;
+        g.put(&[(pos - offset) as i32], &step, 0)?;
+        g.qsa_select(q.addr(), pool.addr(), score.addr(), list.addr(), 0, step.addr(), offset, count, nbs, TOP, STRIDE, 0, 0)?;
         let scores = g.get::<f32>(&score, 0, count * nbs)?;
         let got = g.get::<i32>(&list, 0, count * STRIDE)?;
+        gpu.qsa_score_launch(false, q.addr(), pool.addr(), score.addr(), step.addr(), offset, count, nbs, TOP)?;
+        let reference = g.get::<f32>(&score, 0, count * nbs)?;
+        let mut max_err = 0.0f32;
         for r in 0..count {
             let nb = (pos + r + 1) / 4;
             let s = &got[r * STRIDE..][..STRIDE];
             if nb <= TOP { assert_eq!(s[0], -1); continue; }
+            for i in r * nbs..r * nbs + nb {
+                assert!(scores[i].is_finite());
+                max_err = max_err.max((scores[i] - reference[i]).abs());
+            }
             let mut ids: Vec<_> = (0..nb).collect();
-            ids.sort_by_key(|&i| std::cmp::Reverse(scores[r * nbs + i].to_bits()));
+            ids.select_nth_unstable_by_key(TOP, |&i| (std::cmp::Reverse(scores[r * nbs + i].to_bits()), i));
             ids.truncate(TOP);
             ids.sort_unstable();
             let want: Vec<_> = ids.iter().flat_map(|&i| 4 * i..4 * i + 4)
@@ -126,6 +134,8 @@ fn selection_matches_sorted_scores() -> anyhow::Result<()> {
             assert_eq!(s[0] as usize, want.len());
             assert_eq!(&s[1..=want.len()], want.as_slice(), "row {r} at {pos}");
         }
+        eprintln!("scores pos {pos}, {count} rows, max absolute error {max_err:e}");
+        assert!(max_err < 1e-5);
     }
     Ok(())
 }
