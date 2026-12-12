@@ -38,7 +38,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--pretty`, `--status-interval T` | off | Live panel, and how often it updates. |
 | `--mtp-model`, `--draft-model` | none | Measure with that draft file. Needs a single model file. |
 | `--ctx`, `--kv` | 4096, f16 | Conditions of the measurement, not searched. |
-| `--k`, `--v`, `--ple`, `--threads`, `--cache-ram`, `--ram-margin`, `--max-ram`, `--arena`, `--pin`, `--prefill-cpu`, `--cpu-frac`, `--host-share` | as the other commands | Passed to every measurement. Give the ones you run the model with. |
+| `--k`, `--v`, `--ple`, `--threads`, `--cache-ram`, `--ram-margin`, `--max-ram`, `--arena`, `--no-arena`, `--pin`, `--prefill-cpu`, `--cpu-frac`, `--host-share` | as the other commands | Passed to every measurement. Give the ones you run the model with. |
 
 The baseline runs first and is outside `--samples`. Calibrate then prints how long the whole budget would take.
 

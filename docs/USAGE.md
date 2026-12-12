@@ -180,7 +180,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked GPU conversations or fast CPU text checkpoints. See [Prompt caching](#prompt-caching). |
-| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
+| `--arena`, `--no-arena` | on | Copies weights into anonymous RAM when they fit with 6 GiB to spare. A separate n-gram table stays mapped. Use `--no-arena` or `arena = false` in a preset to map all weights. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the

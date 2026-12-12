@@ -299,7 +299,7 @@ Caveats:
 - Resident expert counts differ across the server rows, so their decode does not isolate code changes at one cache
   size. The 960-expert CLI A/B isolates `f79d72c`.
 - The opt-in rows need ~45 GB of RAM for the arena and pin threads. They were measured on this machine only.
-- Strata keeps its own expert arena in RAM. RustingStrata's default reads the mapped file.
+- Strata keeps its own expert arena in RAM. To reproduce the mapped-file measurements on this branch, use `--no-arena`.
 - Before each non-arena RustingStrata run the page cache held all of shard 1. An arena run drops it.
 - Prompt token counts differ by 2 (1,803 for Strata, 1,801 for RustingStrata; different tokenizer files).
 - Prefill gains depend on the workload. A shorter 1,217-token prompt with a fixed 10% CPU share prefilled slower on

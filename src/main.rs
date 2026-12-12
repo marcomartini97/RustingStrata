@@ -55,6 +55,20 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct ArenaOptions {
+    /// Load weights into anonymous RAM if they fit with 6 GiB to spare (default). Pin for CUDA when possible.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", overrides_with = "no_arena")]
+    arena: Option<bool>,
+    /// Keep model weights file-backed. A separate n-gram table always stays file-backed.
+    #[arg(long, overrides_with = "arena")]
+    no_arena: bool,
+}
+
+impl ArenaOptions {
+    fn enabled(&self) -> bool { self.arena.unwrap_or(true) && !self.no_arena }
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
@@ -72,9 +86,8 @@ struct Engine {
     /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
     #[arg(long)]
     fast_cpu: bool,
-    /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
-    #[arg(long)]
-    arena: bool,
+    #[command(flatten)]
+    arena: ArenaOptions,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
     #[arg(long)]
     pin: bool,
@@ -350,9 +363,8 @@ struct CalibSetup {
     /// As `--max-ram` of the other commands, in MB.
     #[arg(long)]
     max_ram: Option<usize>,
-    /// As `--arena` of the other commands.
-    #[arg(long)]
-    arena: bool,
+    #[command(flatten)]
+    arena: ArenaOptions,
     /// As `--pin` of the other commands.
     #[arg(long)]
     pin: bool,
@@ -380,7 +392,10 @@ impl CalibSetup {
         val("--max-ram", self.max_ram.map(|n| n.to_string()));
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
-        for (flag, on) in [("--arena", self.arena), ("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
+        if self.arena.arena.is_some() || self.arena.no_arena {
+            a.push(if self.arena.enabled() { "--arena" } else { "--no-arena" }.into());
+        }
+        for (flag, on) in [("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
             if on { a.push(flag.to_string()); }
         }
         a
@@ -669,7 +684,7 @@ impl Engine {
 
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena.enabled(), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
         })?;
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
@@ -1129,7 +1144,7 @@ impl Engine {
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
             max_ram: (self.max_ram != 0).then_some(self.max_ram),
-            arena: self.arena,
+            arena: self.arena.clone(),
             pin: self.pin,
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
@@ -7232,6 +7247,21 @@ mod calibrate_cli_tests {
     }
 
     #[test]
+    fn arena_is_on_by_default_and_the_last_switch_wins() {
+        for (flags, on) in [
+            (vec![], true), (vec!["--arena"], true), (vec!["--no-arena"], false), (vec!["--arena=false"], false),
+            (vec!["--arena", "--no-arena"], false), (vec!["--no-arena", "--arena"], true),
+        ] {
+            let args = ["rustingstrata", "bench", "--model", "m.gguf"].into_iter().chain(flags.iter().copied());
+            let Some(Cmd::Bench { engine, .. }) = Cli::try_parse_from(args).unwrap().cmd else { panic!("wrong command") };
+            assert_eq!(engine.arena.enabled(), on, "{flags:?}");
+            let forwarded = engine.calib_setup().args();
+            if flags.is_empty() { assert!(forwarded.is_empty()); }
+            else { assert_eq!(forwarded, [if on { "--arena" } else { "--no-arena" }]); }
+        }
+    }
+
+    #[test]
     fn calibrate_takes_the_setup_flags_of_the_runs_and_hands_them_to_bench() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
@@ -7289,7 +7319,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.max_ram, 8192);
         assert_eq!(bench.cpu_frac, Some(0.5));
         assert_eq!(bench.host_share, 4);
-        assert!(bench.arena && bench.pin && bench.prefill_cpu);
+        assert!(bench.arena.enabled() && bench.pin && bench.prefill_cpu);
         assert_eq!(bench.backend.as_deref(), Some("vulkan"));
         assert_eq!(bench.device, vec![1, 0]);
         // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split` (docs/CALIBRATION.md).
