@@ -37,6 +37,30 @@ impl Buf {
     pub(crate) fn set_view_len(&mut self, len: usize) { self.len = len; }
 }
 
+/// Arguments of `Backend::hc_read_fused`. `pre`: the pending `hc_write` of (`out`, `clear`) into the stacks at `r`
+/// (gated by `inj`), run before the norm as `hc_write_norm` does; `cnt` its tickets. Outputs: `xn` (normalized
+/// stacks), `inj` (new injection weights), `h` and `hq` (the mix and its quantization). Scratch: `xq` (`xn` quantized,
+/// nt * hc * n * 9 / 8 bytes) and `part` (down and inject partial sums, nt * 8 * (rank + hc) floats).
+pub struct HcFused<'a> {
+    pub r: u64,
+    pub pre: Option<(u64, bool)>,
+    pub cnt: u64,
+    pub norm: u64,
+    pub xn: u64,
+    pub xq: u64,
+    pub part: u64,
+    pub down: &'a GpuTensor,
+    pub inject: &'a GpuTensor,
+    pub up: &'a GpuTensor,
+    pub inj: u64,
+    pub h: u64,
+    pub hq: u64,
+    pub n: usize,
+    pub hc: usize,
+    pub nt: usize,
+    pub eps: f32,
+}
+
 #[derive(Clone)]
 pub struct GpuTensor {
     pub ty: GgmlType,
@@ -735,6 +759,10 @@ pub trait Backend: Send {
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
     }
+    /// The whole hyper-connection read of `HcFused::nt` tokens (the optional pending write, the norm, down and inject,
+    /// silu, up, the mix and its quantization) in a few launches where the backend has them for these tensors.
+    /// Ok(false): nothing ran, the caller takes the separate kernels.
+    fn hc_read_fused(&self, _a: &HcFused) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;

@@ -3,7 +3,7 @@
 
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
-use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
+use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, HcFused, MOE_GATE_X, PrefillRead, SAME_X};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -426,7 +426,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
-        concat!(include_str!("kernels.cu"), "\n", include_str!("qsa_turing.cu"), "\n", include_str!("dense_turing.cu")),
+        concat!(include_str!("kernels.cu"), "\n", include_str!("qsa_turing.cu"), "\n", include_str!("dense_turing.cu"), "\n", include_str!("hc_turing.cu")),
     )
 }
 
@@ -845,6 +845,7 @@ impl Gpu {
         }
         if rtx_turing {
             names.extend(dense_turing::TYPES.map(|ty| kname("expand_half", ty)));
+            names.extend(["hc_write_norm_q", "hc_down_q8", "hc_up_mix_q8"].map(String::from));
         }
         for n in names {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
@@ -2054,6 +2055,39 @@ impl Backend for Gpu {
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
         launch!(self, &kname("dequant", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, out, Self::gemv_cols("dequant", w.ty, w.cols)?.0, w.scale);
         Ok(())
+    }
+
+    fn hc_read_fused(&self, a: &HcFused) -> anyhow::Result<bool> {
+        // hc_turing.cu: 4 streams, a rank of 256, Q8_0 matrices 16-byte aligned, down/inject over 8 slices of 1024.
+        let (d, rank) = (a.hc * a.n, a.down.rows);
+        let ok = self.fns.contains_key("hc_down_q8") && !std::env::var("STRATA_HC_FUSED").is_ok_and(|v| v == "0")
+            && (1..=4).contains(&a.nt) && a.hc == 4 && a.n % 256 == 0 && d == 8192 && rank == 256
+            && [a.down, a.inject, a.up].iter().all(|t| t.ty == GgmlType::Q8_0 && t.ptr % 16 == 0)
+            && a.down.cols == d && a.inject.cols == d && a.inject.rows == a.hc && a.up.rows == d && a.up.cols == rank
+            && a.down.scale == a.inject.scale && a.xq != 0 && a.part != 0;
+        if !ok { return Ok(false); }
+        let (n, nt) = (a.n, a.nt);
+        match a.pre {
+            Some((out, clear)) if a.cnt != 0 => {
+                launch!(self, "hc_write_norm_q", cfg((a.hc as u32, nt as u32), 512, 0), a.r, out, a.inj, a.norm, a.xn,
+                        n as i32, a.hc as i32, clear as i32, a.eps, a.cnt, a.xq, nt as i32);
+            }
+            Some((out, clear)) => {
+                self.hc_write(a.r, out, a.inj, n, a.hc, nt, clear)?;
+                self.rms_norm_streams(a.r, a.norm, a.xn, n, a.hc, nt, a.eps)?;
+                self.quant_xq(a.xn, d, d, nt, a.xq)?;
+            }
+            None => {
+                self.rms_norm_streams(a.r, a.norm, a.xn, n, a.hc, nt, a.eps)?;
+                self.quant_xq(a.xn, d, d, nt, a.xq)?;
+            }
+        }
+        let rows = rank + a.hc;
+        launch!(self, "hc_down_q8", cfg((rows.div_ceil(8) as u32, 8), 256, 0), a.down.ptr, a.inject.ptr, rank as i32,
+                rows as i32, d as i32, a.xq, nt as i32, a.down.scale, a.part);
+        launch!(self, "hc_up_mix_q8", cfg(((n / 32) as u32, 1), 256, 0), a.part, rows as i32, a.up.ptr, a.up.scale,
+                a.xn, a.h, a.hq, a.inj, n as i32, 1.0f32 / a.hc as f32, nt as i32);
+        Ok(true)
     }
 
     fn quant_xq(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> {

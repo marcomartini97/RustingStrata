@@ -128,7 +128,7 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
+struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, xq: u64, part: u64, gemm: bool }
 
 enum Mixer {
     Delta {
@@ -1408,7 +1408,9 @@ impl<'a> GpuModel<'a> {
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
             sizes.extend([("xn", d), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
-                          ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd)]);
+                          ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd),
+                          // `hc_read_fused`: xn quantized (int8 then per-32 scales) and the down/inject slice sums.
+                          ("hxq", d * 9 / 32), ("hcp", 8 * (c.hc_rank + c.hc_n))]);
         } else if c.mhc_streams > 0 {
             let d = c.mhc_streams * c.n_embd;
             sizes.extend([("mr", d), ("xn", d), ("mo", c.n_embd)]);
@@ -3562,7 +3564,7 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), xq: p("hxq"), part: p("hcp"), gemm: false }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -3576,6 +3578,12 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+        let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
+        if let Some(inj) = hr.inject.as_ref().filter(|_| !a.gemm && a.hq != 0) {
+            let f = crate::backend::HcFused { r, pre, cnt, norm: hr.norm.ptr, xn: a.xn, xq: a.xq, part: a.part, down: &hr.down,
+                inject: inj, up: &hr.up, inj: a.inj, h: a.h, hq: a.hq, n: ne, hc, nt, eps: c.eps };
+            if g.hc_read_fused(&f)? { return Ok(()); }
+        }
         match pre {
             Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
             None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,

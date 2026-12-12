@@ -781,7 +781,7 @@ impl GpuModel<'_> {
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
         let ha = HcAt { xn: at(l.xn), lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
-                        pn: at(l.pn), pv: at(l.pv), gemm: true };
+                        pn: at(l.pn), pv: at(l.pv), xq: 0, part: 0, gemm: true };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);

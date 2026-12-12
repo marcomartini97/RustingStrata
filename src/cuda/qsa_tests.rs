@@ -236,3 +236,78 @@ fn dense_projections_match_fused() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Q8_0 rows x cols with random int8 values and scales of 2^-7 .. 2^-6.
+fn q8_0(g: &dyn Backend, rows: usize, cols: usize, seed: u32) -> anyhow::Result<crate::backend::GpuTensor> {
+    let mut state = seed;
+    let mut data = vec![0u8; rows * cols / 32 * 34];
+    for b in data.chunks_exact_mut(34) {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        b[..2].copy_from_slice(&(0x2000u16 + ((state >> 20) as u16 & 0x3ff)).to_le_bytes());
+        for v in b[2..].iter_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (state >> 24) as u8;
+        }
+    }
+    let w = g.zeros::<u8>(data.len())?;
+    g.put(&data, &w, 0)?;
+    Ok(crate::backend::GpuTensor::new(crate::quant::GgmlType::Q8_0, rows, cols, w))
+}
+
+#[test]
+#[ignore = "RTX Turing"]
+fn hc_read_fused_matches_kernels() -> anyhow::Result<()> {
+    use crate::backend::HcFused;
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    let (n, hc, rank) = (2048usize, 4usize, 256usize);
+    let d = hc * n;
+    let (down, inject, up) = (q8_0(g, rank, d, 7)?, q8_0(g, hc, d, 11)?, q8_0(g, d, rank, 13)?);
+    let norm = floats(g, &random(d, 17).iter().map(|v| 1.0 + 0.5 * v).collect::<Vec<_>>())?;
+    for nt in 1..=4usize {
+        for pre in [false, true] {
+            let r0 = random(nt * d, 23 + nt as u32);
+            let out0 = random(nt * n, 29 + nt as u32);
+            let inj0 = random(nt * hc, 31 + nt as u32);
+            let run = |fused: bool| -> anyhow::Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<u8>, Vec<f32>)> {
+                let (r, out, inj) = (floats(g, &r0)?, floats(g, &out0)?, floats(g, &inj0)?);
+                let (xn, lo, hg, h) = (g.zeros::<f32>(nt * d)?, g.zeros::<f32>(nt * rank)?, g.zeros::<f32>(nt * d)?, g.zeros::<f32>(nt * n)?);
+                let (hq, xq, part, cnt) = (g.zeros::<u8>(nt * n * 9 / 8)?, g.zeros::<u8>(nt * d * 9 / 8)?, g.zeros::<f32>(nt * 8 * (rank + hc))?, g.zeros::<u32>(nt)?);
+                let p = pre.then_some((out.addr(), true));
+                if fused {
+                    let f = HcFused { r: r.addr(), pre: p, cnt: cnt.addr(), norm: norm.addr(), xn: xn.addr(), xq: xq.addr(), part: part.addr(),
+                        down: &down, inject: &inject, up: &up, inj: inj.addr(), h: h.addr(), hq: hq.addr(), n, hc, nt, eps: 1e-6 };
+                    assert!(g.hc_read_fused(&f)?, "fused path refused");
+                } else {
+                    match p {
+                        Some((o, clear)) => g.hc_write_norm(r.addr(), o, inj.addr(), norm.addr(), xn.addr(), n, hc, nt, clear, 1e-6, cnt.addr())?,
+                        None => g.rms_norm_streams(r.addr(), norm.addr(), xn.addr(), n, hc, nt, 1e-6)?,
+                    }
+                    g.gemvq2(&down, &inject, xn.addr(), d, 0, lo.addr(), inj.addr(), nt)?;
+                    g.hc_silu(lo.addr(), 1.0 / hc as f32, nt * rank)?;
+                    if nt == 1 { g.gemv(&up, lo.addr(), hg.addr())?; } else { g.gemvn(&up, lo.addr(), rank, hg.addr(), d, nt)?; }
+                    g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, nt, hq.addr())?;
+                }
+                g.sync()?;
+                Ok((g.get::<f32>(&r, 0, nt * d)?, g.get::<f32>(&xn, 0, nt * d)?, g.get::<f32>(&inj, 0, nt * hc)?, g.get::<f32>(&h, 0, nt * n)?,
+                    g.get::<u8>(&hq, 0, nt * n * 9 / 8)?, g.get::<f32>(&out, 0, nt * n)?))
+            };
+            let (a, b) = (run(true)?, run(false)?);
+            assert_eq!(a.0, b.0, "stacks after the write");
+            assert_eq!(a.1, b.1, "normalized stacks");
+            assert_eq!(a.5, b.5, "cleared output");
+            let err = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max)
+                / y.iter().map(|v| v.abs()).fold(1e-30f32, f32::max);
+            let (e_inj, e_h) = (err(&a.2, &b.2), err(&a.3, &b.3));
+            let deq = |q: &[u8]| -> Vec<f32> {
+                let sc: Vec<f32> = q[nt * n..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                (0..nt * n).map(|i| q[i] as i8 as f32 * sc[i / 32]).collect()
+            };
+            let e_hq = err(&deq(&a.4), &deq(&b.4));
+            let flips = a.4[..nt * n].iter().zip(&b.4[..nt * n]).filter(|(x, y)| x != y).count();
+            eprintln!("nt {nt} pre {pre}: inj {e_inj:.2e}, h {e_h:.2e}, hq {e_hq:.2e} ({flips} of {} int8 differ)", nt * n);
+            assert!(e_inj < 1e-5 && e_h < 2e-3 && e_hq < 2e-2, "fused hyper-connection read drifted");
+        }
+    }
+    Ok(())
+}
