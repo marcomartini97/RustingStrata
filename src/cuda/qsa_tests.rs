@@ -1,5 +1,5 @@
 //! Run with STRATA_KV=q8 cargo test --lib cuda::qsa_tests -- --ignored --nocapture
-use super::Gpu;
+use super::*;
 use crate::backend::{Backend, Buf};
 
 const HD: usize = 256;
@@ -347,6 +347,17 @@ fn hc_read_fused_timing() -> anyhow::Result<()> {
         let silu = time(&|_| g.hc_silu(lo.addr(), 0.25, nt * rank))?;
         let up_old = time(&|i| if nt == 1 { g.gemv(&mats[i].2, lo.addr(), hg.addr()) } else { g.gemvn(&mats[i].2, lo.addr(), rank, hg.addr(), d, nt) })?;
         let mix = time(&|_| g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, nt, hq.addr()))?;
+        let (rows, xqa, pa) = (rank + hc, xq.addr(), part.addr());
+        let down_new = time(&|i| {
+            let (dn, ij, _) = &mats[i];
+            launch!(gpu, "hc_down_q8", super::cfg((rows.div_ceil(8) as u32, 8), 256, 0), dn.ptr, ij.ptr, rank as i32, rows as i32, d as i32, xqa, nt as i32, 1.0f32, pa);
+            Ok(())
+        })?;
+        let up_new = time(&|i| {
+            launch!(gpu, "hc_up_mix_q8", super::cfg(((n / 32) as u32, 1), 256, 0), pa, rows as i32, mats[i].2.ptr, 1.0f32, xn.addr(), h.addr(), hq.addr(), inj.addr(), n as i32, 0.25f32, nt as i32);
+            Ok(())
+        })?;
+        eprintln!("nt {nt}: new down {down_new:.1} us, new up+mix {up_new:.1} us");
         eprintln!("nt {nt}: fused {fused:.1} us | separate: write_norm {wn:.1} + down/inject {down_old:.1} + silu {silu:.1} + up {up_old:.1} + mix {mix:.1} = {:.1} us",
                   wn + down_old + silu + up_old + mix);
     }
