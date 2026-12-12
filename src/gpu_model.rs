@@ -43,7 +43,7 @@ use crate::quant::GgmlType;
 use anyhow::{bail, ensure, Context};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Hits and misses of one layer's routing read from the mailbox (a slot < 0 is an expert on the CPU). R1 prints
 /// their sum per run; `record` and the hit rate use the same numbers.
@@ -592,6 +592,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
         }
     }
     if ids.is_empty() || ids.len() >= c.n_vocab * 4 / 5 { return Ok(None); }
+    crate::detail!("draft shortlist: {} of {} tokens", ids.len(), c.n_vocab);
     let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
     gpu.put(&gpu_ids, &buf, 0)?;
@@ -631,6 +632,22 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
         hits12 <= 2 && hits6 == 0
     };
     if low { 1 } else { k }
+}
+
+/// `STRATA_SPEC_PROF`: mean draft, verify and rollback time of the MTP steps, said every 64 steps.
+fn spec_prof(parts: [Duration; 3], accepted: usize) {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_SPEC_PROF").is_some());
+    static ACC: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
+    if !*ON { return; }
+    let mut a = ACC.lock().unwrap();
+    for (s, p) in a.0.iter_mut().zip(parts) { *s += p.as_secs_f64() * 1e3; }
+    a.1 += 1;
+    a.2 += accepted;
+    if a.1 == 64 {
+        let n = a.1 as f64;
+        crate::say!("spec_prof: draft {:.2} ms, verify {:.2} ms, rollback {:.2} ms a step, {:.2} drafts accepted", a.0[0] / n, a.0[1] / n, a.0[2] / n, a.2 as f64 / n);
+        *a = ([0.0; 3], 0, 0);
+    }
 }
 
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
@@ -1859,6 +1876,7 @@ impl<'a> GpuModel<'a> {
                 if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
                     oob += 1;
                     if oob > 4 {
+                        crate::detail!("draft shortlist: off for this sequence, token {tok} is outside it");
                         use_c.set(false);
                         break;
                     }
@@ -4257,12 +4275,14 @@ impl<'a> GpuModel<'a> {
         };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
+        let t_draft = Instant::now();
         for i in 0..k_eff {
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
         }
         let start = self.pos;
+        let t_verify = Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4275,7 +4295,9 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
+        let t_back = Instant::now();
         if n < k_eff { self.rollback(start, n + 1)?; }
+        spec_prof([t_verify - t_draft, t_back - t_verify, t_back.elapsed()], n);
         // Draft head entries past t were made from draft hidden states: the next call redoes them from main rows.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
