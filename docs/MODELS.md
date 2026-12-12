@@ -186,7 +186,7 @@ agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 ### 256k context on an 8 GB RTX 2080 SUPER (GSQ-RCO IQ3_XXS)
 
 ```bash
-STRATA_CHUNK_MIN=512 STRATA_CHUNK_MAX=8192 rustingstrata serve --gpu --ctx 262144 --kv q8 --chunk dynamic \
+STRATA_CHUNK_MIN=512 STRATA_CHUNK_MAX=8192 rustingstrata serve --gpu --ctx 262144 --kv q8 \
   --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple Qwen4-35B-A3B-ngram-BF16.gguf
 ```
 
@@ -207,7 +207,8 @@ What the RTX Turing path (sm_75, not TU11x) does for this model:
 - Past 2,048 tokens the sparse attention gathers the selected cells in registers, and the index scores run on tensor
   cores. The pooled index keys are fp16 (`STRATA_QSA_F32=1` keeps fp32), which halves their reads and leaves ~176 MB
   more VRAM for experts.
-- `--chunk dynamic` lends the expert slots to a prompt's buffer and restores them from the RAM copy afterwards.
+- The prefill chunk is dynamic by default (`--chunk N` fixes it): the expert slots are lent to a prompt's buffer and
+  restored from the RAM copy afterwards. `./run-qwen4-2080s.sh` starts `serve` this way.
 - Large dense projections in a prompt go through cuBLAS with fp16 inputs and fp32 sums (`STRATA_CUBLAS=0` keeps the
   fused kernels).
 - Decode reads the hyper-connections in three launches instead of five (`STRATA_HC_FUSED=0` keeps five).
