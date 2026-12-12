@@ -15,6 +15,8 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 
+mod cpu_cache;
+
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
 struct Cli {
@@ -215,8 +217,7 @@ struct Engine {
     /// Absolute host RAM cap in MB; overrides `--ram-margin`. 0 uses the margin.
     #[arg(long, default_value_t = 0)]
     max_ram: usize,
-    /// Host memory in MB for conversation states that a request with another history replaced (GPU): a later request
-    /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
+    /// Host memory in MB for parked GPU conversations or fast CPU text chat checkpoints. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
@@ -447,40 +448,57 @@ struct Hosting {
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> { Cpu(&'a Model<'a>, State, cpu_cache::Cache), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self {
+            Runner::Cpu(m, st, cache) => {
+                // Stay on the Rayon pool across layers. Submitting each matrix from the
+                // caller would park and wake the caller hundreds of times per token.
+                let logits = rayon::scope(|_| m.step(st, t));
+                cache.fed(t);
+                Ok(logits)
+            }
+            Runner::Gpu(g) => g.step(t),
+            Runner::Slot(c) => Ok(c.step(t, true)?.1),
+            Runner::Own(_) => anyhow::bail!("step on a model outside the main engine"),
+        }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
+            Runner::Cpu(m, st, cache) => {
+                cache.clear();
+                Ok(rayon::scope(|_| m.prefill(st, ts, &mut term::prefilled)))
+            }
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
     }
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
-    /// (GPU; `h` is the prompt without the assistant header, `system` its system and tools block, kept for
+    /// (`h` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
     fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let keep = if ids.starts_with(h) { h.len() } else {
             let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
-            crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
+            crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at})", ids.len(), h.len());
             0
         };
         let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else {
             if keep > 0 { crate::detail!("chat: no system prefix ({} system ids, {keep} history ids)", s.len()); }
             0
         };
-        live.prefill_total(ids.len().saturating_sub(keep));
-        live.prefill_cached(keep);
+        if !matches!(self, Runner::Cpu(..)) {
+            live.prefill_total(ids.len().saturating_sub(keep));
+            live.prefill_cached(keep);
+        }
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
-            _ => { self.reset()?; (self.prefill(&ids)?, 0) }
+            Runner::Cpu(m, st, cache) => rayon::scope(|_| cache.chat(m, st, &ids, sys, live)),
+            Runner::Own(_) => anyhow::bail!("chat on a model outside the main engine"),
         };
         live.prefill_cached(reused);
         detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
@@ -492,7 +510,11 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st, cache) => {
+                cache.clear();
+                *st = State::new(&m.cfg);
+                Ok((vision::feed_prompt(m, st, p, embs)?, 0))
+            }
             Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -516,7 +538,11 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self {
+            Runner::Cpu(m, st, cache) => { cache.clear(); *st = State::new(&m.cfg); Ok(()) }
+            Runner::Gpu(g) => g.reset(),
+            Runner::Slot(_) | Runner::Own(_) => Ok(()),
+        }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -952,8 +978,11 @@ impl Engine {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
-            settings(self, 0, mtp);
-            return Ok(Runner::Cpu(m, State::new(&m.cfg)));
+            let mode = if fast_cpu { "fast CPU" } else { "CPU reference" };
+            say!("settings: {mode}, ctx {}, kv f32, chunk {}, threads {}, cache-ram {} MB",
+                self.ctx, m.cpu_prefill_chunk(), rayon::current_num_threads(), if fast_cpu { self.cache_ram } else { 0 });
+            let budget = if fast_cpu { self.cache_ram.saturating_mul(1 << 20) } else { 0 };
+            return Ok(Runner::Cpu(m, State::new(&m.cfg), cpu_cache::Cache::new(budget)));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
@@ -1873,7 +1902,7 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
-    /// Interactive chat on stdin (greedy unless --temp; on the GPU each turn prefills only what follows the previous turn's messages).
+    /// Interactive chat on stdin (greedy unless --temp; GPU and --fast-cpu reuse matching text from earlier turns).
     Chat {
         #[arg(long)]
         model: PathBuf,
@@ -2690,14 +2719,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     device,
                     model: &model,
                     ctx: engine.ctx,
-                    chunk: engine.chunk(),
-                    kv: &engine.kv,
+                    chunk: if matches!(r, Runner::Cpu(..)) { m.cpu_prefill_chunk() } else { engine.chunk() },
+                    kv: if matches!(r, Runner::Cpu(..)) { "f32" } else { &engine.kv },
                     mtp: engine.mtp(),
                     tg,
                     reps,
                 };
                 let unix_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let mut record = bench_record(&meta, &results, r.expert_summary().as_ref(), unix_time);
+                if matches!(r, Runner::Cpu(..)) {
+                    record["fast_cpu"] = json!(engine.fast_cpu);
+                    record["threads"] = json!(rayon::current_num_threads());
+                    record["cpu_packed_bytes"] = json!(m.cpu_packed_bytes());
+                }
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
@@ -6051,7 +6085,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let mut _live = term::Live::start();
             let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
-            match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
+            match r {
+                Runner::Gpu(g) => g.owner = who.id,
+                Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()),
+                Runner::Cpu(_, _, cache) => cache.set_owner(who.id),
+                Runner::Own(_) => {}
+            }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),

@@ -179,7 +179,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--ctx N` | 4096 | KV cache size in tokens. |
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
-| `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
+| `--cache-ram MB` | 4096 | Host memory for parked GPU conversations or fast CPU text checkpoints. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -528,6 +528,15 @@ in [MODELS.md](MODELS.md).
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
+With `--fast-cpu`, `chat` and `serve` reuse the current text conversation when the tokens match.
+The engine can continue the live sequence or rewind to the previous prompt, including for a retry.
+The server can also keep the system and tools prefix. Each checkpoint copies the recurrent state
+and records the lengths of the attention buffers. The buffers themselves stay shared. Qwen4-35B-A3B
+uses about 64 MiB per checkpoint. A changed customer key, image input or a new model clears the text cache.
+Set `--cache-ram 0` to disable CPU reuse. CPU checkpoints live only in the current process.
+
+On the GPU, additional options apply.
+
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
@@ -621,7 +630,8 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 |---|---|
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
-| `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
+| `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill chunk. The engine defaults to 32. The Qwen4 launcher uses 256. |
+| `STRATA_CPU_PACK_MB` | MiB to keep packed Qwen4 Q4_K and Q8_0 dense weights in RAM on AVX2 with `--fast-cpu`. Defaults to 0. The engine can still pack small tiles temporarily during prefill. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |

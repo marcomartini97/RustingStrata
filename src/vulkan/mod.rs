@@ -145,6 +145,20 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 const DEVICE: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(1)];
 /// Host memory: cached if possible, as CUDA's pinned memory (host reads of uncached memory are slow).
 const HOST: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
+
+fn memory_candidates(wants: &[vk::MemoryPropertyFlags], igpu: bool) -> Vec<vk::MemoryPropertyFlags> {
+    let mut candidates = wants.to_vec();
+    if igpu && wants == DEVICE {
+        // On an APU the device heap can be a small carveout. Fall back to the host heap.
+        candidates.extend_from_slice(HOST);
+    } else if igpu && wants == HOST {
+        // Intel integrated GPUs can mark every host-visible type DEVICE_LOCAL. Try
+        // these last, still requiring coherent mapping and preferring cached reads.
+        candidates.extend(HOST.iter().map(|&f| f | vk::MemoryPropertyFlags::DEVICE_LOCAL));
+    }
+    candidates
+}
+
 /// Device memory the host maps through the PCIe BAR, for the CPU expert mailbox. A kernel polling host memory for the
 /// worker's answer can keep reading a stale copy (in L2 on NVIDIA) for hundreds of milliseconds, even with an acquire
 /// load; device memory written through the BAR is seen at once. Host reads of it are uncached and slow.
@@ -660,16 +674,10 @@ impl Inner {
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
         let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
             && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
-        // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
-        let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
-            wants.iter().chain(HOST.iter()).copied().collect()
-        } else {
-            wants.to_vec()
-        };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
-        'outer: for want in candidates {
+        'outer: for want in memory_candidates(wants, self.igpu) {
             for i in 0..self.mem.memory_type_count {
                 if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
                     match unsafe {
@@ -1930,6 +1938,17 @@ fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_staging_accepts_unified_memory_only_on_integrated_gpus() {
+        let unified = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = unified | vk::MemoryPropertyFlags::HOST_CACHED;
+        assert_eq!(memory_candidates(HOST, true), [HOST[0], HOST[1], cached, unified]);
+        assert_eq!(memory_candidates(HOST, false), HOST);
+        assert_eq!(memory_candidates(BAR, true), BAR);
+        assert_eq!(memory_candidates(DEVICE, true), [DEVICE[0], HOST[0], HOST[1]]);
+    }
 
     #[test]
     fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {

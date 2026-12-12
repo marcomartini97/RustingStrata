@@ -98,11 +98,22 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     }
 }
 
+/// Select the same set for expert routing and sparse attention. Including the
+/// index in the comparison makes the boundary deterministic even on ties.
+pub(crate) fn top_indices(p: &[f32], k: usize) -> Vec<usize> {
+    if k == 0 { return Vec::new(); }
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, |&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+        idx.truncate(k);
+    }
+    idx
+}
+
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    idx.truncate(k);
+    let mut idx = top_indices(p, k);
+    idx.sort_unstable_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
     idx
 }
 
@@ -363,6 +374,18 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_top_k_matches_total_order_with_ties() {
+        let mut values: Vec<_> = (0..256).map(|i| (i * 17 % 11) as f32).collect();
+        values.extend([f32::NAN, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        let mut sorted: Vec<_> = (0..values.len()).collect();
+        sorted.sort_by(|&a, &b| values[b].total_cmp(&values[a]).then(a.cmp(&b)));
+        for k in [0, 1, 2, 8, 24, 128, 256, values.len() - 1, values.len(), values.len() + 1] {
+            assert_eq!(top_k(&values, k), sorted[..k.min(sorted.len())]);
+        }
+        assert!(top_indices(&[], 3).is_empty());
+    }
 
     #[test]
     fn min_p_drops_the_unlikely_tokens() {

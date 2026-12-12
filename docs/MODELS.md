@@ -97,6 +97,33 @@ Ryzen 5 7600X and 32 GB RAM.
 | Qwen3-Next-80B-A3B-Instruct UD-IQ1_S (most experts on the CPU) | IQ1_S to IQ4_NL, Q4_K to Q8_0, BF16 | 92 / 90 tok/s |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS (64 GB in two files, pass the `-00001-of-00002` one; 18% of experts fit in VRAM, and with 32 GB RAM the rest are partly read from disk) | Q2_0, IQ1_M to IQ4_XS, Q6_K, Q8_0, F16, BF16 | 22 / 20 tok/s |
 
+## Qwen4-35B-A3B UD-IQ1_S on CPU
+
+The Linux launcher builds a native release from the checkout and runs `--fast-cpu` with four threads.
+Keep both GGUF shards together in `../llama-cpp/models/`. To use another location, set `QWEN4_MODEL`
+to the full path of `Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf`.
+
+```bash
+./run-qwen4.sh
+./run-qwen4.sh chat --think false
+./run-qwen4.sh serve --addr 127.0.0.1:8080
+./run-qwen4.sh bench --pp 32 --tg 32 --reps 3
+```
+
+The launcher leaves the model's thinking mode alone. Use `--think false` for direct replies.
+The benchmark uses `tools/prompts/bench-natural.txt` and measures prompt processing and generation separately.
+Pass `--threads N` to change the number of workers. The launcher processes up to 256 prompt tokens
+at a time. Set `STRATA_CPU_PREFILL_CHUNK` to override that size.
+
+The first shard is 9.08 GiB. The 10.73 GiB second shard is an n-gram table. Each token needs
+only 16 rows from it. Leave the files mapped so the OS can keep the active experts in RAM.
+Keep the chat or server process open to reuse the [conversation state](USAGE.md#prompt-caching).
+
+For many short follow-ups on AVX2, try `STRATA_CPU_PACK_MB=1152 ./run-qwen4.sh`. This keeps
+1,141 MiB of dense weights in an eight-row layout for the life of the process. It adds startup
+work and can help short prompts. The default uses temporary tiles to save RAM. Both paths
+leave the GGUF files unchanged.
+
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 
 ```bash

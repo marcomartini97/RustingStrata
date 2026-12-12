@@ -771,6 +771,74 @@ fn per_key_holds() {
     assert!(open.lock().unwrap().is_empty());
 }
 
+/// Opt in with the first shard of a released Qwen4 model. Check the actual template,
+/// decode loop and OpenAI usage counters, including a change of customer key.
+#[test]
+fn qwen4_fast_cpu_chat_reuse() {
+    use serde_json::{Value, json};
+    use std::{io::{Read, Write}, net::{TcpListener, TcpStream}, process::{Child, Command}, time::Duration};
+    let Some(model) = std::env::var_os("STRATA_QWEN4") else { return };
+    struct Server(Child, std::path::PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("strata-qwen4-chat-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let keys = dir.join("keys.txt");
+    std::fs::write(&keys, "first first-0123456789abcdef\nsecond second-0123456789abcdef\n").unwrap();
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--fast-cpu", "--think", "false", "--cache-ram", "256", "--no-webui"])
+        .arg("--addr").arg(addr.to_string()).arg("--model").arg(model)
+        .arg("--models-dir").arg(&dir).arg("--api-keys").arg(keys)
+        .env("STRATA_NO_UPDATE_CHECK", "1").env_remove("STRATA_API_KEY").spawn().unwrap();
+    let mut server = Server(child, dir);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited during startup");
+        if let Ok(mut c) = TcpStream::connect(addr) {
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            if s.starts_with("HTTP/1.1 200") { break; }
+        }
+        assert!(std::time::Instant::now() < deadline, "server did not become ready");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let chat = |user: &str, messages: &Value| {
+        let body = json!({"messages": messages, "max_tokens": 6, "temperature": 0}).to_string();
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(180))).unwrap();
+        write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {user}-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        assert!(s.starts_with("HTTP/1.1 200"), "{s}");
+        let r: Value = serde_json::from_str(s.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let usage = &r["usage"];
+        (r["choices"][0]["message"]["content"].as_str().unwrap().to_string(),
+            usage["prompt_tokens"].as_u64().unwrap(), usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap())
+    };
+    let mut history = json!([{"role": "system", "content": "Answer in one word."}, {"role": "user", "content": "Capital of France?"}]);
+    let (answer, n, cached) = chat("first", &history);
+    assert_eq!(cached, 0);
+    assert_eq!(chat("first", &history), (answer.clone(), n, n));
+    history.as_array_mut().unwrap().extend([json!({"role": "assistant", "content": answer}), json!({"role": "user", "content": "And Germany?"})]);
+    let (reply, total, cached) = chat("first", &history);
+    assert!((n..total).contains(&cached));
+    assert_eq!(chat("second", &history), (reply, total, 0));
+    // Rewrite the history but keep its system message. Only the system
+    // checkpoint from this customer should still match.
+    let rewritten = json!([history[0].clone(), {"role": "user", "content": "Capital of Spain?"}]);
+    let (answer, count, reused) = chat("second", &rewritten);
+    assert!((1..n.min(count)).contains(&reused), "reused {reused} of {count} tokens");
+    assert_eq!(chat("first", &rewritten), (answer, count, 0));
+}
+
 /// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
 #[test]
 fn serve_allows_configured_host_names() {

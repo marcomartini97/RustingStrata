@@ -137,6 +137,9 @@ rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
 usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 
+For [Qwen4-35B-A3B UD-IQ1_S on a four-core Intel CPU](docs/MODELS.md#qwen4-35b-a3b-ud-iq1_s-on-cpu),
+run `./run-qwen4.sh` from the checkout. It looks for the two shards in `../llama-cpp/models/`.
+
 ## Docs
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
