@@ -743,7 +743,7 @@ fn kprof_dump() {
     v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let tot: f64 = v.iter().map(|e| e.1.0).sum();
     eprintln!("kprof: {:<44} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
-    for (n, (ms, c)) in v.iter().take(30) {
+    for (n, (ms, c)) in v.iter().take(if std::env::var_os("STRATA_KPROF_ALL").is_some() { usize::MAX } else { 30 }) {
         eprintln!("kprof: {:<44} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
     }
     eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
