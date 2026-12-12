@@ -1,0 +1,131 @@
+//! Run with STRATA_KV=q8 cargo test --lib cuda::qsa_tests -- --ignored --nocapture
+use super::Gpu;
+use crate::backend::{Backend, Buf};
+
+const HD: usize = 256;
+const NH: usize = 16;
+const NKV: usize = 2;
+const TOP: usize = 512;
+const STRIDE: usize = 1 + 4 * TOP + 4;
+
+fn floats(g: &dyn Backend, x: &[f32]) -> anyhow::Result<Buf> {
+    let b = g.zeros::<f32>(x.len())?;
+    g.put(x, &b, 0)?;
+    Ok(b)
+}
+
+fn random(n: usize, mut state: u32) -> Vec<f32> {
+    (0..n).map(|_| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as f32 * (1.0 / 8388608.0) - 1.0
+    }).collect()
+}
+
+// ±max in each 32-value block gives an exactly representable scale in every supported cache.
+fn kv(n: usize, seed: u32, mode: u32) -> Vec<f32> {
+    let max = match mode { 1 => 127.0 / 128.0, 2 => 7.0 / 8.0, _ => 0.75 };
+    let mut x = random(n, seed);
+    for b in x.chunks_exact_mut(32) {
+        for v in b.iter_mut() { *v = max.copysign(*v); }
+        b[0] = max;
+        b[1] = -max;
+    }
+    x
+}
+
+#[test]
+#[ignore = "CUDA device"]
+fn gather_matches_causal_reference() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    for (pos, t) in [(2046usize, 9usize), (4093, 5)] {
+        let q = random(t * NH * HD, 17);
+        let gate = random(2 * q.len(), 23);
+        let nq = floats(g, &q)?;
+        let ng = floats(g, &gate)?;
+        let n = (pos + t) * NKV * HD;
+        let k = kv(n, 29, gpu.kv_k_mode);
+        let v = kv(n, 39, gpu.kv_v_mode);
+        let dk = floats(g, &k)?;
+        let dv = floats(g, &v)?;
+        let kc = g.zeros::<u16>(g.kv_words(n, HD))?;
+        let vc = g.zeros::<u16>(g.kv_words_v(n, HD))?;
+        let step = g.zeros::<i32>(2)?;
+        g.kv_store(dk.addr(), dv.addr(), kc.addr(), vc.addr(), NKV * HD, pos + t, step.addr(), HD)?;
+        g.put(&[pos as i32], &step, 0)?;
+        let mut sel = vec![0i32; t * STRIDE];
+        for (r, s) in sel.chunks_exact_mut(STRIDE).enumerate() {
+            let nb = (pos + r + 1) / 4;
+            if nb <= TOP { s[0] = -1; continue; }
+            let cells = (0..TOP).flat_map(|i| (0..4).map(move |d| 4 * (i * nb / TOP) + d))
+                .chain(4 * nb..=pos + r);
+            for (i, p) in cells.enumerate() { s[0] += 1; s[i + 1] = p as i32; }
+        }
+        let list = g.zeros::<i32>(sel.len())?;
+        g.put(&sel, &list, 0)?;
+        let out = g.zeros::<f32>(q.len())?;
+        let scale = 1.0 / (HD as f32).sqrt();
+        g.attn_prefill_gather(nq.addr(), kc.addr(), vc.addr(), ng.addr(), out.addr(), step.addr(), t, NH, NKV,
+                              HD, scale, list.addr(), STRIDE)?;
+        let got = g.get::<f32>(&out, 0, q.len())?;
+        let mut max_err = 0.0f64;
+        for (r, s) in sel.chunks_exact(STRIDE).enumerate() {
+            let len = if s[0] < 0 { pos + r + 1 } else { s[0] as usize };
+            for h in 0..NH {
+                let b = (r * NH + h) * HD;
+                let mut sum = [0.0f64; HD];
+                let mut norm = 0.0f64;
+                for i in 0..len {
+                    let p = if s[0] < 0 { i } else { s[i + 1] as usize };
+                    let j = (p * NKV + h / (NH / NKV)) * HD;
+                    let dot: f64 = (0..HD).map(|d| q[b + d] as f64 * k[j + d] as f64).sum();
+                    let weight = (dot * scale as f64).exp();
+                    norm += weight;
+                    for d in 0..HD { sum[d] += weight * v[j + d] as f64; }
+                }
+                for d in 0..HD {
+                    let want = sum[d] / norm / (1.0 + (-gate[2 * b + HD + d] as f64).exp());
+                    assert!(got[b + d].is_finite());
+                    max_err = max_err.max((got[b + d] as f64 - want).abs());
+                }
+            }
+        }
+        eprintln!("gather pos {pos}, {t} rows, max absolute error {max_err:e}");
+        assert!(max_err < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "CUDA device"]
+fn selection_matches_sorted_scores() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    let (nbs, rows) = (65536usize, 17usize);
+    let pool = floats(g, &random(nbs * 128, 19))?;
+    let score = g.zeros::<f32>(rows * nbs)?;
+    let list = g.zeros::<i32>(rows * STRIDE)?;
+    let step = g.zeros::<i32>(2)?;
+    for (pos, count, ties) in [(2046usize, rows, false), (262144 - rows, rows, false), (262144 - rows, rows, true), (262143, 1, false)] {
+        let queries = if ties { vec![0.0; count * 512] } else { random(count * 512, 97) };
+        let q = floats(g, &queries)?;
+        g.put(&[pos as i32], &step, 0)?;
+        g.qsa_select(q.addr(), pool.addr(), score.addr(), list.addr(), 0, step.addr(), 0, count, nbs, TOP, STRIDE, 0, 0)?;
+        let scores = g.get::<f32>(&score, 0, count * nbs)?;
+        let got = g.get::<i32>(&list, 0, count * STRIDE)?;
+        for r in 0..count {
+            let nb = (pos + r + 1) / 4;
+            let s = &got[r * STRIDE..][..STRIDE];
+            if nb <= TOP { assert_eq!(s[0], -1); continue; }
+            let mut ids: Vec<_> = (0..nb).collect();
+            ids.sort_by_key(|&i| std::cmp::Reverse(scores[r * nbs + i].to_bits()));
+            ids.truncate(TOP);
+            ids.sort_unstable();
+            let want: Vec<_> = ids.iter().flat_map(|&i| 4 * i..4 * i + 4)
+                .chain(4 * nb..=pos + r).map(|i| i as i32).collect();
+            assert_eq!(s[0] as usize, want.len());
+            assert_eq!(&s[1..=want.len()], want.as_slice(), "row {r} at {pos}");
+        }
+    }
+    Ok(())
+}
