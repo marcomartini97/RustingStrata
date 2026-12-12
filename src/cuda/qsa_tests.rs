@@ -14,6 +14,15 @@ fn floats(g: &dyn Backend, x: &[f32]) -> anyhow::Result<Buf> {
     Ok(b)
 }
 
+/// Pooled keys as the kernels read them: fp16 where the cubin has QSA_HALF.
+fn pool_buf(g: &dyn Backend, x: &[f32]) -> anyhow::Result<Buf> {
+    if g.qsa_pool_bytes() == 4 { return floats(g, x); }
+    let h: Vec<u16> = x.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+    let b = g.zeros::<u16>(h.len())?;
+    g.put(&h, &b, 0)?;
+    Ok(b)
+}
+
 fn random(n: usize, mut state: u32) -> Vec<f32> {
     (0..n).map(|_| {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -102,7 +111,7 @@ fn selection_matches_sorted_scores() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let g: &dyn Backend = &gpu;
     let (nbs, rows) = (65536usize, 64usize);
-    let pool = floats(g, &random(nbs * 128, 19))?;
+    let pool = pool_buf(g, &random(nbs * 128, 19))?;
     let score = g.zeros::<f32>(rows * nbs)?;
     let list = g.zeros::<i32>(rows * STRIDE)?;
     let step = g.zeros::<i32>(2)?;
@@ -148,7 +157,7 @@ fn profile_at_depth() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
     let g: &dyn Backend = &gpu;
     let (nbs, rows) = (65536usize, 64usize);
-    let pool = floats(g, &random(nbs * 128, 19))?;
+    let pool = pool_buf(g, &random(nbs * 128, 19))?;
     let query = floats(g, &random(rows * 512, 97))?;
     let score = g.zeros::<f32>(rows * nbs)?;
     let list = g.zeros::<i32>(rows * STRIDE)?;

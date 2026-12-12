@@ -178,6 +178,8 @@ pub struct Gpu {
     turing: bool,
     /// RTX Turing QSA kernels available and enabled. Evaluated once, outside graph capture.
     qsa_tc: bool,
+    /// QSA pooled keys in fp16 (`QSA_HALF` in the cubin).
+    qsa_half: bool,
     /// Dense Qwen4 projections use a fixed workspace on the main stream only.
     dense_tc: std::sync::OnceLock<Option<dense_turing::Dense>>,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
@@ -823,13 +825,17 @@ impl Gpu {
         let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
+        let rtx_turing = (maj, min) == (7, 5) && !mma_fma && !llama_numerics();
+        // RTX Turing keeps the QSA pooled keys in fp16 (STRATA_QSA_F32=1 keeps fp32): every index score reads half
+        // the bytes, and 11 layers of a 256k context give back ~176 MB of VRAM to the experts.
+        let qsa_half = rtx_turing && !std::env::var("STRATA_QSA_F32").is_ok_and(|v| v != "0");
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        let src = if qsa_half { format!("#define QSA_HALF 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
-        let rtx_turing = (maj, min) == (7, 5) && !mma_fma && !llama_numerics();
         let qsa_tc = rtx_turing && !std::env::var("STRATA_QSA_TC").is_ok_and(|v| v == "0");
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -884,7 +890,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, qsa_tc, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, qsa_tc, qsa_half, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1549,6 +1555,7 @@ impl Backend for Gpu {
             int8_mma: self.int8_mma,
             turing: self.turing,
             qsa_tc: self.qsa_tc,
+            qsa_half: self.qsa_half,
             dense_tc: Default::default(),
             max_smem: self.max_smem,
             am,
@@ -2441,6 +2448,8 @@ impl Backend for Gpu {
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }
+
+    fn qsa_pool_bytes(&self) -> usize { if self.qsa_half { 2 } else { 4 } }
 
     fn has_qsa_gather(&self) -> bool {
         self.turing && !llama_numerics() && attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)

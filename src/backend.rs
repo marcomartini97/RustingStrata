@@ -720,6 +720,8 @@ pub trait Backend: Send {
     /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth. False keeps the tile sweep at
     /// every depth, including on backends that require a rotated query for their cache format.
     fn has_qsa_gather(&self) -> bool { false }
+    /// Bytes of one QSA pooled-key value: `qsa_pool` writes and the scores read 4 (f32) or 2 (f16).
+    fn qsa_pool_bytes(&self) -> usize { 4 }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).

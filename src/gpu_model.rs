@@ -1168,7 +1168,7 @@ impl<'a> GpuModel<'a> {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
                             // Rows of 128 floats per position, as the KV rows (`kv_bufs`): ctx / 4 blocks of 512.
-                            pool: (0..ns).map(|_| gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
+                            pool: (0..ns).map(|_| gpu.zeros::<u8>(ctx * QSA_D / QSA_POOL * gpu.qsa_pool_bytes())).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
                         })
                     } else { None },
                 }
@@ -2206,7 +2206,7 @@ impl<'a> GpuModel<'a> {
             for b in [&kc[s], &vc[s]] { mv(b, b.len() / cap, d, used)?; }
             // A pooled key per block of `QSA_POOL` rows; `d` is a multiple of it.
             // Main keeps one pooled-key buffer a slot: shift it with the slot's rows.
-            if let Some(a) = qsa { mv(&a.pool[s], 4 * QSA_D, d / QSA_POOL, used.div_ceil(QSA_POOL))?; }
+            if let Some(a) = qsa { mv(&a.pool[s], self.gpu.qsa_pool_bytes() * QSA_D, d / QSA_POOL, used.div_ceil(QSA_POOL))?; }
         }
         Ok(())
     }

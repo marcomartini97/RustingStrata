@@ -8313,6 +8313,22 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 // the top `top` blocks plus the tail of its incomplete block; rows with at most `top` complete blocks stay dense.
 #define QSA_D 128
 #define QSA_H 4
+// QSA_HALF (RTX Turing): pooled keys stored as fp16, half the bytes every score reads and half the VRAM.
+#ifndef QSA_HALF
+#define QSA_HALF 0
+#endif
+#if QSA_HALF
+typedef u16 qpool_t;
+__device__ __forceinline__ float4 qsa_key4(const qpool_t* p) {
+    uint2 v = *(const uint2*)p;
+    return make_float4(h2f((u16)(v.x & 0xffffu)), h2f((u16)(v.x >> 16)), h2f((u16)(v.y & 0xffffu)), h2f((u16)(v.y >> 16)));
+}
+__device__ __forceinline__ void qsa_put(qpool_t* p, float v) { *p = f2h(v); }
+#else
+typedef float qpool_t;
+__device__ __forceinline__ float4 qsa_key4(const qpool_t* p) { return *(const float4*)p; }
+__device__ __forceinline__ void qsa_put(qpool_t* p, float v) { *p = v; }
+#endif
 
 // grid = t / 4 + 1, block = 128 (thread d owns dim d). t raw keys at positions p0 = step[0] ..; CTA i pools block
 // p0 / 4 + i if this call completes it. Members before p0 come from `ring` (the raw keys of the last 32 positions,
@@ -8320,7 +8336,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 // verify writes: after a rollback the keys of the kept positions are still there.
 // `off`: the positions a K/V window dropped (a multiple of 128): step[0] is a cache row, the block's RoPE position is
 // its first row + off.
-extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, const float* w, const int* step, int t,
+extern "C" __global__ void qsa_pool(const float* ik, float* ring, qpool_t* pool, const float* w, const int* step, int t,
                                     int n_rot, float base, float eps, int off) {
     int d = threadIdx.x, p0 = step[0], b = p0 / 4 + blockIdx.x;
     __shared__ float sx[QSA_D];
@@ -8340,7 +8356,7 @@ extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, c
             float s = (float)sin(theta), c = (float)cos(theta);
             y = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
         }
-        pool[(size_t)b * QSA_D + d] = y;
+        qsa_put(pool + (size_t)b * QSA_D + d, y);
     }
     if (blockIdx.x == 0)
         for (int p = max(p0, p0 + t - 32); p < p0 + t; p++) ring[(p & 31) * QSA_D + d] = ik[(size_t)(p - p0) * QSA_D + d];
@@ -8353,7 +8369,7 @@ __device__ __forceinline__ float qsa_dot4(float4 a, float4 b) { return a.x * b.x
 // grid = (64, ceil(rows / 8)), block = 256: warp w of CTA (x, y) scores blocks x * 8 + w, + 512, ... for query rows
 // 8y .. 8y + 7 (row r at position step[0] + r0 + r, QSA_H normed and roped heads of QSA_D at q + r * QSA_H * QSA_D)
 // into score[r * nbs + b]; the 8 rows share each pool read.
-extern "C" __global__ void qsa_score(const float* q, const float* pool, float* score, const int* step, int r0, int rows,
+extern "C" __global__ void qsa_score(const float* q, const qpool_t* pool, float* score, const int* step, int r0, int rows,
                                      int nbs, int top) {
     __shared__ float4 sq[8 * QSA_H * QSA_D / 4];
     int r1 = blockIdx.y * 8, n = min(8, rows - r1), p0 = step[0] + r0 + r1, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -8362,7 +8378,7 @@ extern "C" __global__ void qsa_score(const float* q, const float* pool, float* s
     for (int i = threadIdx.x; i < n * QSA_H * QSA_D / 4; i += blockDim.x) sq[i] = ((const float4*)(q + (size_t)r1 * QSA_H * QSA_D))[i];
     __syncthreads();
     for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
-        float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
+        float4 k = qsa_key4(pool + (size_t)b * QSA_D + 4 * lane);
         for (int j = 0; j < n; j++) {
             int nb = (p0 + j + 1) / 4;
             if (nb <= top || b >= nb) continue;
@@ -8384,7 +8400,7 @@ extern "C" __global__ void qsa_score(const float* q, const float* pool, float* s
 //   warp_sum_scatter: 31 shuffles for 32 sums instead of 5 each. It pairs lanes by the same xor offsets in the same
 //   order (16, 8, .., 1) as warp_sum, and a float add is commutative, so each sum is warp_sum's to the bit. The relu,
 //   the head sum (heads 0 .. QSA_H - 1 in order, from 0.0f) and the final division are qsa_score's.
-extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, const float* pool, float* score, const int* step, int r0,
+extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, const qpool_t* pool, float* score, const int* step, int r0,
                                                               int rows, int nbs, int top, int R) {
     constexpr int G = 32 / QSA_H;  // rows a scatter
     extern __shared__ float4 sqs[];
@@ -8395,7 +8411,7 @@ extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, co
     __syncthreads();
     int jo = lane / QSA_H, h0 = lane & ~(QSA_H - 1);  // the sum lane `lane` ends with: row g + jo, head lane - h0
     for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
-        float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
+        float4 k = qsa_key4(pool + (size_t)b * QSA_D + 4 * lane);
         for (int g = 0; g < n; g += G) {
             // Row j scores blocks below nb_j = (p0 + j + 1) / 4 once nb_j > top (qsa_score's skips). nb_j grows with j,
             // so when the group's last row skips block b, every row does; the test is the same for the whole warp.

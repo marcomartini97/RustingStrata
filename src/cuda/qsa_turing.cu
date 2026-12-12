@@ -8,7 +8,7 @@ __device__ __forceinline__ unsigned qsa_half2(float a, float b) { return (unsign
 // Keep the leading fp16 and the rounded residual of every fp32 operand. Three tensor
 // products recover the cross terms, dropping only the product of the two residuals.
 // Reduction order and tensor core rounding can still change a close top-k decision.
-extern "C" __global__ void qsa_score_tc(const float* q, const float* pool, float* score, const int* step, int r0, int rows,
+extern "C" __global__ void qsa_score_tc(const float* q, const qpool_t* pool, float* score, const int* step, int r0, int rows,
                                         int nbs, int top) {
     constexpr int K = 32, M = 64, N = 64, WM = 2, WN = 2;
     constexpr int P = K + 8, WK = WM * 16, WQ = WN * 16, T = 32 * (M / WK) * (N / WQ), D = 128;
@@ -26,8 +26,17 @@ extern "C" __global__ void qsa_score_tc(const float* q, const float* pool, float
         for (int j = 0; j < (M + N) * K / 4 / T; j++) {
             int i = tid + j * T, r = i / (K / 4), d = i % (K / 4) * 4;
             int idx = r < M ? b0 + r : r1 * 4 + r - M;
+#if QSA_HALF
+            // fp16 keys are exact operands: no residual, so the key-residual product below goes too.
+            if (r < M) {
+                *(uint2*)(tmp + r * P + d) = idx < nbm ? *(const uint2*)(pool + (size_t)idx * D + k + d) : make_uint2(0, 0);
+                continue;
+            }
+            float4 a = idx < rows * 4 ? *(const float4*)(q + idx * D + k + d) : make_float4(0, 0, 0, 0);
+#else
             const float* src = r < M ? pool : q;
             float4 a = idx < (r < M ? nbm : rows * 4) ? *(const float4*)(src + idx * D + k + d) : make_float4(0, 0, 0, 0);
+#endif
             uint2 h = make_uint2(qsa_half2(a.x, a.y), qsa_half2(a.z, a.w));
             *(uint2*)(tmp + r * P + d) = h;
             *(uint2*)(tmp + SEP + r * P + d) =
@@ -41,7 +50,7 @@ extern "C" __global__ void qsa_score_tc(const float* q, const float* pool, float
             for (int i = 0; i < WM; i++) {
                 int o = (wb + i * 16 + lane % 16) * P + j + lane / 16 * 8;
                 ldsm4<P, true>(a[i], tmp + o);
-                ldsm4<P, true>(ad[i], tmp + SEP + o);
+                if (!QSA_HALF) ldsm4<P, true>(ad[i], tmp + SEP + o);
             }
 #pragma unroll
             for (int i = 0; i < WN; i++) {
@@ -56,7 +65,7 @@ extern "C" __global__ void qsa_score_tc(const float* q, const float* pool, float
 #pragma unroll
                     for (int t = 0; t < 2; t++) {
                         mma16816(c[i][l][t], a[i][0], a[i][1], a[i][2], a[i][3], b[l][t], b[l][t + 2]);
-                        mma16816(c[i][l][t], ad[i][0], ad[i][1], ad[i][2], ad[i][3], b[l][t], b[l][t + 2]);
+                        if (!QSA_HALF) mma16816(c[i][l][t], ad[i][0], ad[i][1], ad[i][2], ad[i][3], b[l][t], b[l][t + 2]);
                         mma16816(c[i][l][t], a[i][0], a[i][1], a[i][2], a[i][3], bd[l][t], bd[l][t + 2]);
                     }
         }
