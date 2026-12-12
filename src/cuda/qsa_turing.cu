@@ -22,26 +22,35 @@ extern "C" __global__ void qsa_score_tc(const float* q, const qpool_t* pool, flo
 #pragma unroll
     for (int k = 0; k < D; k += K) {
         if (k) __syncthreads();
-#pragma unroll
-        for (int j = 0; j < (M + N) * K / 4 / T; j++) {
-            int i = tid + j * T, r = i / (K / 4), d = i % (K / 4) * 4;
-            int idx = r < M ? b0 + r : r1 * 4 + r - M;
 #if QSA_HALF
-            // fp16 keys are exact operands: no residual, so the key-residual product below goes too.
-            if (r < M) {
-                *(uint2*)(tmp + r * P + d) = idx < nbm ? *(const uint2*)(pool + (size_t)idx * D + k + d) : make_uint2(0, 0);
-                continue;
-            }
+        // fp16 keys are exact operands: copied as stored, no residual (the key-residual product below goes too).
+#pragma unroll
+        for (int j = 0; j < M * K / 8 / T; j++) {
+            int i = tid + j * T, r = i / (K / 8), d = i % (K / 8) * 8, idx = b0 + r;
+            *(uint4*)(tmp + r * P + d) = idx < nbm ? *(const uint4*)(pool + (size_t)idx * D + k + d) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int j = 0; j < N * K / 4 / T; j++) {
+            int i = tid + j * T, r = M + i / (K / 4), d = i % (K / 4) * 4, idx = r1 * 4 + r - M;
             float4 a = idx < rows * 4 ? *(const float4*)(q + idx * D + k + d) : make_float4(0, 0, 0, 0);
-#else
-            const float* src = r < M ? pool : q;
-            float4 a = idx < (r < M ? nbm : rows * 4) ? *(const float4*)(src + idx * D + k + d) : make_float4(0, 0, 0, 0);
-#endif
             uint2 h = make_uint2(qsa_half2(a.x, a.y), qsa_half2(a.z, a.w));
             *(uint2*)(tmp + r * P + d) = h;
             *(uint2*)(tmp + SEP + r * P + d) =
                 make_uint2(qsa_half2(a.x - h2f(h.x), a.y - h2f(h.x >> 16)), qsa_half2(a.z - h2f(h.y), a.w - h2f(h.y >> 16)));
         }
+#else
+#pragma unroll
+        for (int j = 0; j < (M + N) * K / 4 / T; j++) {
+            int i = tid + j * T, r = i / (K / 4), d = i % (K / 4) * 4;
+            int idx = r < M ? b0 + r : r1 * 4 + r - M;
+            const float* src = r < M ? pool : q;
+            float4 a = idx < (r < M ? nbm : rows * 4) ? *(const float4*)(src + idx * D + k + d) : make_float4(0, 0, 0, 0);
+            uint2 h = make_uint2(qsa_half2(a.x, a.y), qsa_half2(a.z, a.w));
+            *(uint2*)(tmp + r * P + d) = h;
+            *(uint2*)(tmp + SEP + r * P + d) =
+                make_uint2(qsa_half2(a.x - h2f(h.x), a.y - h2f(h.x >> 16)), qsa_half2(a.z - h2f(h.y), a.w - h2f(h.y >> 16)));
+        }
+#endif
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < K; j += 16) {

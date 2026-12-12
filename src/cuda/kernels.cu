@@ -8377,6 +8377,30 @@ extern "C" __global__ void qsa_score(const float* q, const qpool_t* pool, float*
     if (nbm <= top) return;
     for (int i = threadIdx.x; i < n * QSA_H * QSA_D / 4; i += blockDim.x) sq[i] = ((const float4*)(q + (size_t)r1 * QSA_H * QSA_D))[i];
     __syncthreads();
+#if QSA_HALF
+    // A half-warp a block, 8 dims a lane: 16-byte loads of the fp16 keys, two blocks a warp step.
+    int hw = lane >> 4, hl = lane & 15;
+    for (int b2 = (blockIdx.x * 8 + w) * 2; b2 < nbm; b2 += gridDim.x * 16) {
+        int b = b2 + hw;
+        uint4 kv = b < nbm ? *(const uint4*)(pool + (size_t)b * QSA_D + 8 * hl) : make_uint4(0, 0, 0, 0);
+        float k[8] = {h2f((u16)(kv.x & 0xffffu)), h2f((u16)(kv.x >> 16)), h2f((u16)(kv.y & 0xffffu)), h2f((u16)(kv.y >> 16)),
+                      h2f((u16)(kv.z & 0xffffu)), h2f((u16)(kv.z >> 16)), h2f((u16)(kv.w & 0xffffu)), h2f((u16)(kv.w >> 16))};
+        for (int j = 0; j < n; j++) {
+            int nb = (p0 + j + 1) / 4;
+            if (nb <= top || b2 >= nb) continue;
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) {
+                float4 qa = sq[(j * QSA_H + h) * (QSA_D / 4) + 2 * hl], qb = sq[(j * QSA_H + h) * (QSA_D / 4) + 2 * hl + 1];
+                float d = qa.x * k[0] + qa.y * k[1] + qa.z * k[2] + qa.w * k[3] + qb.x * k[4] + qb.y * k[5] + qb.z * k[6] + qb.w * k[7];
+                for (int o = 8; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffff, d, o);
+                s += fmaxf(d, 0.0f);
+            }
+            if (hl == 0 && b < nb) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
+        }
+    }
+    return;
+#endif
     for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
         float4 k = qsa_key4(pool + (size_t)b * QSA_D + 4 * lane);
         for (int j = 0; j < n; j++) {
