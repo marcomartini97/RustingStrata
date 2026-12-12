@@ -2379,6 +2379,20 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn has_qsa_gather(&self) -> bool {
+        self.turing && !llama_numerics() && attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
+    }
+
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) && attn_prefill_gather_fits(nh, nkv, hd),
+                        "unsupported QSA gather layout (heads {nh}/{nkv}, width {hd}, KV mode {})", self.kv_mode);
+        let smem = attn_prefill_gather_smem(nh / nkv, hd) as u32;
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");

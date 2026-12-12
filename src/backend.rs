@@ -689,7 +689,7 @@ pub trait Backend: Send {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
     /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth. False keeps the tile sweep at
-    /// every depth: Vulkan has no gather kernel, and CUDA compiles it (`KERNELS`) but has no launch for it yet.
+    /// every depth, including on backends that require a rotated query for their cache format.
     fn has_qsa_gather(&self) -> bool { false }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
