@@ -1472,7 +1472,7 @@ impl<'a> GpuModel<'a> {
         // cache. Size the remaining allocations directly. Reserving another deep
         // attention pass here would leave no room for an arena on an 8 GiB card.
         let qwen_arena = auto.is_some() && qsa_on && c.arch == "qwen4exp" && gpu.name() == "cuda"
-            && range.start == 0 && last && !grow && ns == 1 && k == 0 && m.draft_model.is_none()
+            && range.start == 0 && last && !grow && ns == 1 && m.draft_model.is_none()
             && !(0..c.n_layer).any(crate::host_attn::on_host);
         let held = if qwen_arena {
             let saved = saved_lens(&layers).map(|(conv, state)| conv + state).sum::<usize>();
