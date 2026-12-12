@@ -23,7 +23,7 @@ fn random(n: usize, mut state: u32) -> Vec<f32> {
 
 // ±max in each 32-value block gives an exactly representable scale in every supported cache.
 fn kv(n: usize, seed: u32, mode: u32) -> Vec<f32> {
-    let max = match mode { 1 => 127.0 / 128.0, 2 => 7.0 / 8.0, _ => 0.75 };
+    let max: f32 = match mode { 1 => 127.0 / 128.0, 2 => 7.0 / 8.0, _ => 0.75 };
     let mut x = random(n, seed);
     for b in x.chunks_exact_mut(32) {
         for v in b.iter_mut() { *v = max.copysign(*v); }
@@ -126,6 +126,52 @@ fn selection_matches_sorted_scores() -> anyhow::Result<()> {
             assert_eq!(s[0] as usize, want.len());
             assert_eq!(&s[1..=want.len()], want.as_slice(), "row {r} at {pos}");
         }
+    }
+    Ok(())
+}
+
+// Isolate the depth-dependent pieces of one Qwen4 attention layer. The end-to-end
+// benchmark still has to run the model to account for the expert and DeltaNet work.
+#[test]
+#[ignore = "CUDA timing, uses a 256k cache"]
+fn profile_at_depth() -> anyhow::Result<()> {
+    let gpu = Gpu::new(0)?;
+    let g: &dyn Backend = &gpu;
+    let (nbs, rows) = (65536usize, 64usize);
+    let pool = floats(g, &random(nbs * 128, 19))?;
+    let query = floats(g, &random(rows * 512, 97))?;
+    let score = g.zeros::<f32>(rows * nbs)?;
+    let list = g.zeros::<i32>(rows * STRIDE)?;
+    let step = g.zeros::<i32>(2)?;
+    let q = floats(g, &random(rows * NH * HD, 81))?;
+    let gate = floats(g, &random(rows * NH * HD * 2, 123))?;
+    let n = 4 * nbs * NKV * HD;
+    let kc = g.zeros::<u16>(g.kv_words(n, HD))?;
+    let vc = g.zeros::<u16>(g.kv_words_v(n, HD))?;
+    let out = g.zeros::<f32>(rows * NH * HD)?;
+    let mw = (nbs + 1).div_ceil(32);
+    let mask = g.zeros::<u32>(rows * mw)?;
+    let measure = |f: &dyn Fn() -> anyhow::Result<()>| -> anyhow::Result<f64> {
+        f()?;
+        g.sync()?;
+        let t = std::time::Instant::now();
+        for _ in 0..10 { f()?; }
+        g.sync()?;
+        Ok(t.elapsed().as_secs_f64() * 1e5)
+    };
+    for depth in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
+        g.put(&[depth - rows as i32], &step, 0)?;
+        let score_time = measure(&|| gpu.qsa_score_launch(true, query.addr(), pool.addr(), score.addr(), step.addr(), 0, rows, nbs, TOP))?;
+        let select = |count, masked| g.qsa_select(query.addr(), pool.addr(), score.addr(), if masked { 0 } else { list.addr() },
+            if masked { mask.addr() } else { 0 }, step.addr(), 0, count, nbs, TOP, if masked { 0 } else { STRIDE }, if masked { mw } else { 0 }, 0);
+        let decode_time = measure(&|| select(1, false))?;
+        let index = measure(&|| select(rows, false))?;
+        let gather = measure(&|| g.attn_prefill_gather(q.addr(), kc.addr(), vc.addr(), gate.addr(), out.addr(), step.addr(), rows, NH, NKV,
+                                                      HD, 0.0625, list.addr(), STRIDE))?;
+        select(rows, true)?;
+        let sweep = measure(&|| g.attn_prefill_m(q.addr(), kc.addr(), vc.addr(), gate.addr(), out.addr(), step.addr(), rows, NH, NKV,
+                                                HD, 0.0625, mask.addr(), mw, 0, 0))?;
+        eprintln!("depth {depth:6}: decode index {decode_time:8.1} us, {rows} queries: score {score_time:8.1} us, index {index:8.1} us, gather {gather:8.1} us, sweep {sweep:8.1} us");
     }
     Ok(())
 }
