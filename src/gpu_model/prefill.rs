@@ -144,10 +144,19 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
     if c.hc_n > 0 {
-        at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-        at = at.max(total);
+        // PLE finishes before hc_read, so its work space only needs to cover the
+        // larger of the two operations. In ple(), the raw key (xn) dies at the
+        // first norm. The gate can reuse it, then the conv norm can reuse pk.
+        // Keep the embedding, mixer output and injection weights outside both.
+        xn = base;
+        lo = xn + hd * chunk;
+        hg = lo + c.hc_rank * chunk;
+        pk = xn + hd * chunk;
+        pq = pk + hd * chunk;
+        pv = pq + hd * chunk;
+        pg = xn;
+        pn = pk;
+        at = total.max(hg + hd * chunk).max(pv + ne * chunk);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
         total = at;
@@ -2069,6 +2078,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_mtp_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    #[test]
+    fn hc_prefill_scratch_only_aliases_dead_rows() {
+        let path = write_tiny_mtp_gguf("hc_layout", 4);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        for chunk in [1, 257, 4096] {
+            let p = super::plan(&m, chunk);
+            let l = p.lay;
+            let ne = m.cfg.n_embd * chunk;
+            let d = ne * m.cfg.hc_n;
+            // These are the simultaneously live rows in hc_read and ple, respectively.
+            for mut live in [
+                vec![(l.xn, d), (l.lo, m.cfg.hc_rank * chunk), (l.hg, d)],
+                vec![(l.xn, d), (l.pk, d)],
+                vec![(l.pk, d), (l.pq, d), (l.pv, ne), (l.pg, d)],
+                vec![(l.pg, d), (l.pn, d)],
+            ] {
+                live.extend([(0, d), (l.h, ne), (l.inj, m.cfg.hc_n * chunk), (l.mix, ne), (l.mo, ne), (l.emb, ne)]);
+                live.sort_unstable();
+                for pair in live.windows(2) { assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?}"); }
+                assert!(live.iter().all(|&(i, n)| i + n <= p.total));
+            }
+            assert_eq!(l.pg, l.xn);
+            assert_eq!(l.pn, l.pk);
+        }
     }
 
     #[test]
