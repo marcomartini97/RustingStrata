@@ -271,9 +271,12 @@ extern "C" __global__ void attn_gather_tc(const float* q, const u16* kc, const u
                 unsigned v1 = __byte_perm(v[0][a], v[1][a], 0x7632);
                 unsigned v2 = __byte_perm(v[2][a], v[3][a], 0x5410);
                 unsigned v3 = __byte_perm(v[2][a], v[3][a], 0x7632);
-                for (int i = 0; i < 4; i++) acc[j * 4 + a][i] *= resc[i & 1];
-                mma16816(acc[j * 4 + a], v0, v1, v2, v3, lo, hi);
-                mma16816(acc[j * 4 + a], v0, v1, v2, v3, lo2, hi2);
+                // Accumulating into a large running sum inside MMA truncates small
+                // updates. Compute a tile locally and fold it in with fp32 FMA.
+                float tile[4] = {};
+                mma16816(tile, v0, v1, v2, v3, lo, hi);
+                mma16816(tile, v0, v1, v2, v3, lo2, hi2);
+                for (int i = 0; i < 4; i++) acc[j * 4 + a][i] = fmaf(acc[j * 4 + a][i], resc[i & 1], tile[i]);
             }
         }
     }
