@@ -975,6 +975,16 @@ impl<'a> Model<'a> {
 
     fn ple_embedding(&self, rows: &[u64]) -> Vec<f32> {
         if rows.is_empty() { return Vec::new() }
+        // Queue every row's pages before the first read: on a page-cache miss the drive then serves the token's rows
+        // together instead of one fault at a time (decode: 16 serial faults took up to 1.8 ms a token on an NVMe
+        // drive, in front of the GPU's pass). Rows already cached cost a page-cache lookup.
+        if self.ple.as_ref().is_some_and(|p| p.direct.is_none()) && rows.len() > 1 {
+            let t = self.w.get("per_layer_token_embd.weight").unwrap();
+            let rb = t.row_bytes();
+            for &r in rows {
+                if let Some(b) = t.data.get(r as usize * rb..(r as usize + 1) * rb) { crate::weights::will_need(b.as_ptr() as usize, rb); }
+            }
+        }
         let mut emb = vec![0f32; self.cfg.n_embd];
         self.ple_read(rows, &mut emb);
         emb
