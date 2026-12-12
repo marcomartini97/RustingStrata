@@ -108,7 +108,7 @@ struct Engine {
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
     /// Prefill chunk in tokens (GPU; 0 = token by token; `dynamic` = the prompt's own buffer in the expert arena)
-    /// [default: calibrated, else 4096].
+    /// [default: calibrated, else dynamic].
     #[arg(long)]
     chunk: Option<ChunkArg>,
     /// VRAM left free on each device, in MB [default: 512 for the expert slots]. Given, it is also a floor every later
@@ -938,13 +938,14 @@ impl Engine {
             anyhow::ensure!(!ngram_cfg.is_enabled() && self.draft_model.is_none() && self.mtp_model.is_none(),
                 "MiniCPM5 speculative decoding is not implemented; use --spec-type none without a draft model");
         }
-        let auto_given = self.chunk == Some(ChunkArg::Dynamic);
+        // No --chunk and no calibrated chunk: dynamic.
+        let auto_given = self.chunk == Some(ChunkArg::Dynamic) || (self.chunk.is_none() && get("chunk").is_none());
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
         self.chunk = Some(match self.chunk {
             Some(c) => c,
-            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
+            None => get("chunk").map_or(ChunkArg::Dynamic, ChunkArg::Fixed),
         });
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
@@ -1116,7 +1117,7 @@ impl Engine {
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
     }
     fn chunk(&self) -> usize {
-        match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }
+        match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) | None => auto_min_chunk(self.ctx) }
     }
     /// The chunk a load of `m` starts from (see `GpuModel::load_part`): `--chunk dynamic` rests at its minimum when
     /// the model gets the arena, and loads the fixed chunk the loader substitutes when it does not.
@@ -5933,11 +5934,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let dynamic_on = match l.as_ref().map(|l| &l.r) {
                 Some(Runner::Gpu(g)) => g.pf_chunk_bounds().is_some(),
                 Some(_) => false,
-                None => e.chunk == Some(ChunkArg::Dynamic),
+                None => e.chunk.is_none_or(|c| c == ChunkArg::Dynamic),
             };
             let shown_chunk = match l.as_ref().map(|l| &l.r) {
                 Some(Runner::Gpu(g)) => Some(g.pf_chunk()),
-                _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
+                _ => Some(match e.chunk { Some(ChunkArg::Fixed(n)) => n, _ => auto_min_chunk(e.ctx) }),
             };
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
