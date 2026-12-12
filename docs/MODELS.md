@@ -183,6 +183,41 @@ A request's `reasoning_effort` sets the thinking level of the chat template:
 Quality: same top token as llama.cpp (1579b02) at 618 (CPU), 615 (CUDA) and 618 (Vulkan) of 640 steps. llama.cpp
 agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
+### 256k context on an 8 GB RTX 2080 SUPER (GSQ-RCO IQ3_XXS)
+
+```bash
+STRATA_CHUNK_MIN=512 STRATA_CHUNK_MAX=8192 rustingstrata serve --gpu --ctx 262144 --kv q8 --chunk dynamic \
+  --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple Qwen4-35B-A3B-ngram-BF16.gguf
+```
+
+RTX 2080 SUPER (PCIe 3.0 x16), Ryzen 9 7945HX, 64 GB RAM. `bench --pp 262016 --tg 128` on a code prompt, all eight
+routed experts, Q8 KV cache:
+
+| Build | Prefill tok/s | Decode tok/s |
+|---|---|---|
+| Before the Turing work (`--arena`) | 940.2 | 62.0 |
+| This branch | 2070.7 | 75.5 |
+
+The two-turn server check (`tools/qwen4_long_context`) passes at 260,679 prompt tokens: the three checksums from the
+start, middle and end, then the follow-up code turn on 260,797 cached tokens (2016 tok/s prefill, 67-68 tok/s decode).
+
+What the RTX Turing path (sm_75, not TU11x) does for this model:
+
+- The weight file is copied into anonymous, pinned RAM (`--arena`, the default here; `--no-arena` maps it).
+- Past 2,048 tokens the sparse attention gathers the selected cells in registers, and the index scores run on tensor
+  cores. The pooled index keys are fp16 (`STRATA_QSA_F32=1` keeps fp32), which halves their reads and leaves ~176 MB
+  more VRAM for experts.
+- `--chunk dynamic` lends the expert slots to a prompt's buffer and restores them from the RAM copy afterwards.
+- Large dense projections in a prompt go through cuBLAS with fp16 inputs and fp32 sums (`STRATA_CUBLAS=0` keeps the
+  fused kernels).
+- Decode reads the hyper-connections in three launches instead of five (`STRATA_HC_FUSED=0` keeps five).
+- A decode token queues its 16 n-gram rows before reading any. When the rows are not cached, the drive serves them
+  together. A 32k decode went from 70.7 to 78.1 tok/s.
+- `--mtp 1` works with the dynamic chunk and decodes 5-10% faster. The draft layer's 256k KV cache takes ~360 expert
+  slots, so a 256k prompt prefills ~13% slower. It stays off by default.
+- Keep the n-gram file on uncompressed storage. On btrfs, `chattr +m` set after the file was written leaves its old
+  extents compressed, and a row read from one decompresses 128 KB.
+
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
 
 ```bash
