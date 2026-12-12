@@ -136,6 +136,36 @@ impl Cache {
     }
 }
 
+impl Cache {
+    /// `chat` for a prompt with images: `keys` are its rows as `Prompt::cache_keys` names them, so a row of another
+    /// image never matches. Reuses the live sequence or the last prompt's checkpoint, and prefills the rest.
+    pub(super) fn chat_image(&mut self, m: &Model, st: &mut State, p: &rusting_strata::vision::Prompt,
+                             embs: &[Vec<Vec<f32>>], keys: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)>
+    {
+        let reused = self.resume(st, keys);
+        live.prefill_total(keys.len() - reused);
+        live.prefill_cached(reused);
+        if reused == 0 {
+            self.clear();
+            if st.pos != 0 { *st = State::new(&m.cfg); }
+        } else if reused == keys.len() {
+            self.tokens.truncate(reused);
+            return Ok((self.prompt.as_ref().unwrap().logits.clone(), reused));
+        }
+        self.prompt = None;
+        self.system = self.system.take().filter(|s| s.pos <= reused);
+        let logits = rusting_strata::vision::feed_prompt_from(m, st, p, embs, st.pos)?;
+        if self.budget > 0 {
+            self.tokens.clear();
+            self.tokens.extend_from_slice(keys);
+            if Checkpoint::bytes(st, m.cfg.n_vocab) <= self.budget {
+                self.prompt = Some(Checkpoint::save(st, &logits));
+            }
+        }
+        Ok((logits, reused))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,9 @@ pub struct Model<'a> {
     packed: cpu_moe::packed::Cache,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    /// LFM3 `rope_freqs`: per-pair divisors of the full-attention RoPE angles (1e30 leaves a pair unrotated, which
+    /// is how the file encodes partial rotation). Empty for the other architectures.
+    rope_freqs: Vec<f32>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -88,7 +91,8 @@ const PLE_HIST: usize = (PLE_KERNEL - 1) * PLE_NGRAM;
 const QSA_POOL: usize = 4;
 
 pub enum LayerState {
-    /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
+    /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k (empty for an LFM3
+    /// short convolution).
     /// Fast CPU keeps each head in value tiles (see `delta`); resume a state with the model that filled it.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim QSA keys (empty without an indexer).
@@ -117,6 +121,8 @@ impl State {
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
                 LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                // LFM3 short convolution: the last (conv_l - 1) gated inputs; no recurrent matrix.
+                LayerKind::Conv => LayerState::Recurrent { conv: vec![0.0; (c.conv_l - 1) * c.n_embd], s: Vec::new() },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
@@ -247,6 +253,29 @@ impl<'a> Model<'a> {
         self.head(&last, &Self::values(self.w.get("output_norm.weight").unwrap()))
     }
 
+    /// Feed input rows `xs` (token embeddings or image features) at the explicit RoPE positions `rope`, as
+    /// `step_embed` would one at a time, and return the logits after the last one. `ids` are the tokens the rows stand
+    /// for (qwen4exp PLE reads them). Chunked like `prefill` where `cpu_prefill_chunk` allows it.
+    pub fn prefill_rows(&self, st: &mut State, xs: Vec<Vec<f32>>, rope: &[[i32; 4]], ids: &[u32]) -> Vec<f32> {
+        assert!(xs.len() == rope.len() && xs.len() == ids.len(), "prefill_rows: {} rows, {} positions, {} ids", xs.len(), rope.len(), ids.len());
+        let chunk = self.cpu_prefill_chunk();
+        if chunk == 0 || xs.len() <= 1 || self.cfg.hc_n > 0 || self.ple.is_some() {
+            let mut logits = Vec::new();
+            for ((x, &r), &id) in xs.into_iter().zip(rope).zip(ids) { logits = self.step_embed(st, x, r, id); }
+            return logits;
+        }
+        let mut last = Vec::new();
+        let mut xs = xs.into_iter();
+        for rs in rope.chunks(chunk) {
+            let mut batch: Vec<Vec<f32>> = xs.by_ref().take(rs.len()).collect();
+            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut batch, &mut st.layers[il], st.pos, rs); }
+            st.pos += rs.len();
+            last = batch.pop().unwrap();
+        }
+        st.rope_pos = [rope[rope.len() - 1][0] + 1; 4];
+        self.head(&last, &Self::values(self.w.get("output_norm.weight").unwrap()))
+    }
+
     /// `block` of the tokens `xs` at positions `pos`, `pos + 1`, ... (RoPE positions `rope`).
     fn block_batch(&self, il: usize, xs: &mut [Vec<f32>], ls: &mut LayerState, pos: usize, rope: &[[i32; 4]]) {
         let c = &self.cfg;
@@ -254,17 +283,24 @@ impl<'a> Model<'a> {
             let w = self.f(il, w);
             xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
         };
+        let sandwich = self.sandwich();
         let hs = norm("attn_norm.weight", xs);
-        let mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        let mut mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        if sandwich { mix = norm("post_attention_norm.weight", &mix); }
         for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
-        let hs = norm("post_attention_norm.weight", xs);
-        let ffn = self.ffn_layer_batch(il, &hs);
+        let hs = norm(if sandwich { "ffn_norm.weight" } else { "post_attention_norm.weight" }, xs);
+        let mut ffn = self.ffn_layer_batch(il, &hs);
+        if sandwich { ffn = norm("post_ffw_norm.weight", &ffn); }
         for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
     }
 
     /// `deltanet` or `attention` of the normed inputs `hs` at positions `pos`, `pos + 1`, ...: the matrices once for
     /// the chunk, the recurrence, the QSA selection and the attention over the cache token by token.
     fn mixer_batch(&self, il: usize, hs: &[Vec<f32>], ls: &mut LayerState, pos: usize, rope: &[[i32; 4]]) -> Vec<Vec<f32>> {
+        if self.cfg.layers[il] == LayerKind::Conv {
+            let LayerState::Recurrent { conv, .. } = ls else { unreachable!("a short convolution keeps a conv state") };
+            return self.shortconv(il, hs, conv);
+        }
         let hr = self.dense_rot_batch(il, hs);
         let (qh, qr) = (OnceCell::new(), OnceCell::new());
         match ls {
@@ -285,9 +321,9 @@ impl<'a> Model<'a> {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
                 }).collect();
-                if self.cfg.arch == "minicpm5_moe" {
+                if matches!(self.cfg.arch.as_str(), "minicpm5_moe" | "lfm3") {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
-                        for (v, g) in y.iter_mut().zip(gate) { *v *= ops::sigmoid(g); }
+                        self.output_gate(y, &gate);
                     }
                 }
                 self.mm(&self.t(il, "attn_output.weight"), &self.dense_rot_batch(il, &out), &OnceCell::new())
@@ -617,12 +653,22 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
+        let rope_freqs = if cfg.arch == "lfm3" {
+            match w.get("rope_freqs.weight") {
+                Ok(t) => {
+                    let v = Self::values(t).into_owned();
+                    anyhow::ensure!(v.len() == cfg.n_rot / 2, "rope_freqs has {} entries for {} rotary dimensions", v.len(), cfg.n_rot);
+                    v
+                }
+                Err(_) => vec![1.0; cfg.n_rot / 2],
+            }
+        } else { Vec::new() };
         #[cfg(target_feature = "avx2")]
-        let packed = if fast_matvec && cfg.arch == "qwen4exp" {
+        let packed = if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "lfm3") {
             cpu_moe::packed::Cache::load(&w, cfg.n_layer)
         } else { Default::default() };
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
-            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new() };
+            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -1035,14 +1081,22 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut h = vec![0f32; c.n_embd];
         ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
+        let sandwich = self.sandwich();
+        let post = |y: Vec<f32>, w: &str| {
+            if !sandwich { return y; }
+            let mut out = vec![0f32; y.len()];
+            ops::rms_norm(&y, &self.f(il, w), c.eps, &mut out);
+            out
+        };
         let mix = match ls {
+            LayerState::Recurrent { conv, .. } if c.layers[il] == LayerKind::Conv => self.shortconv(il, std::slice::from_ref(&h), conv).pop().unwrap(),
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
-        for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
-        ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
+        for (a, b) in x.iter_mut().zip(&post(mix, "post_attention_norm.weight")) { *a += b; }
+        ops::rms_norm(x, &self.f(il, if sandwich { "ffn_norm.weight" } else { "post_attention_norm.weight" }), c.eps, &mut h);
         let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
-        for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
+        for (a, b) in x.iter_mut().zip(&post(ffn, "post_ffw_norm.weight")) { *a += b; }
     }
 
     /// Logits of the output head on rms_norm(x) with weights `norm`.
@@ -1136,6 +1190,32 @@ impl<'a> Model<'a> {
         (self.mv(&self.w.get("output.weight").unwrap(), &h), r)
     }
 
+    /// LFM3 normalizes each mixer and FFN output before its residual add, and the FFN reads `ffn_norm`.
+    fn sandwich(&self) -> bool { self.cfg.arch == "lfm3" }
+
+    /// The sigmoid output gate of an attention layer: one value per channel (MiniCPM5) or per head (LFM3).
+    fn output_gate(&self, out: &mut [f32], gate: &[f32]) {
+        let width = out.len() / gate.len();
+        for (oh, &g) in out.chunks_exact_mut(width).zip(gate) {
+            let g = ops::sigmoid(g);
+            for o in oh { *o *= g; }
+        }
+    }
+
+    /// LFM3 gated short convolution of the normed inputs `hs`: `in_proj` to [B | C | x], a causal depthwise
+    /// convolution of B * x over `conv_l` tokens (no activation), C times that, then `out_proj`. `conv` keeps the
+    /// last `conv_l - 1` products, oldest first.
+    fn shortconv(&self, il: usize, hs: &[Vec<f32>], conv: &mut [f32]) -> Vec<Vec<f32>> {
+        let n = self.cfg.n_embd;
+        let bcx = self.mm(&self.t(il, "shortconv.in_proj.weight"), hs, &OnceCell::new());
+        let bx: Vec<Vec<f32>> = bcx.iter().map(|r| r[..n].iter().zip(&r[2 * n..]).map(|(b, x)| b * x).collect()).collect();
+        let mut ys = delta::convolve(conv, &self.f(il, "shortconv.conv.weight"), &bx, self.cfg.conv_l, false);
+        for (y, r) in ys.iter_mut().zip(&bcx) {
+            for (v, c) in y.iter_mut().zip(&r[n..2 * n]) { *v *= c; }
+        }
+        self.mm(&self.t(il, "shortconv.out_proj.weight"), &ys, &OnceCell::new())
+    }
+
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         let hr = self.dense_rot(il, h);
         let (qr, qh) = (OnceCell::new(), OnceCell::new());
@@ -1154,7 +1234,7 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, nt) = (c.ssm_dv(), qkv.len());
-        let mut ys = delta::convolve(conv, &self.f(il, "ssm_conv1d.weight"), qkv, c.ssm_conv);
+        let mut ys = delta::convolve(conv, &self.f(il, "ssm_conv1d.weight"), qkv, c.ssm_conv, true);
         ys.par_iter_mut().for_each(|y| {
             for hd in y[..2 * nk * dk].chunks_exact_mut(dk) { ops::l2_norm(hd, c.eps); }
         });
@@ -1197,6 +1277,18 @@ impl<'a> Model<'a> {
         match self.cfg.mrope_sections {
             Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
+        }
+    }
+
+    /// `rope` of attention layer `il`. LFM3's sliding-window layers use their own base; its full-attention layers
+    /// divide each angle by `rope_freqs`.
+    fn rope_layer(&self, il: usize, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        let c = &self.cfg;
+        if c.arch != "lfm3" { return self.rope(x, kv_pos, rope_pos); }
+        if c.swa.get(il).copied().unwrap_or(false) {
+            ops::rope_neox(x, c.n_rot, kv_pos, c.rope_base_swa);
+        } else {
+            ops::rope_neox_factors(x, c.n_rot, kv_pos, c.rope_base, &self.rope_freqs);
         }
     }
 
@@ -1290,8 +1382,8 @@ impl<'a> Model<'a> {
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
         let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
-        if self.cfg.arch == "minicpm5_moe" {
-            for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
+        if matches!(self.cfg.arch.as_str(), "minicpm5_moe" | "lfm3") {
+            self.output_gate(&mut out, &self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q));
         }
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(il, &out))
     }
@@ -1316,14 +1408,14 @@ impl<'a> Model<'a> {
             let qh = &mut q[i * hd..(i + 1) * hd];
             if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
-            if use_rope { self.rope(qh, pos, rope_pos); }
+            if use_rope { self.rope_layer(il, qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
             if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
-            if use_rope { self.rope(kh, pos, rope_pos); }
+            if use_rope { self.rope_layer(il, kh, pos, rope_pos); }
         }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(v);

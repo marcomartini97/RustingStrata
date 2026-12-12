@@ -508,13 +508,10 @@ impl Runner<'_> {
     /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
     /// Returns the logits and the rows reused.
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
-        live.prefill_total(p.ids.len());
+        if !matches!(self, Runner::Cpu(..)) { live.prefill_total(p.ids.len()); }
         let (logits, reused) = match self {
-            Runner::Cpu(m, st, cache) => {
-                cache.clear();
-                *st = State::new(&m.cfg);
-                Ok((vision::feed_prompt(m, st, p, embs)?, 0))
-            }
+            // The rows of an image carry its hash (`cache_keys`), so a follow-up turn about the same image reuses them.
+            Runner::Cpu(m, st, cache) => rayon::scope(|_| cache.chat_image(m, st, p, embs, &p.cache_keys(hashes), live)),
             Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -984,6 +981,9 @@ impl Engine {
             let budget = if fast_cpu { self.cache_ram.saturating_mul(1 << 20) } else { 0 };
             return Ok(Runner::Cpu(m, State::new(&m.cfg), cpu_cache::Cache::new(budget)));
         };
+        // The GPU forwards know DeltaNet and attention layers only.
+        anyhow::ensure!(!m.cfg.layers.contains(&rusting_strata::config::LayerKind::Conv),
+            "{} has short-convolution layers, which run on the CPU only: drop --gpu (use --fast-cpu)", m.cfg.arch);
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
@@ -1547,19 +1547,21 @@ fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], pr
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
 fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    // Qwen-VL calls the placeholder <|image_pad|>, LFM3-VL <|image|>.
+    let pad_name = ["<|image_pad|>", "<|image|>"].into_iter().find(|t| tok.token_id(t).is_some()).context("tokenizer has no <|image_pad|> or <|image|>")?;
     let (start, end, pad) = (
         tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
         tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
-        tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
+        tok.token_id(pad_name).unwrap(),
     );
-    let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
+    let tokens = format!("<|vision_start|>{pad_name}<|vision_end|>");
     let mark = rusting_strata::chat::image_mark(prompt);
     let n_mark = if images.is_empty() { 0 } else { prompt.matches(mark).count() };
     let text = if n_mark == 0 {
         format!("{}{}", tokens.repeat(images.len()), prompt)
     } else {
         anyhow::ensure!(n_mark == images.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", images.len());
-        prompt.replace(mark, tokens)
+        prompt.replace(mark, &tokens)
     };
     let ids = tok.encode(&text)?;
     vision::expand_images(&ids, start, end, pad, &input.grids)
@@ -3037,7 +3039,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                        let logits = r.chat_image(&p, &input.embeddings, &input.hashes, 0, &mut _live)?.0;
                         (ids, logits)
                     }
                     None => match &video_input {

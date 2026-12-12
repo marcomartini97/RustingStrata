@@ -44,6 +44,18 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// `rope_neox` with each pair's angle divided by `factors[i]` (llama.cpp `rope_freqs`).
+pub fn rope_neox_factors(x: &mut [f32], n_rot: usize, pos: usize, base: f32, factors: &[f32]) {
+    let half = n_rot / 2;
+    for (i, &f) in factors.iter().enumerate().take(half) {
+        let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64) / f as f64;
+        let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
 /// LayerNorm over one row (`ggml_norm`, not RMS): mean/variance over all features, then `w`/`b`.
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();

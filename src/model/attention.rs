@@ -2,9 +2,10 @@
 use crate::ops;
 use rayon::prelude::*;
 
-// Qwen4 has eight queries per KV head. Four queries per task keep four cores busy.
+// Qwen4 has eight queries per KV head, LFM3 four. Four queries per task keep four cores busy.
 const HEADS: usize = 4;
 const DIM: usize = 256;
+const SMALL_DIM: usize = 128;
 const CELLS: usize = 8;
 
 /// Vectorize across independent heads and positions, keeping every sum in
@@ -58,44 +59,15 @@ pub(super) fn mix(
 ) -> Vec<f32> {
     let group = q.len() / hd / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
-    let mut out = vec![0.0; q.len()];
-    if fast && hd == DIM && group.is_multiple_of(HEADS) && cells.len() >= 2 * CELLS {
-        out.par_chunks_mut(HEADS * DIM).enumerate().for_each(|(i, ys)| {
-            let start = i * HEADS;
-            let g = start / group;
-            let row = |t: usize| (t * nkv + g) * DIM..(t * nkv + g + 1) * DIM;
-            let key = |t| -> &[f32; DIM] { k[row(t)].try_into().unwrap() };
-            let mut sc = vec![0.0; HEADS * cells.len()];
-            let qs = &q[start * DIM..(start + HEADS) * DIM];
-            let qt = queries::<DIM>(qs);
-            let (blocks, tail) = cells.as_chunks::<CELLS>();
-            for (b, block) in blocks.iter().enumerate() {
-                let scores = dots(&qt, block.map(key));
-                for t in 0..CELLS {
-                    for h in 0..HEADS { sc[h * cells.len() + b * CELLS + t] = scores[t][h] * scale; }
-                }
-            }
-            for (h, s) in sc.chunks_exact_mut(cells.len()).enumerate() {
-                let qh = &qs[h * DIM..(h + 1) * DIM];
-                for (&t, x) in tail.iter().zip(&mut s[blocks.len() * CELLS..]) {
-                    *x = qh.iter().zip(key(t)).map(|(a, b)| a * b).sum::<f32>() * scale;
-                }
-                ops::softmax_sink(s, sinks.get(start + h).copied());
-            }
-            // Read each value once for all four heads, in the original cell order.
-            let mut accum = [[0.0; DIM]; HEADS];
-            for (j, &t) in cells.iter().enumerate() {
-                let vt: &[f32; DIM] = v[row(t)].try_into().unwrap();
-                let ps: [_; HEADS] = std::array::from_fn(|h| sc[h * cells.len() + j]);
-                for d in 0..DIM {
-                    for h in 0..HEADS { accum[h][d] += ps[h] * vt[d]; }
-                }
-            }
-            ys.copy_from_slice(accum.as_flattened());
-        });
-        return out;
+    if fast && group.is_multiple_of(HEADS) && cells.len() >= 2 * CELLS {
+        // Qwen4 heads are 256 wide, LFM3 heads 128.
+        match hd {
+            DIM => return mix_tiled::<DIM>(q, k, v, nkv, group, cells, sinks, scale),
+            SMALL_DIM => return mix_tiled::<SMALL_DIM>(q, k, v, nkv, group, cells, sinks, scale),
+            _ => {}
+        }
     }
-
+    let mut out = vec![0.0; q.len()];
     let mut sc = vec![0.0; cells.len()];
     for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
         let g = i / group;
@@ -110,6 +82,49 @@ pub(super) fn mix(
             for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
         }
     }
+    out
+}
+
+/// `mix` for heads `D` wide, four query heads of one KV group per task. Same sums in the same order.
+#[allow(clippy::too_many_arguments)]
+fn mix_tiled<const D: usize>(
+    q: &[f32], k: &[f32], v: &[f32], nkv: usize, group: usize,
+    cells: &[usize], sinks: &[f32], scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0; q.len()];
+    out.par_chunks_mut(HEADS * D).enumerate().for_each(|(i, ys)| {
+        let start = i * HEADS;
+        let g = start / group;
+        let row = |t: usize| (t * nkv + g) * D..(t * nkv + g + 1) * D;
+        let key = |t| -> &[f32; D] { k[row(t)].try_into().unwrap() };
+        let mut sc = vec![0.0; HEADS * cells.len()];
+        let qs = &q[start * D..(start + HEADS) * D];
+        let qt = queries::<D>(qs);
+        let (blocks, tail) = cells.as_chunks::<CELLS>();
+        for (b, block) in blocks.iter().enumerate() {
+            let scores = dots(&qt, block.map(key));
+            for t in 0..CELLS {
+                for h in 0..HEADS { sc[h * cells.len() + b * CELLS + t] = scores[t][h] * scale; }
+            }
+        }
+        for (h, s) in sc.chunks_exact_mut(cells.len()).enumerate() {
+            let qh = &qs[h * D..(h + 1) * D];
+            for (&t, x) in tail.iter().zip(&mut s[blocks.len() * CELLS..]) {
+                *x = qh.iter().zip(key(t)).map(|(a, b)| a * b).sum::<f32>() * scale;
+            }
+            ops::softmax_sink(s, sinks.get(start + h).copied());
+        }
+        // Read each value once for all four heads, in the original cell order.
+        let mut accum = [[0.0; D]; HEADS];
+        for (j, &t) in cells.iter().enumerate() {
+            let vt: &[f32; D] = v[row(t)].try_into().unwrap();
+            let ps: [_; HEADS] = std::array::from_fn(|h| sc[h * cells.len() + j]);
+            for d in 0..D {
+                for h in 0..HEADS { accum[h][d] += ps[h] * vt[d]; }
+            }
+        }
+        ys.copy_from_slice(accum.as_flattened());
+    });
     out
 }
 
@@ -141,12 +156,14 @@ fn grouped_attention_keeps_reference_bits() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed as i32 as f32 * 2e-10
     }).collect::<Vec<_>>();
-    let (q, k, v, sinks) = (random(16 * DIM), random(128 * 2 * DIM), random(128 * 2 * DIM), random(16));
-    for n in 15..=24 {
-        let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
-        for sink in [&sinks[..], &[]] {
-            let run = |fast| mix(&q, &k, &v, 2, DIM, &cells, sink, fast);
-            assert!(run(true).iter().map(|x| x.to_bits()).eq(run(false).iter().map(|x| x.to_bits())));
+    for d in [DIM, SMALL_DIM] {
+        let (q, k, v, sinks) = (random(16 * d), random(128 * 2 * d), random(128 * 2 * d), random(16));
+        for n in 15..=24 {
+            let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
+            for sink in [&sinks[..], &[]] {
+                let run = |fast| mix(&q, &k, &v, 2, d, &cells, sink, fast);
+                assert!(run(true).iter().map(|x| x.to_bits()).eq(run(false).iter().map(|x| x.to_bits())));
+            }
         }
     }
 }

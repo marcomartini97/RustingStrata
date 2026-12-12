@@ -4,7 +4,7 @@ use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerKind { Delta, Attn }
+pub enum LayerKind { Delta, Attn, Conv }
 
 /// Standalone EAGLE3 1-layer draft head parameters.
 #[derive(Clone, Debug)]
@@ -81,6 +81,8 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        // LFM3: gated short convolutions (layers without KV heads) between full and sliding-window attention.
+        "lfm3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
@@ -358,6 +360,10 @@ pub struct ModelConfig {
     pub idx_n_head: usize,
     pub idx_head_dim: usize,
     pub idx_top_k: usize,
+    /// LFM3 short convolution width (`shortconv.l_cache`), 0 without `Conv` layers.
+    pub conv_l: usize,
+    /// RoPE base of the sliding-window layers (LFM3 `rope.freq_base_swa`); `rope_base` when the file has none.
+    pub rope_base_swa: f32,
     /// Mixer of each main layer (MTP layers are attention).
     pub layers: Vec<LayerKind>,
     pub q_gate: bool,
@@ -375,7 +381,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, lfm3)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -395,7 +401,17 @@ impl ModelConfig {
                 _ => v.as_u64().unwrap_or(0) != 0,
             }).collect()))
         };
-        let layers: Vec<LayerKind> = if let Some(rec) = flags("attention.recurrent_layers")? {
+        // LFM3 stores the KV heads per layer; a layer without any is a short convolution.
+        let kv_heads: Option<Vec<usize>> = match g.meta.get(&format!("{arch}.attention.head_count_kv")).and_then(|v| v.as_arr()) {
+            Some(a) => {
+                ensure!(a.len() >= n_layer, "{arch}.attention.head_count_kv has {} entries for {n_layer} layers", a.len());
+                Some(a[..n_layer].iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect())
+            }
+            None => None,
+        };
+        let layers: Vec<LayerKind> = if let Some(kv) = kv_heads.as_ref().filter(|_| arch == "lfm3") {
+            kv.iter().map(|&h| if h == 0 { LayerKind::Conv } else { LayerKind::Attn }).collect()
+        } else if let Some(rec) = flags("attention.recurrent_layers")? {
             rec.into_iter().map(|r| if r { LayerKind::Delta } else { LayerKind::Attn }).collect()
         } else if a.hybrid {
             let every = match opt("full_attention_interval") { 0 => 4, v => v };
@@ -489,12 +505,28 @@ impl ModelConfig {
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
+        if arch == "lfm3" {
+            ensure!(opt("attention.value_length").max(head_dim) == head_dim, "LFM3 requires equal key and value head sizes");
+            for il in (0..n_layer).filter(|&il| layers[il] == LayerKind::Attn) {
+                let gate = g.tensors.get(&format!("blk.{il}.attn_gate.weight"))
+                    .with_context(|| format!("LFM3 layer {il} lacks its attention gate"))?;
+                ensure!(gate.dims == [n_embd as u64, n_head as u64],
+                    "LFM3 layer {il} attention gate has shape {:?}, expected [{n_embd}, {n_head}]", gate.dims);
+            }
+        }
         let c = ModelConfig {
             n_layer,
             n_nextn,
             n_embd,
             n_head,
-            n_head_kv: req("attention.head_count_kv")?,
+            n_head_kv: match &kv_heads {
+                Some(kv) => {
+                    let n = kv.iter().copied().max().unwrap_or(0);
+                    ensure!(n > 0 && kv.iter().all(|&h| h == 0 || h == n), "per-layer KV heads {kv:?}: only one nonzero count is supported");
+                    n
+                }
+                None => req("attention.head_count_kv")?,
+            },
             head_dim,
             n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
             mrope_sections: g.meta.get(&format!("{arch}.rope.dimension_sections")).and_then(|v| v.as_arr()).and_then(|a| {
@@ -530,6 +562,8 @@ impl ModelConfig {
             mhc_layer_kinds,
             phys_layer,
             n_embd_ple: opt("embedding_length_per_layer_input"),
+            conv_l: if layers.contains(&LayerKind::Conv) { req("shortconv.l_cache")? } else { 0 },
+            rope_base_swa: f("rope.freq_base_swa").or(f("rope.freq_base")).unwrap_or(10000.0),
             idx_n_head: opt("attention.indexer.head_count"),
             idx_head_dim: opt("attention.indexer.key_length"),
             idx_top_k: opt("attention.indexer.top_k"),

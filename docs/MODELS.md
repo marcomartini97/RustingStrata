@@ -13,6 +13,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
+| [LFM3](#lfm3-vl-2b-on-cpu) | `lfm3` | CPU only | sampling | images with `--mmproj`; `--fast-cpu` |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA | greedy only | pass the first shard |
@@ -123,6 +124,35 @@ For many short follow-ups on AVX2, try `STRATA_CPU_PACK_MB=1152 ./run-qwen4.sh`.
 1,141 MiB of dense weights in an eight-row layout for the life of the process. It adds startup
 work and can help short prompts. The default uses temporary tiles to save RAM. Both paths
 leave the GGUF files unchanged.
+
+## LFM3-VL-2B on CPU
+
+LiquidAI's LFM3 mixes gated short convolutions (16 of 24 layers) with attention. Six attention layers see the whole
+context. The other six see the last 256 tokens. The GGUF is 1.05 GB in Q4_K_M, the vision projector 361 MB in F16.
+The launcher builds a native release and runs `--fast-cpu` with four threads, as for Qwen4. It looks for both files
+in `../llama-cpp/models/`. Set `LFM_MODEL` and `LFM_MMPROJ` to use other paths.
+
+```bash
+./run-lfm.sh
+./run-lfm.sh chat --think false --image scan.png
+echo 'Transcribe all the text in this image.' | ./run-lfm.sh chat --think false --image scan.png
+./run-lfm.sh serve --addr 127.0.0.1:8080
+./run-lfm.sh bench --pp 32 --tg 32 --reps 3
+```
+
+- The model has no GPU forward. `--gpu` stops with an error.
+- The chat template opens a `<think>` block unless `--think false`. For text extraction, `--think false` is faster.
+- A short convolution keeps only its last six inputs. A checkpoint is therefore about 1.3 MiB including the logits,
+  and the [conversation state](USAGE.md#prompt-caching) is reused as for Qwen4. This includes conversations with
+  images: a follow-up question about the same image prefills only the new text.
+- The launcher sets `STRATA_CPU_PACK_MB=1024`. This keeps 720 MiB of Q4_K matrices in the eight-row AVX2 layout,
+  a few percent faster on short prompts and decode. Set it to 0 to save that RAM.
+- The launcher caps an image at 1024 tokens (`STRATA_IMAGE_MAX_TOKENS`, about one megapixel). A 1000x640 invoice
+  takes 620 tokens: 12 to 16 s to encode, 18 s to prefill, then about 11 tok/s on the i5-8365U. Raise the cap for
+  small print. Encoding and prefill time grow with the token count, the encoder's attention faster than linearly.
+- Video input is not supported for LFM3-VL.
+- `generate` sends the prompt without the chat template, and this model then often stops at once. Use `chat` or
+  `serve`.
 
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 

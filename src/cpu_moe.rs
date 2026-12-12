@@ -2976,7 +2976,7 @@ pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
 }
 
 /// Read once: `int_dot` and `int_dot4` ask per matrix, on every token and layer.
-fn prefer_shared_int() -> bool {
+pub(crate) fn prefer_shared_int() -> bool {
     static PREFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PREFER.get_or_init(|| std::env::var("STRATA_CPU_SHARED_INT").as_deref() == Ok("1")
         || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))

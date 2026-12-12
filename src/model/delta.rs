@@ -5,9 +5,9 @@ use rayon::prelude::*;
 
 const TILE: usize = 32;
 
-/// Causal depthwise convolution and SiLU. Every window can read the original history
-/// and the projected tokens directly. Shift the history just once after the batch.
-pub(super) fn convolve(history: &mut [f32], w: &[f32], rows: &[Vec<f32>], width: usize) -> Vec<Vec<f32>> {
+/// Causal depthwise convolution, then SiLU when `silu` (DeltaNet; LFM3's short convolution has none). Every window
+/// can read the original history and the projected tokens directly. Shift the history just once after the batch.
+pub(super) fn convolve(history: &mut [f32], w: &[f32], rows: &[Vec<f32>], width: usize, silu: bool) -> Vec<Vec<f32>> {
     let channels = rows[0].len();
     debug_assert_eq!(history.len(), (width - 1) * channels);
     debug_assert_eq!(w.len(), width * channels);
@@ -17,7 +17,7 @@ pub(super) fn convolve(history: &mut [f32], w: &[f32], rows: &[Vec<f32>], width:
         for (k, row) in window.iter().enumerate() {
             for ((v, &x), coeff) in y.iter_mut().zip(*row).zip(w.chunks_exact(width)) { *v += x * coeff[k]; }
         }
-        for v in &mut y { *v = ops::silu(*v); }
+        if silu { for v in &mut y { *v = ops::silu(*v); } }
         y
     }).collect();
     let keep = rows.len().min(width - 1);
@@ -75,7 +75,7 @@ pub(super) fn update(
 #[test]
 fn convolution_windows_match_one_step_at_a_time() {
     let channels = 13;
-    for width in [1, 2, 4, 7] {
+    for (width, silu) in [(1, true), (2, true), (4, true), (7, true), (4, false), (7, false)] {
         let weights = (0..width * channels).map(|i| (i as f32 - 24.0) * 0.0123).collect::<Vec<_>>();
         let mut history = vec![0.0; (width - 1) * channels];
         let mut reference = history.clone();
@@ -83,14 +83,14 @@ fn convolution_windows_match_one_step_at_a_time() {
         for n in [1, 2, 17, 3, 1] {
             let rows = (pos..pos+n).map(|t| (0..channels).map(|j| ((17*t+j) % 31) as f32 * 0.1).collect()).collect::<Vec<_>>();
             pos += n;
-            let got = convolve(&mut history, &weights, &rows, width);
+            let got = convolve(&mut history, &weights, &rows, width, silu);
             assert_eq!(got.len(), n);
             for (row, actual) in rows.iter().zip(got) {
                 for ch in 0..channels {
                     let mut acc = 0.0;
                     for j in 0..width-1 { acc += reference[j * channels + ch] * weights[ch * width + j]; }
                     acc += row[ch] * weights[ch * width + width - 1];
-                    assert_eq!(actual[ch].to_bits(), ops::silu(acc).to_bits());
+                    assert_eq!(actual[ch].to_bits(), if silu { ops::silu(acc) } else { acc }.to_bits());
                 }
                 if width > 1 {
                     reference.copy_within(channels.., 0);

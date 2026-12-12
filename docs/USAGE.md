@@ -630,8 +630,8 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 |---|---|
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
-| `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill chunk. The engine defaults to 32. The Qwen4 launcher uses 256. |
-| `STRATA_CPU_PACK_MB` | MiB to keep packed Qwen4 Q4_K and Q8_0 dense weights in RAM on AVX2 with `--fast-cpu`. Defaults to 0. The engine can still pack small tiles temporarily during prefill. |
+| `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill chunk. The engine defaults to 32. The Qwen4 and LFM3 launchers use 256. |
+| `STRATA_CPU_PACK_MB` | MiB to keep packed Qwen4 and LFM3 Q4_K and Q8_0 dense weights in RAM on AVX2 with `--fast-cpu`. Defaults to 0. The engine can still pack small tiles temporarily during prefill. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |

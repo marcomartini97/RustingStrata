@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V }
+pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, Lfm3Vl }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
@@ -19,6 +19,7 @@ impl ProjectorKind {
             "gemma4uv" => Self::Gemma4Uv,
             "glm4v" => Self::Glm4V,
             "inkling2v" => Self::Inkling2V,
+            "lfm3vl" => Self::Lfm3Vl,
             _ => return None,
         })
     }
@@ -85,7 +86,7 @@ impl ClipConfig {
         let image_size = u("clip.vision.image_size")?;
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
+            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::Lfm3Vl => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
         };
         if kind == ProjectorKind::Gemma4Uv {
@@ -113,11 +114,14 @@ impl ClipConfig {
             ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, 100.0),
             ProjectorKind::Gemma4Uv => (true, MergeKind::None, 100.0),
             ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
+            // LFM3-VL: axial RoPE with base 1e6 (the file has no key for it), RMS norms in the tower.
+            ProjectorKind::Lfm3Vl => (true, MergeKind::SpatialReorder, 1_000_000.0),
         };
         let patch_area = patch_size * patch_size * n_merge * n_merge;
         let (min_tok, max_tok) = match kind {
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv => (40, 280),
             ProjectorKind::Inkling2V => (1, 4096),
+            ProjectorKind::Lfm3Vl => (64, 16384),
             _ => (8, 4096),
         };
         // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.

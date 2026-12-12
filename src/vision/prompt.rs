@@ -102,24 +102,31 @@ pub fn next_text_position(p0: i32, width: usize, height: usize) -> i32 { p0 + wi
 /// Feed the expanded prompt through the CPU model: text tokens use the model's embeddings, image tokens the
 /// projector rows. Returns the logits after the last token and leaves `st.rope_pos` at the first text position.
 pub fn feed_prompt(m: &Model, st: &mut State, p: &Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    feed_prompt_from(m, st, p, embs, 0)
+}
+
+/// `feed_prompt` of the rows from `start` on, into a state that already holds the rows before it.
+pub fn feed_prompt_from(m: &Model, st: &mut State, p: &Prompt, embs: &[Vec<Vec<f32>>], start: usize) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(start < p.ids.len() && st.pos == start, "feed from row {start} of {} into a state at {}", p.ids.len(), st.pos);
     anyhow::ensure!(embs.len() == p.images.len(), "prompt has {} image(s), got {} embedding set(s)", p.images.len(), embs.len());
     for (span, e) in p.images.iter().zip(embs) {
         anyhow::ensure!(e.len() == span.n_tokens(), "image at {} has {} embeddings, expected {}", span.start, e.len(), span.n_tokens());
     }
-    let mut logits = Vec::new();
     let mut img = 0;
     let mut row = 0;
-    for (i, &id) in p.ids.iter().enumerate() {
+    let xs: Vec<Vec<f32>> = p.ids.iter().enumerate().filter_map(|(i, &id)| {
         let x = if let Some(span) = p.images.get(img) && i >= span.start && i < span.start + span.n_tokens() {
-            let x = embs[img][row].clone();
+            let x = (i >= start).then(|| embs[img][row].clone());
             row += 1;
             if row == span.n_tokens() { img += 1; row = 0; }
             x
         } else {
-            m.embed(id)
+            (i >= start).then(|| m.embed(id))
         };
-        logits = m.step_embed(st, x, p.positions[i], id);
-    }
+        x
+    }).collect();
+    // Image tokens are most of such a prompt: prefill them in chunks where the model can.
+    let logits = m.prefill_rows(st, xs, &p.positions[start..], &p.ids[start..]);
     st.rope_pos = [p.next_position; 4];
     Ok(logits)
 }

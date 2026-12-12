@@ -20,11 +20,15 @@ fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
 pub struct VisionProjector {
     pub model: ClipModel,
+    /// The file's path, size and modification time: the key of its int8 weights in `q8`.
+    key: String,
 }
 
 impl VisionProjector {
     pub fn open(path: &Path) -> anyhow::Result<VisionProjector> {
-        Ok(VisionProjector { model: ClipModel::open(path)? })
+        let meta = std::fs::metadata(path).ok();
+        let key = format!("{}:{:?}:{:?}", path.display(), meta.as_ref().map(|m| m.len()), meta.and_then(|m| m.modified().ok()));
+        Ok(VisionProjector { model: ClipModel::open(path)?, key })
     }
 
     pub fn cfg(&self) -> &ClipConfig { &self.model.cfg }
@@ -64,7 +68,12 @@ impl VisionProjector {
             return Ok(PreprocessedImage { width, height, rgb });
         }
         let (w, h) = smart_resize(img.width() as usize, img.height() as usize, c.merge_align(), c.image_min_pixels, c.image_max_pixels);
-        let resized = resize_bilinear(img, w, h);
+        // LFM3-VL's processor resizes bicubic (PIL resample 3); small text keeps sharper edges than bilinear.
+        let resized = if c.kind == ProjectorKind::Lfm3Vl && (w, h) != (img.width() as usize, img.height() as usize) {
+            image::imageops::resize(img, w as u32, h as u32, image::imageops::FilterType::CatmullRom)
+        } else {
+            resize_bilinear(img, w, h)
+        };
         PreprocessedImage::from_u8(w, h, resized.as_raw(), c.image_mean, c.image_std)
     }
 
@@ -116,6 +125,7 @@ impl VisionProjector {
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
+            ProjectorKind::Lfm3Vl => encode_lfm3vl(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
     }
@@ -325,6 +335,221 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&Pr
     add_bias_rows(&mut out, &mm2_b, c.projection_dim);
 
     rows(out, n_merged, c.projection_dim)
+}
+
+/// LFM3-VL vision tower and projector (HF `Lfm3VlVisionModel` + `Lfm3VlMultiModalProjector`, llama.cpp
+/// `mtmd_graph_lfm3vl`). The tower runs in raster order, which the depthwise convolutions need; attention does not
+/// care about the order, and the 2x2 blocks are gathered only for the projector, as llama.cpp does.
+/// - patchifier: the still image fills both temporal slots, so the two kernels add up; no bias; RMS `embedding_norm`
+/// - each layer: x += op(rms(x)), x += swiglu(rms(x)); op is a gated 3x3 depthwise convolution
+///   (`in_proj` -> [B | C | x], C * conv(B * x), `out_proj`) or bidirectional GQA attention with per-head RMS q/k
+///   norms and axial RoPE (pairs (i, i + d/2): the first quarter of pairs by row, the next by column)
+/// - projector: LayerNorm (eps 1e-6) per patch, 2x2 merge, `mm.0` + erf GELU + `mm.2`
+fn encode_lfm3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+    let c = &p.model.cfg;
+    let m = c.n_merge;
+    let (nx, ny, mx, my) = merge_shape(c, img)?;
+    let (n, e, ps) = (nx * ny, c.n_embd, c.patch_size);
+    let area = ps * ps * 3;
+    let t0 = std::time::Instant::now();
+
+    let mut w = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(area))?);
+    if p.model.has("v.patch_embd.weight.1") {
+        let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(area))?);
+        for (a, b) in w.iter_mut().zip(&w1) { *a += b; }
+    }
+    anyhow::ensure!(w.len() == e * area, "lfm3vl: patch embedding is {} values, expected {}", w.len(), e * area);
+    let mut patches = vec![0f32; n * area];
+    patches.par_chunks_mut(area).enumerate().for_each(|(q, patch)| {
+        let (px, py) = (q % nx, q / nx);
+        for ky in 0..ps {
+            for kx in 0..ps {
+                for ch in 0..3 {
+                    patch[kx + ps * ky + ps * ps * ch] = img.rgb[((py * ps + ky) * img.width + px * ps + kx) * 3 + ch];
+                }
+            }
+        }
+    });
+    const ROWS: usize = 32;
+    let mut x = vec![0f32; n * e];
+    x.par_chunks_mut(ROWS * e).zip(patches.par_chunks(ROWS * area)).for_each(|(o, pt)| {
+        crate::weights::sgemm_nt(pt, &w, o, pt.len() / area, e, area, e, 1.0);
+    });
+    drop(patches);
+    let mut x = rms_norm_all(&x, e, &p.model.to_f32("v.embedding_norm.weight")?, c.eps);
+
+    let scale = 1.0 / (c.d_head as f32).sqrt();
+    let (nh, nkv, hd) = (c.n_head, c.n_head_kv.max(1), c.d_head);
+    anyhow::ensure!(nh % nkv == 0 && nh * hd == e, "lfm3vl: {nh} heads, {nkv} KV heads of {hd} for width {e}");
+    let mat = |name: &str, input: &[f32]| -> anyhow::Result<Vec<f32>> {
+        let t = p.model.tensor(name)?;
+        anyhow::ensure!(t.cols * n == input.len(), "lfm3vl: {name} reads {} columns", t.cols);
+        Ok(q8::matmul(p, name, &t, input, n))
+    };
+    for il in 0..c.n_layer {
+        let name = |s: &str| format!("v.blk.{il}.{s}");
+        let h = rms_norm_all(&x, e, &p.model.to_f32(&name("ln1.weight"))?, c.eps);
+        let op = if p.model.has(&name("conv2d_in_proj.weight")) {
+            let proj = mat(&name("conv2d_in_proj.weight"), &h)?;
+            let gated: Vec<f32> = proj.par_chunks(3 * e).flat_map_iter(|r| (0..e).map(move |j| r[j] * r[2 * e + j])).collect();
+            let kw = p.model.to_f32(&name("conv2d_spatial.weight"))?;
+            let k = ((kw.len() / e) as f64).sqrt() as usize;
+            anyhow::ensure!(k * k * e == kw.len() && k % 2 == 1, "lfm3vl: layer {il} conv kernel has {} values", kw.len());
+            // Taps channel-major for the inner loop: tw[tap][ch].
+            let tw: Vec<f32> = (0..k * k).flat_map(|t| kw.iter().skip(t).step_by(k * k).copied().collect::<Vec<_>>()).collect();
+            let r = (k / 2) as isize;
+            let mut y = vec![0f32; n * e];
+            y.par_chunks_mut(e).enumerate().for_each(|(q, yr)| {
+                let (py, px) = ((q / nx) as isize, (q % nx) as isize);
+                for dy in -r..=r {
+                    let sy = py + dy;
+                    if sy < 0 || sy >= ny as isize { continue; }
+                    for dx in -r..=r {
+                        let sx = px + dx;
+                        if sx < 0 || sx >= nx as isize { continue; }
+                        let src = &gated[(sy as usize * nx + sx as usize) * e..][..e];
+                        let tap = &tw[(((dy + r) * k as isize + dx + r) as usize) * e..][..e];
+                        for ((o, &g), &t) in yr.iter_mut().zip(src).zip(tap) { *o += g * t; }
+                    }
+                }
+                for (o, &cg) in yr.iter_mut().zip(&proj[q * 3 * e + e..q * 3 * e + 2 * e]) { *o *= cg; }
+            });
+            drop((proj, gated));
+            mat(&name("conv2d_out_proj.weight"), &y)?
+        } else {
+            let mut q = mat(&name("attn_q.weight"), &h)?;
+            let mut kk = mat(&name("attn_k.weight"), &h)?;
+            let vv = mat(&name("attn_v.weight"), &h)?;
+            let (qn, kn) = (p.model.to_f32(&name("attn_q_norm.weight"))?, p.model.to_f32(&name("attn_k_norm.weight"))?);
+            let rope = |rows: &mut [f32], width: usize, norm: &[f32]| {
+                rows.par_chunks_mut(width).enumerate().for_each(|(t, row)| {
+                    let (py, px) = ((t / nx) as i32, (t % nx) as i32);
+                    for head in row.chunks_exact_mut(hd) {
+                        rms_norm_nw(head, norm, c.eps);
+                        ops::rope_vision(head, py, px, c.rope_theta);
+                    }
+                });
+            };
+            rope(&mut q, e, &qn);
+            rope(&mut kk, nkv * hd, &kn);
+            // GQA: query head h reads KV head h / (nh / nkv); repeat them for the MHA kernel.
+            let rep = nh / nkv;
+            let expand = |src: &[f32]| -> Vec<f32> {
+                src.par_chunks(nkv * hd).flat_map_iter(|row| (0..nh).flat_map(move |h| row[(h / rep) * hd..][..hd].iter().copied())).collect()
+            };
+            let (k_full, v_full) = (expand(&kk), expand(&vv));
+            let a = if gpu_enabled() { attention(&q, &k_full, &v_full, n, nh, hd, scale) } else {
+                let mut a = vec![0f32; n * e];
+                attention_cpu(&q, &k_full, &v_full, n, nh, hd, scale, &mut a, softmax_fast);
+                a
+            };
+            mat(&name("attn_out.weight"), &a)?
+        };
+        for (a, b) in x.iter_mut().zip(&op) { *a += b; }
+        let h = rms_norm_all(&x, e, &p.model.to_f32(&name("ln2.weight"))?, c.eps);
+        let mut g = mat(&name("ffn_gate.weight"), &h)?;
+        let u = mat(&name("ffn_up.weight"), &h)?;
+        g.par_iter_mut().zip(u.par_iter()).for_each(|(a, b)| *a = ops::silu(*a) * b);
+        let d = mat(&name("ffn_down.weight"), &g)?;
+        for (a, b) in x.iter_mut().zip(&d) { *a += b; }
+    }
+
+    let xn = layer_norm_all(&x, e, &p.model.to_f32("mm.input_norm.weight")?, &p.model.to_f32("mm.input_norm.bias")?, 1e-6);
+    let feat = e * m * m;
+    let n_merged = mx * my;
+    let mut merged = vec![0f32; n_merged * feat];
+    merged.par_chunks_mut(feat).enumerate().for_each(|(b, dst)| {
+        let (bx, by) = (b % mx, b / mx);
+        for dy in 0..m {
+            for dx in 0..m {
+                let q = (by * m + dy) * nx + bx * m + dx;
+                dst[(dy * m + dx) * e..][..e].copy_from_slice(&xn[q * e..(q + 1) * e]);
+            }
+        }
+    });
+    let mm0 = p.model.tensor("mm.0.weight")?;
+    let mut hid = q8::matmul(p, "mm.0.weight", &mm0, &merged, n_merged);
+    add_bias_rows(&mut hid, &p.model.tensor("mm.0.bias")?, mm0.rows);
+    hid.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+    let mm2 = p.model.tensor("mm.2.weight")?;
+    anyhow::ensure!(mm2.rows == c.projection_dim, "lfm3vl: mm.2 has {} rows for projection {}", mm2.rows, c.projection_dim);
+    let mut out = q8::matmul(p, "mm.2.weight", &mm2, &hid, n_merged);
+    add_bias_rows(&mut out, &p.model.tensor("mm.2.bias")?, c.projection_dim);
+    if dbg() { eprintln!("lfm3vl: {nx}x{ny} patches, {n_merged} tokens in {:.2} s", t0.elapsed().as_secs_f32()); }
+    rows(out, n_merged, c.projection_dim)
+}
+
+/// Int8 matmuls for the LFM3-VL tower on the CPU: each matrix is quantized to Q8_0 once per projector file and kept
+/// in the eight-row AVX2 layout of the text model's packed weights; activations go to Q8_K. About 190 MiB for
+/// LFM3-VL. The GPU (`--gpu` vision), a CPU without AVX2 and `STRATA_VISION_F16=1` use `matmul` on the file's F16.
+mod q8 {
+    use super::*;
+
+    pub(super) fn matmul(p: &VisionProjector, name: &str, w: &Tensor, x: &[f32], n: usize) -> Vec<f32> {
+        #[cfg(target_feature = "avx2")]
+        if !gpu_enabled() && std::env::var_os("STRATA_VISION_F16").is_none()
+            && let Some(m) = packed(p, name, w)
+        {
+            let xq: Vec<_> = x.par_chunks(w.cols).map(crate::cpu_moe::quantize_q8k).collect();
+            let ys = m.mm(&xq, 1.0);
+            let mut out = vec![0f32; n * w.rows];
+            out.par_chunks_mut(w.rows).zip(ys.par_iter()).for_each(|(d, s)| d.copy_from_slice(s));
+            return out;
+        }
+        let mut out = vec![0f32; n * w.rows];
+        super::matmul(w, x, n, &mut out);
+        out
+    }
+
+    #[cfg(target_feature = "avx2")]
+    type Cache = Option<(String, std::collections::HashMap<String, std::sync::Arc<crate::cpu_moe::packed::Matrix>>)>;
+    #[cfg(target_feature = "avx2")]
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+
+    /// `w` as packed Q8_0, built at its first use; only the last projector file's matrices are kept.
+    #[cfg(target_feature = "avx2")]
+    fn packed(p: &VisionProjector, name: &str, w: &Tensor) -> Option<std::sync::Arc<crate::cpu_moe::packed::Matrix>> {
+        if w.rows % 8 != 0 || w.cols % 256 != 0 || crate::cpu_moe::prefer_shared_int() { return None; }
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|(k, _)| *k != p.key) { *g = Some((p.key.clone(), Default::default())); }
+        let map = &mut g.as_mut()?.1;
+        if let Some(m) = map.get(name) { return Some(m.clone()); }
+        let rb = w.cols / 32 * 34;
+        let mut bytes = vec![0u8; w.rows * rb];
+        bytes.par_chunks_mut(rb).enumerate().for_each_init(|| vec![0f32; w.cols], |row, (r, dst)| {
+            w.row(r, row);
+            quantize_q8_0(row, dst);
+        });
+        let t = Tensor { ty: GgmlType::Q8_0, cols: w.cols, rows: w.rows, data: &bytes, scale: 1.0 };
+        let m = std::sync::Arc::new(crate::cpu_moe::packed::Matrix::pack(t, usize::MAX)?);
+        map.insert(name.to_string(), m.clone());
+        Some(m)
+    }
+
+    /// ggml `quantize_row_q8_0_ref`: blocks of 32 as an f16 scale and 32 rounded int8 values.
+    pub(super) fn quantize_q8_0(x: &[f32], out: &mut [u8]) {
+        for (b, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+            let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            o[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for (q, v) in o[2..].iter_mut().zip(b) { *q = (v * id).round() as i8 as u8; }
+        }
+    }
+
+    #[test]
+    fn q8_0_round_trips_within_half_a_step() {
+        let x: Vec<f32> = (0..64).map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.173).collect();
+        let mut q = vec![0u8; 68];
+        quantize_q8_0(&x, &mut q);
+        let t = Tensor { ty: GgmlType::Q8_0, cols: 64, rows: 1, data: &q, scale: 1.0 };
+        let mut y = vec![0f32; 64];
+        t.row(0, &mut y);
+        for (b, (xs, ys)) in x.chunks(32).zip(y.chunks(32)).enumerate() {
+            let step = xs.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            for (a, c) in xs.iter().zip(ys) { assert!((a - c).abs() <= step * 0.51, "block {b}: {a} vs {c}"); }
+        }
+    }
 }
 
 /// Gemma 4 vision tower: `2*x-1` patches, x/y learned position tables, RMS ViT with split NEOX RoPE,
@@ -1024,13 +1249,43 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: u
         get(b, &ob, &mut out)
     });
     if done.is_some() { return out; }
-    attention_cpu(q, k, v, n, n_head, d_head, scale, &mut out);
+    attention_cpu(q, k, v, n, n_head, d_head, scale, &mut out, ops::softmax);
     out
+}
+
+/// `exp` for softmax inputs (`x <= 0`), within 2 ulp: Cody-Waite reduction by ln 2 and a degree-6 polynomial,
+/// branch-free so a row of them vectorizes. A scalar `exp` per score was most of a 2,480-patch LFM3-VL attention.
+#[inline(always)]
+fn exp_fast(x: f32) -> f32 {
+    let x = x.max(-87.0);
+    let n = (x * std::f32::consts::LOG2_E + 0.5).floor();
+    let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_5 + r * (0.008_333_6 + r * 0.001_398_2)))));
+    p * f32::from_bits(((n as i32 + 127) << 23) as u32)
+}
+
+/// `ops::softmax` with `exp_fast`.
+fn softmax_fast(x: &mut [f32]) {
+    let m = x.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    for v in x.iter_mut() { *v = exp_fast(*v - m); }
+    let s: f32 = x.iter().sum();
+    let inv = 1.0 / s;
+    for v in x { *v *= inv; }
+}
+
+#[test]
+fn exp_fast_matches_exp() {
+    for i in 0..=86_900 { // inputs below -87 are clamped there; their exp is under 2e-38
+        let x = -(i as f32) * 1e-3;
+        let (a, b) = (exp_fast(x), x.exp());
+        assert!((a - b).abs() <= 3e-7 * b, "{x}: {a} vs {b}");
+    }
 }
 
 /// Head-major tiled CPU attention: transposes Q/K to `[n_head][n][d_head]` and V to `[n_head][d_head][n]` so both
 /// `Q * K^T` and `S * V` run as contiguous register-blocked GEMMs instead of striding across all heads per token.
-fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, scale: f32, out: &mut [f32]) {
+#[allow(clippy::too_many_arguments)]
+fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, scale: f32, out: &mut [f32], softmax: fn(&mut [f32])) {
     let n_embd = n_head * d_head;
     let hd = n * d_head;
     let mut qh = vec![0f32; n_head * hd];
@@ -1060,7 +1315,7 @@ fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_hea
             let q_blk = &q_h[q0 * d_head..(q0 + bq) * d_head];
             let s_blk = &mut scores[..bq * n];
             crate::weights::sgemm_nt(q_blk, k_h, s_blk, bq, n, d_head, n, scale);
-            for qi in 0..bq { ops::softmax(&mut s_blk[qi * n..(qi + 1) * n]); }
+            for qi in 0..bq { softmax(&mut s_blk[qi * n..(qi + 1) * n]); }
             crate::weights::sgemm_nt(s_blk, v_h, o_blk, bq, d_head, n, d_head, 1.0);
         });
     });
@@ -1142,7 +1397,7 @@ mod tests {
         let k: Vec<f32> = (0..len).map(|i| ((i * 31 + 7) % 89) as f32 * 0.01 - 0.4).collect();
         let v: Vec<f32> = (0..len).map(|i| ((i * 13 + 5) % 83) as f32 * 0.01 - 0.3).collect();
         let mut got = vec![0f32; len];
-        attention_cpu(&q, &k, &v, n, n_head, d_head, scale, &mut got);
+        attention_cpu(&q, &k, &v, n, n_head, d_head, scale, &mut got, ops::softmax);
         let mut expected = vec![0f32; len];
         let mut scores = vec![0f32; n];
         for t in 0..n {
