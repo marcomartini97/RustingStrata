@@ -148,8 +148,15 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 
 /// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
 /// and their copy at `save_state`, block scores (rows of `nbs`), cell lists (rows of `sst`: decode rows 0 .. `TMAX`,
-/// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`), prefill masks (rows of `mw` words).
-struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
+/// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`). The tile sweep writes a mask of
+/// `mw` words per row into the same allocation. Only one layout is live per attention launch.
+struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
+
+fn qsa_output_words(ctx: usize, top_k: usize, chunk: usize) -> usize {
+    let lists = chunk.max(TMAX) * (1 + top_k + QSA_POOL);
+    let masks = chunk.next_multiple_of(64) * (ctx / QSA_POOL + 1).div_ceil(32);
+    lists.max(masks)
+}
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
 const QSA_POOL: usize = 4;
@@ -1453,13 +1460,24 @@ impl<'a> GpuModel<'a> {
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
-        let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
         let qsa_reserve = if qsa_on {
-            4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
+            4 * qsa_output_words(ctx, c.idx_top_k, auto_cap.max(pf_min))
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
-        let held = vram_margin.max(1536 << 20).max(att_reserve);
+        // A single Qwen4 slot with fixed device KV already owns every layer's full
+        // cache. Size the remaining allocations directly. Reserving another deep
+        // attention pass here would leave no room for an arena on an 8 GiB card.
+        let qwen_arena = auto.is_some() && qsa_on && c.arch == "qwen4exp" && gpu.name() == "cuda"
+            && range.start == 0 && last && !grow && ns == 1 && k == 0 && m.draft_model.is_none()
+            && !(0..c.n_layer).any(crate::host_attn::on_host);
+        let held = if qwen_arena {
+            let saved = saved_lens(&layers).map(|(conv, state)| conv + state).sum::<usize>();
+            let index = 4 * (QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * c.n_layer * QSA_RING);
+            // CUDA Turing uses the fp16 prefill GEMM and needs no int8 activation panel.
+            let lazy = if gpu.has_qsa_gather() && !gpu.int8_gemm(GgmlType::Q8_0) { LAZY_FIXED } else { lazy_scratch(c, auto_cap) };
+            vram_margin.saturating_add(qsa_reserve + index + saved + after_pools(&*gpu, m) + lazy + (16 << 20))
+        } else { vram_margin.max(1536 << 20).max(att_reserve) };
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
@@ -1474,7 +1492,8 @@ impl<'a> GpuModel<'a> {
         };
         let pf_max = match auto {
             Some(_) if arena_bytes > pf_slab_rest + (64 << 20) => {
-                prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min))
+                let fit = prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min));
+                if qwen_arena { (fit / 256 * 256).max(pf_min) } else { fit }
             }
             _ => pf_min,
         };
@@ -1568,12 +1587,10 @@ impl<'a> GpuModel<'a> {
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
-            let rows = pf_rows.next_multiple_of(64);
-            // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
-            let sel_rows = TMAX.max(pf_rows);
+            let words = qsa_output_words(ctx, c.idx_top_k, pf_rows);
             let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
-                           sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
+                           sel: gpu.zeros::<i32>(words)?, top, nbs, sst, mw })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
@@ -5313,6 +5330,15 @@ mod tests {
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
+
+    #[test]
+    fn qsa_output_holds_both_layouts() {
+        let words = super::qsa_output_words;
+        assert_eq!(words(262144, 2048, 4096), 4096 * 2053);
+        assert_eq!(words(262144, 2048, 4097), 4160 * 2049);
+        assert_eq!(words(524288, 2048, 4096), 4096 * 4097);
+        assert_eq!(words(262144, 2048, 0), super::TMAX * 2053);
+    }
 
     #[test]
     fn draft_head_excludes_saved_image_keys() {

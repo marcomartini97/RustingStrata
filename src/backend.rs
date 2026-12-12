@@ -32,6 +32,9 @@ impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
+    /// Resize a view of a live arena. The caller checks the bounds against the
+    /// original allocation. Keep one owner even if the pool changes thousands of times.
+    pub(crate) fn set_view_len(&mut self, len: usize) { self.len = len; }
 }
 
 #[derive(Clone)]

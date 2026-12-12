@@ -475,9 +475,7 @@ impl ExpertCache {
             }
             self.layers[il].as_mut().unwrap().table[e] = -1;
             self.pools[p].owner.pop();
-            let base = self.pools[p].buf.addr();
-            let view = Buf::new(base, last * stride, self.pools[p].buf.clone());
-            self.pools[p].buf = view;
+            self.pools[p].buf.set_view_len(last * stride);
             dirty[il] = true;
             if let Some(tl) = moved { dirty[tl] = true; }
             changed = true;
@@ -550,7 +548,8 @@ impl ExpertCache {
             .max_by(|&a, &b| hot(a.0, a.1).total_cmp(&hot(b.0, b.1))) else { return Ok(None) };
         let Some(&(off, len)) = ev.at.get(&(il, e)) else { return Ok(None) };
         let at = (end - self.pools[p].buf.addr()) as usize;
-        let view = Buf::new(self.pools[p].buf.addr(), at + stride, self.pools[p].buf.clone());
+        let mut view = self.pools[p].buf.clone();
+        view.set_view_len(at + stride);
         gpu.htod(&ev.buf[off..off + len], &view, at)?;
         ev.at.remove(&(il, e));
         ev.give(off, len);

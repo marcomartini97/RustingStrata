@@ -1116,12 +1116,12 @@ impl GpuModel<'_> {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
                                                      0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
                                     } else {
-                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.sel.addr() + (4 * r0 * b.mw) as u64,
                                                      step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
-                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.sel.addr(), b.mw, (0, 0)) }
                             } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0, (0, 0)) }
                         }
                         _ => (0, 0, (0, 0)),
