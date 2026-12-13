@@ -45,6 +45,8 @@ pub struct Model<'a> {
     /// LFM3 `rope_freqs`: per-pair divisors of the full-attention RoPE angles (1e30 leaves a pair unrotated, which
     /// is how the file encodes partial rotation). Empty for the other architectures.
     rope_freqs: Vec<f32>,
+    /// Precomputed 1-D RoPE inverse frequencies `base^(-2i / n_rot)` for `i in 0..n_rot/2`.
+    rope_inv_freq: Vec<f64>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -243,7 +245,10 @@ impl<'a> Model<'a> {
         for ts in tokens.chunks(chunk) {
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
+            for il in 0..self.cfg.n_layer {
+                self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
+                if self.should_loop_norm(il) { self.apply_loop_norm_batch(&mut xs); }
+            }
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
             last = xs.pop().unwrap();
@@ -268,7 +273,10 @@ impl<'a> Model<'a> {
         let mut xs = xs.into_iter();
         for rs in rope.chunks(chunk) {
             let mut batch: Vec<Vec<f32>> = xs.by_ref().take(rs.len()).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut batch, &mut st.layers[il], st.pos, rs); }
+            for il in 0..self.cfg.n_layer {
+                self.block_batch(il, &mut batch, &mut st.layers[il], st.pos, rs);
+                if self.should_loop_norm(il) { self.apply_loop_norm_batch(&mut batch); }
+            }
             st.pos += rs.len();
             last = batch.pop().unwrap();
         }
@@ -344,8 +352,15 @@ impl<'a> Model<'a> {
         let hin = match rot { Some(r) => { hr = hs.iter().map(|h| r.rotated(h)).collect(); &hr[..] } None => hs };
         let q = OnceCell::new();
         let mut a = self.mm(gate, hin, &q);
-        for (at, ut) in a.iter_mut().zip(self.mm(up, hin, &q)) {
-            for (x, u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+        let u = self.mm(up, hin, &q);
+        if self.fast_matvec && a.len() > 1 {
+            a.par_iter_mut().zip(&u).for_each(|(at, ut)| {
+                for (x, &u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+            });
+        } else {
+            for (at, ut) in a.iter_mut().zip(&u) {
+                for (x, &u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+            }
         }
         let mut y = match rot {
             Some(r) => self.mm(down, &a.iter().map(|x| r.rotated(x)).collect::<Vec<_>>(), &OnceCell::new()),
@@ -611,7 +626,7 @@ impl<'a> Model<'a> {
             cfg.n_nextn = 0;
         }
         let emb_t = w.get("token_embd.weight")?;
-        if fast_matvec && cfg.arch == "qwen4exp"
+        if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "nanbeige")
             && w.get("output.weight").is_ok_and(|t| t.data.as_ptr() != emb_t.data.as_ptr())
         {
             // Only one embedding row per token. Avoid paging in the full 273 MiB
@@ -663,12 +678,15 @@ impl<'a> Model<'a> {
                 Err(_) => vec![1.0; cfg.n_rot / 2],
             }
         } else { Vec::new() };
+        let rope_inv_freq: Vec<f64> = (0..cfg.n_rot / 2)
+            .map(|i| (cfg.rope_base as f64).powf(-2.0 * i as f64 / cfg.n_rot as f64))
+            .collect();
         #[cfg(target_feature = "avx2")]
-        let packed = if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "lfm3") {
+        let packed = if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "lfm3" | "nanbeige") {
             cpu_moe::packed::Cache::load(&w, cfg.n_layer)
         } else { Default::default() };
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
-            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs };
+            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -801,10 +819,34 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
+        for il in 0..self.cfg.n_layer {
+            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            if self.should_loop_norm(il) { self.apply_loop_norm(&mut x); }
+        }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
-        (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
+        (self.head(&x, &Self::values(self.w.get("output_norm.weight").unwrap())), x)
+    }
+
+    fn should_loop_norm(&self, il: usize) -> bool {
+        let e = self.cfg.loop_norm_every;
+        e > 0 && (il + 1).is_multiple_of(e) && il + 1 < self.cfg.n_layer
+    }
+
+    fn apply_loop_norm(&self, x: &mut [f32]) {
+        let w = Self::values(self.w.get("output_norm.weight").unwrap());
+        let mut out = vec![0f32; x.len()];
+        ops::rms_norm(x, &w, self.cfg.eps, &mut out);
+        x.copy_from_slice(&out);
+    }
+
+    fn apply_loop_norm_batch(&self, xs: &mut [Vec<f32>]) {
+        let w = Self::values(self.w.get("output_norm.weight").unwrap());
+        let mut buf = vec![0f32; self.cfg.n_embd];
+        for x in xs {
+            ops::rms_norm(x, &w, self.cfg.eps, &mut buf);
+            x.copy_from_slice(&buf);
+        }
     }
 
     /// SenseNova-Loop (`sensenova_loop`): shared-weight looped layers with manifold-constrained hyper-connections (mHC)
@@ -1284,6 +1326,9 @@ impl<'a> Model<'a> {
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
     fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if self.cfg.rope_norm {
+            return ops::rope_norm(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base);
+        }
         match self.cfg.mrope_sections {
             Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
@@ -1412,20 +1457,42 @@ impl<'a> Model<'a> {
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
-        let norms = if c.arch == "minicpm5_moe" { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
+        let norms = if matches!(c.arch.as_str(), "minicpm5_moe" | "nanbeige") { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
+        // Precompute (cos, sin) once for all Q and K heads at this position on 1-D RoPE models.
+        let rope_cs = if use_rope && c.mrope_sections.is_none() && c.arch != "lfm3" {
+            let p = pos as f64;
+            let mut cos = Vec::with_capacity(self.rope_inv_freq.len());
+            let mut sin = Vec::with_capacity(self.rope_inv_freq.len());
+            for &freq in &self.rope_inv_freq {
+                let (s, cv) = (p * freq).sin_cos();
+                cos.push(cv as f32);
+                sin.push(s as f32);
+            }
+            Some((cos, sin))
+        } else {
+            None
+        };
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
             if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
-            if use_rope { self.rope_layer(il, qh, pos, rope_pos); }
+            if let Some((cos, sin)) = &rope_cs {
+                if c.rope_norm { ops::rope_norm_cs(qh, cos, sin); } else { ops::rope_neox_cs(qh, cos, sin); }
+            } else if use_rope {
+                self.rope_layer(il, qh, pos, rope_pos);
+            }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
             if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
-            if use_rope { self.rope_layer(il, kh, pos, rope_pos); }
+            if let Some((cos, sin)) = &rope_cs {
+                if c.rope_norm { ops::rope_norm_cs(kh, cos, sin); } else { ops::rope_neox_cs(kh, cos, sin); }
+            } else if use_rope {
+                self.rope_layer(il, kh, pos, rope_pos);
+            }
         }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(v);
@@ -1447,7 +1514,14 @@ impl<'a> Model<'a> {
         let h = hr.as_deref().unwrap_or(h);
         let activation = OnceCell::new();
         let mut a = self.mv_cached(gate, h, &activation);
-        for (x, u) in a.iter_mut().zip(self.mv_cached(up, h, &activation)) { *x = ops::silu(*x) * u; }
+        let u = self.mv_cached(up, h, &activation);
+        if self.fast_matvec && a.len() >= 4096 {
+            a.par_chunks_mut(1024).zip(u.par_chunks(1024)).for_each(|(ac, uc)| {
+                for (x, &uv) in ac.iter_mut().zip(uc) { *x = ops::silu(*x) * uv; }
+            });
+        } else {
+            for (x, uv) in a.iter_mut().zip(u) { *x = ops::silu(*x) * uv; }
+        }
         let mut y = match rot { Some(r) => self.mv(down, &r.rotated(&a)), None => self.mv(down, &a) };
         if !self.loras.is_empty() && down_name == "ffn_down_exps.weight" {
             self.lora_delta(&format!("blk.{il}.{down_name}"), &a, &mut y, expert);

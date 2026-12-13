@@ -1,6 +1,6 @@
-//! Optional resident copies of the hot Qwen4 and LFM3 projections in the eight-row CPU layout.
+//! Optional resident copies of the hot Qwen4, LFM3, and Nanbeige projections in the eight-row CPU layout.
 //! The file mapping stays intact. The OS can reclaim the original pages as they go cold.
-use super::{avx2, GgmlType, Q8K, Q8_X8_BLOCK, Tensor, X8_BLOCK};
+use super::{avx2, GgmlType, Q5_X8_BLOCK, Q6_X8_BLOCK, Q8K, Q8_X8_BLOCK, Tensor, X8_BLOCK};
 use crate::weights::Weights;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -29,22 +29,22 @@ impl Cache {
                 cache.matrices.insert(key, matrix);
             }
         };
-        // These are the views actually read at inference, after splitting merged weights.
+        // Pack per-layer projections first (looped models read them multiple times per token), then the output head.
         // Leave the large, sparsely accessed expert and embedding tables in the file.
-        for name in ["output.weight", "output_hc_down.weight", "output_hc_up.weight"] {
-            if let Ok(t) = w.get(name) { add(t); }
-        }
         for il in 0..layers {
             for name in [
                 "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "ssm_beta.weight", "ssm_alpha.weight",
                 "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
                 "hc_attn_down.weight", "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight",
-                // LFM3 is dense: its short convolutions and FFNs are most of the bytes a token reads.
+                // Dense models (LFM3, Nanbeige): short convolutions and FFNs are most of the bytes a token reads.
                 "shortconv.in_proj.weight", "shortconv.out_proj.weight",
                 "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
             ] {
                 if let Ok(t) = w.layer(il, name) { add(t); }
             }
+        }
+        for name in ["output.weight", "output_hc_down.weight", "output_hc_up.weight"] {
+            if let Ok(t) = w.get(name) { add(t); }
         }
         if cache.bytes > 0 {
             crate::say!("fast CPU: packed {} MiB of dense weights in {:.2} s", cache.bytes >> 20, start.elapsed().as_secs_f32());
@@ -53,7 +53,7 @@ impl Cache {
     }
 
     pub(crate) fn get(&self, t: &Tensor) -> Option<&Matrix> {
-        if self.matrices.is_empty() || !matches!(t.ty, GgmlType::Q4K | GgmlType::Q8_0) { return None; }
+        if self.matrices.is_empty() || !matches!(t.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0) { return None; }
         self.matrices.get(&(t.data.as_ptr() as usize, t.rows, t.cols)).filter(|m| m.ty == t.ty)
     }
 }
@@ -69,6 +69,8 @@ impl Matrix {
         if t.cols == 0 || t.rows == 0 || t.rows % 8 != 0 || t.cols % 256 != 0 { return None; }
         let (tile, pack) = match t.ty {
             GgmlType::Q4K => (t.cols / 256 * X8_BLOCK, avx2::repack_q4k_x8 as fn(&[u8], usize, &mut [u8])),
+            GgmlType::Q5K => (t.cols / 256 * Q5_X8_BLOCK, avx2::repack_q5k_x8 as fn(&[u8], usize, &mut [u8])),
+            GgmlType::Q6K => (t.cols / 256 * Q6_X8_BLOCK, avx2::repack_q6k_x8 as fn(&[u8], usize, &mut [u8])),
             GgmlType::Q8_0 => (t.cols / 32 * Q8_X8_BLOCK, avx2::repack_q8_0_x8 as fn(&[u8], usize, &mut [u8])),
             _ => return None,
         };
@@ -97,6 +99,8 @@ impl Matrix {
             for (dst, tile) in ys.chunks_exact_mut(8).zip(tiles.chunks_exact(self.tile)) {
                 let [v] = match self.ty {
                     GgmlType::Q4K => avx2::q4k_x8::<1, false>(tile, [x]),
+                    GgmlType::Q5K => avx2::q5k_x8::<1, false>(tile, [x]),
+                    GgmlType::Q6K => avx2::k16_x8::<1, false, 32, Q6_X8_BLOCK>(tile, [x]),
                     GgmlType::Q8_0 => avx2::q8_0_x8::<1, false>(tile, [x]),
                     _ => unreachable!(),
                 };
@@ -113,23 +117,29 @@ impl Matrix {
         out.par_chunks_mut(8 * n).zip(tiles.par_chunks(self.tile)).for_each(|(ys, tile)| {
             match self.ty {
                 GgmlType::Q4K => avx2::tile_mm(tile, xs, scale, ys, avx2::q4k_x8::<3, false>, avx2::q4k_x8::<1, false>),
+                GgmlType::Q5K => avx2::tile_mm(tile, xs, scale, ys, avx2::q5k_x8::<3, false>, avx2::q5k_x8::<1, false>),
+                GgmlType::Q6K => avx2::tile_mm(tile, xs, scale, ys, avx2::k16_x8::<4, false, 32, Q6_X8_BLOCK>, avx2::k16_x8::<1, false, 32, Q6_X8_BLOCK>),
                 GgmlType::Q8_0 => avx2::tile_mm(tile, xs, scale, ys, avx2::q8_0_x8::<4, false>, avx2::q8_0_x8::<1, false>),
                 _ => unreachable!(),
             }
         });
-        (0..n).map(|j| (0..rows).map(|r| out[r * n + j]).collect()).collect()
+        (0..n).into_par_iter().map(|j| (0..rows).map(|r| out[r * n + j]).collect()).collect()
     }
 }
 
 #[test]
 fn packed_views_respect_budget_and_match_row_dots() {
     let rows = 40;
-    for (ty, cols) in [(GgmlType::Q4K, 256), (GgmlType::Q4K, 2048), (GgmlType::Q8_0, 8192)] {
+    for (ty, cols) in [(GgmlType::Q4K, 256), (GgmlType::Q4K, 2048), (GgmlType::Q5K, 512), (GgmlType::Q6K, 512), (GgmlType::Q8_0, 8192)] {
         let rb = ty.row_bytes(cols as u64);
         let mut bytes: Vec<_> = (0..rb * rows).map(|i| (i * 73 + i / 97) as u8).collect();
         for (i, b) in bytes.chunks_exact_mut(ty.block_bytes()).enumerate() {
-            b[1] = 0x20 + (i % 24) as u8;
-            if ty == GgmlType::Q4K { b[3] = 0x26; }
+            if ty == GgmlType::Q6K {
+                b[209] = 0x20 + (i % 24) as u8;
+            } else {
+                b[1] = 0x20 + (i % 24) as u8;
+                if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) { b[3] = 0x26; }
+            }
         }
         let t = Tensor { ty, cols, rows, data: &bytes, scale: 0.75 };
         let packed = Matrix::pack(t, usize::MAX).unwrap();
@@ -139,7 +149,12 @@ fn packed_views_respect_budget_and_match_row_dots() {
         let xs: Vec<_> = (0..7).map(|j| super::quantize_q8k(&(0..cols)
             .map(|i| ((i * 31 + 17 * j) % 97) as f32 * 0.3 - 10.0).collect::<Vec<_>>())).collect();
         let batch = packed.mm(&xs, t.scale);
-        let dot = if ty == GgmlType::Q4K { super::dot_q4k } else { super::dot_q8_0 };
+        let dot = match ty {
+            GgmlType::Q4K => super::dot_q4k,
+            GgmlType::Q5K => super::dot_q5k,
+            GgmlType::Q6K => super::dot_q6k,
+            _ => super::dot_q8_0,
+        };
         for (j, x) in xs.iter().enumerate() {
             let mut y = vec![0.0; rows];
             packed.mv(x, t.scale, &mut y);
