@@ -120,7 +120,7 @@ fn selection_matches_sorted_scores() -> anyhow::Result<()> {
         let queries = if ties { vec![0.0; count * 512] } else { random(count * 512, 97) };
         let q = floats(g, &queries)?;
         g.put(&[(pos - offset) as i32], &step, 0)?;
-        g.qsa_select(q.addr(), pool.addr(), score.addr(), list.addr(), 0, step.addr(), offset, count, nbs, TOP, STRIDE, 0, 0)?;
+        g.qsa_select(q.addr(), pool.addr(), score.addr(), list.addr(), 0, step.addr(), offset, count, nbs, TOP, STRIDE, 0, 0, false)?;
         let scores = g.get::<f32>(&score, 0, count * nbs)?;
         let got = g.get::<i32>(&list, 0, count * STRIDE)?;
         gpu.qsa_score_launch(false, q.addr(), pool.addr(), score.addr(), step.addr(), offset, count, nbs, TOP)?;
@@ -182,7 +182,7 @@ fn profile_at_depth() -> anyhow::Result<()> {
         g.put(&[depth - rows as i32], &step, 0)?;
         let score_time = measure(&|| gpu.qsa_score_launch(true, query.addr(), pool.addr(), score.addr(), step.addr(), 0, rows, nbs, TOP))?;
         let select = |count, masked| g.qsa_select(query.addr(), pool.addr(), score.addr(), if masked { 0 } else { list.addr() },
-            if masked { mask.addr() } else { 0 }, step.addr(), 0, count, nbs, TOP, if masked { 0 } else { STRIDE }, if masked { mw } else { 0 }, 0);
+            if masked { mask.addr() } else { 0 }, step.addr(), 0, count, nbs, TOP, if masked { 0 } else { STRIDE }, if masked { mw } else { 0 }, 0, false);
         let decode_time = measure(&|| select(1, false))?;
         let decode_score = measure(&|| gpu.qsa_score_launch(false, query.addr(), pool.addr(), score.addr(), step.addr(), rows - 1, 1, nbs, TOP))?;
         let index = measure(&|| select(rows, false))?;
@@ -290,8 +290,8 @@ fn hc_read_fused_matches_kernels() -> anyhow::Result<()> {
                     assert!(g.hc_read_fused(&f)?, "fused path refused");
                 } else {
                     match p {
-                        Some((o, clear)) => g.hc_write_norm(r.addr(), o, inj.addr(), norm.addr(), xn.addr(), n, hc, nt, clear, 1e-6, cnt.addr())?,
-                        None => g.rms_norm_streams(r.addr(), norm.addr(), xn.addr(), n, hc, nt, 1e-6)?,
+                        Some((o, clear)) => g.hc_write_norm(r.addr(), o, inj.addr(), norm.addr(), xn.addr(), n, hc, nt, clear, 1e-6, cnt.addr(), 0)?,
+                        None => g.rms_norm_streams(r.addr(), norm.addr(), xn.addr(), n, hc, nt, 1e-6, 0)?,
                     }
                     g.gemvq2(&down, &inject, xn.addr(), d, 0, lo.addr(), inj.addr(), nt)?;
                     g.hc_silu(lo.addr(), 1.0 / hc as f32, nt * rank)?;
@@ -351,7 +351,7 @@ fn hc_read_fused_timing() -> anyhow::Result<()> {
                 down, inject, up, inj: inj.addr(), h: h.addr(), hq: hq.addr(), n, hc, nt, eps: 1e-6 };
             g.hc_read_fused(&f).map(|_| ())
         })?;
-        let wn = time(&|_| g.hc_write_norm(r.addr(), out.addr(), inj.addr(), norm.addr(), xn.addr(), n, hc, nt, false, 1e-6, cnt.addr()))?;
+        let wn = time(&|_| g.hc_write_norm(r.addr(), out.addr(), inj.addr(), norm.addr(), xn.addr(), n, hc, nt, false, 1e-6, cnt.addr(), 0))?;
         let down_old = time(&|i| g.gemvq2(&mats[i].0, &mats[i].1, xn.addr(), d, 0, lo.addr(), inj.addr(), nt))?;
         let silu = time(&|_| g.hc_silu(lo.addr(), 0.25, nt * rank))?;
         let up_old = time(&|i| if nt == 1 { g.gemv(&mats[i].2, lo.addr(), hg.addr()) } else { g.gemvn(&mats[i].2, lo.addr(), rank, hg.addr(), d, nt) })?;

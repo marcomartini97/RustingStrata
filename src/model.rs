@@ -4,6 +4,7 @@ use crate::config::{DFlashConfig, Eagle3Config, LayerKind, ModelConfig};
 use crate::gguf::Gguf;
 use crate::ops;
 use crate::cpu_moe::{self, Q8K};
+
 use std::cell::OnceCell;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
@@ -13,6 +14,8 @@ use std::path::Path;
 
 mod attention;
 mod delta;
+#[cfg(all(test, target_arch = "x86_64", target_feature = "avx2"))]
+mod delta_avx2;
 
 /// Dense LoRA targets that the CUDA GPU path applies at run time (`lora_rows`) instead of baking F32 copies.
 pub fn gpu_runtime_lora_target(name: &str) -> bool {
@@ -327,7 +330,7 @@ impl<'a> Model<'a> {
                 let z = self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr);
                 let beta = self.mm(&self.t(il, "ssm_beta.weight"), hs, &qh);
                 let alpha = self.mm(&self.t(il, "ssm_alpha.weight"), hs, &qh);
-                let out = self.deltanet_mix(il, &qkv, &z, &beta, &alpha, conv, s);
+                let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
             }
             LayerState::Attn { k, v, ik } => {
@@ -599,6 +602,7 @@ impl<'a> Model<'a> {
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
                 let selector_top_k = u("dflash.selector_top_k").unwrap_or(0);
+                let sample_from_anchor = !matches!(ag.meta.get("dflash.sample_from_anchor"), Some(crate::gguf::Value::Bool(false)));
                 let target_layer_ids = ag.meta.get("dflash.target_layers").and_then(|v| v.as_arr())
                     .context("dflash.target_layers")?
                     .iter().map(|v| {
@@ -631,6 +635,7 @@ impl<'a> Model<'a> {
                     conv_group_size,
                     selector_rank,
                     selector_top_k,
+                    sample_from_anchor,
                 });
                 crate::say!(
                     "note: loaded standalone DFlash{} draft model (layers={n_layer}, block={block_size}, mask={mask_token_id}, target_layers={target_layer_ids:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff})",
@@ -1173,11 +1178,16 @@ impl<'a> Model<'a> {
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
         let kw = self.f(il, "ple_conv1d.weight"); // [channel][tap]
-        for i in 0..d {
-            let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
-            for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist[k * PLE_NGRAM * d + i]; }
-            r[i] += gated[i] + ops::silu(acc);
-        }
+        let hist_ref: &[f32] = &*hist;
+        r.par_chunks_mut(1024).enumerate().for_each(|(c, dst)| {
+            let base = c * 1024;
+            for (off, ro) in dst.iter_mut().enumerate() {
+                let i = base + off;
+                let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
+                for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist_ref[k * PLE_NGRAM * d + i]; }
+                *ro += gated[i] + ops::silu(acc);
+            }
+        });
         hist.copy_within(d.., 0);
         hist[(PLE_HIST - 1) * d..].copy_from_slice(&norm);
     }
@@ -1376,6 +1386,101 @@ impl<'a> Model<'a> {
             for row in &mut out { r.rotate_ssm_out(row, nk, nv); }
         }
         out
+    }
+
+    /// Batched `deltanet_mix` over a chunk of tokens with bit-identical state and outputs.
+    /// Runs conv+SiLU across independent heads in parallel (updating `conv` once at the end),
+    /// then advances each value head across all tokens in the chunk so its state stays hot in L2.
+    fn deltanet_mix_batch(
+        &self, il: usize, qkv: &[Vec<f32>], z: &[Vec<f32>], beta: &[Vec<f32>], alpha: &[Vec<f32>],
+        conv: &mut [f32], s: &mut [f32],
+    ) -> Vec<Vec<f32>> {
+        let nt = qkv.len();
+        let c = &self.cfg;
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+        let dv = c.ssm_dv();
+        let channels = c.ssm_d_inner + 2 * nk * dk;
+        let kw = c.ssm_conv;
+        let v_base = 2 * nk * dk;
+        if nt <= 1 || kw < 2 || v_base + nv * dv != channels {
+            return self.deltanet_mix(il, qkv, z, beta, alpha, conv, s);
+        }
+        let hist = kw - 1;
+        let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
+        let betas: Vec<Vec<f32>> = beta.iter().map(|bt| bt.iter().map(|&b| ops::sigmoid(b)).collect()).collect();
+        let decays: Vec<Vec<f32>> = alpha.iter().map(|at| {
+            at.iter().enumerate().map(|(i, &al)| (ops::softplus(al + dt_bias[i]) * a[i]).exp()).collect()
+        }).collect();
+
+        let w = self.f(il, "ssm_conv1d.weight");
+        let conv_ref: &[f32] = &*conv;
+        let conv_head = |ch0: usize, dim: usize, l2: bool| -> Vec<f32> {
+            let mut buf = vec![0f32; nt * dim];
+            for t in 0..nt {
+                let dst = &mut buf[t * dim..(t + 1) * dim];
+                for d in 0..dim {
+                    let ch = ch0 + d;
+                    let wc = &w[ch * kw..(ch + 1) * kw];
+                    let mut acc = 0.0f32;
+                    for k in 0..hist {
+                        let prev = if t + k < hist { conv_ref[(t + k) * channels + ch] } else { qkv[t + k - hist][ch] };
+                        acc += prev * wc[k];
+                    }
+                    acc += qkv[t][ch] * wc[hist];
+                    dst[d] = ops::silu(acc);
+                }
+                if l2 { ops::l2_norm(dst, c.eps); }
+            }
+            buf
+        };
+
+        let qk_heads: Vec<Vec<f32>> = (0..2 * nk).into_par_iter().map(|idx| conv_head(idx * dk, dk, true)).collect();
+        let (q_heads, k_heads) = qk_heads.split_at(nk);
+
+        let norm_w = self.f(il, "ssm_norm.weight");
+        let scale = 1.0 / (dk as f32).sqrt();
+        let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
+
+        let head_outs: Vec<Vec<f32>> = s.par_chunks_mut(dv * dk).enumerate().map(|(vh, sm)| {
+            let v_buf = conv_head(v_base + vh * dv, dv, false);
+            let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
+            let (qh_all, kh_all) = (&q_heads[kh], &k_heads[kh]);
+            let mut hout = vec![0f32; nt * dv];
+            let mut o_vec = vec![0f32; dv];
+            for t in 0..nt {
+                let qh = &qh_all[t * dk..(t + 1) * dk];
+                let khv = &kh_all[t * dk..(t + 1) * dk];
+                let vv = &v_buf[t * dv..(t + 1) * dv];
+                let oh = &mut hout[t * dv..(t + 1) * dv];
+                let decay = decays[t][vh];
+                let bt = betas[t][vh];
+                delta::update(sm, qh, khv, vv, bt, decay, scale, &mut o_vec, self.fast_matvec);
+                ops::rms_norm(&o_vec, &norm_w, c.eps, oh);
+                for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
+            }
+            hout
+        }).collect();
+
+        if nt >= hist {
+            for k in 0..hist {
+                conv[k * channels..(k + 1) * channels].copy_from_slice(&qkv[nt - hist + k]);
+            }
+        } else {
+            conv.copy_within(nt * channels.., 0);
+            for t in 0..nt {
+                conv[(hist - nt + t) * channels..(hist - nt + t + 1) * channels].copy_from_slice(&qkv[t]);
+            }
+        }
+
+        let rot = self.rot(il).filter(|r| r.dense);
+        (0..nt).map(|t| {
+            let mut out = vec![0f32; nv * dv];
+            for vh in 0..nv {
+                out[vh * dv..(vh + 1) * dv].copy_from_slice(&head_outs[vh][t * dv..(t + 1) * dv]);
+            }
+            if let Some(r) = rot { r.rotate_ssm_out(&mut out, nk, nv); }
+            out
+        }).collect()
     }
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
