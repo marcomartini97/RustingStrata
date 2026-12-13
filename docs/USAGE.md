@@ -540,9 +540,18 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 [HOSTING.md](HOSTING.md).
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
-- For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
-  request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
-  (see [K/V cache](#kv-cache)).
+- With a free slot, a long text prefill checks for a shorter text request between chunks. It can start one prompt
+  of up to 2,048 tokens (at most one chunk) per boundary while the longer prompt keeps its place. This applies to
+  single-prompt, fixed-chunk prefills. A batched prefill or image prompt still finishes before another prompt starts.
+- Dense models and CUDA MoE models start each device KV cache at 512 tokens or fewer. Other MoE backends grow
+  on demand when full caches would reduce concurrency. Set `STRATA_KV_GROW_MOE=0` for fixed MoE caches.
+  On CUDA devices with virtual memory support, parallel slots map additional physical pages as needed, up to
+  `--ctx` per slot. They share the card's available memory and can reclaim space from the expert cache.
+- Under KV pressure the scheduler releases idle caches first. On one GPU it can pause a decoder between tokens,
+  copying its attention KV to RAM while its recurrent state and index stay in the reserved slot. The combined
+  size of these copies is limited by `--cache-ram` (0 disables them). Paused requests resume oldest first after
+  active decoders finish. A request that cannot fit even alone may still fail. `STRATA_KV_WINDOW=1` enables
+  the sliding-window fallback where supported (see [K/V cache](#kv-cache)).
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).

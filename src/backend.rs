@@ -30,6 +30,7 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
     /// Resize a view of a live arena. The caller checks the bounds against the
@@ -230,6 +231,7 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    fn alloc_kv(&self, initial: usize, _max: usize) -> anyhow::Result<Buf> { self.alloc(initial) }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.

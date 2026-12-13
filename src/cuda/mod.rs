@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod host_share;
+pub(crate) mod kv_pages;
 mod nvrtc;
 
 pub(crate) const QTYPES: [GgmlType; 30] = {
@@ -1592,6 +1593,13 @@ impl Backend for Gpu {
     /// sm_70 runs `mma16816` on CUDA cores (the `__CUDA_ARCH__ < 800` branch in kernels.cu): the same f16 products
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
+    fn alloc_kv(&self, initial: usize, max: usize) -> anyhow::Result<Buf> {
+        if self.ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED)? == 0 {
+            return self.alloc(initial);
+        }
+        kv_pages::allocate(self, initial, max)
+    }
+
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.check_floor(bytes)?;
         let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;

@@ -64,7 +64,7 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
 /// A growth of a slot's K/V that found no VRAM and left the slot as it was (`GpuModel::kv_resize`): the caller may
 /// keep a sliding window of the rows the slot has instead (`GpuModel::kv_reserve`).
 #[derive(Debug)]
-struct KvNoRoom(String);
+pub struct KvNoRoom(String);
 impl std::fmt::Display for KvNoRoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
@@ -1210,14 +1210,10 @@ impl<'a> GpuModel<'a> {
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kv = c.n_head_kv * c.head_dim;
-        // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
-        // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
-        // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
-        // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
-        // takes); with `--parallel` each slot of such a model keeps `ctx`.
-        let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
-        let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
-            && !(0..c.n_layer).any(crate::host_attn::on_host);
+        // Host-backed layers need fixed caches. Device caches can grow independently per slot.
+        let can_grow = ctx > KV_START && !(0..c.n_layer).any(crate::host_attn::on_host);
+        let grow_moe = std::env::var_os("STRATA_KV_GROW_MOE").map(|v| v != "0");
+        let mut grow = can_grow && if ns == 1 { grow_moe == Some(true) } else { !c.is_moe() };
         let mut kv0 = if grow { KV_START } else { ctx };
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
@@ -1228,6 +1224,12 @@ impl<'a> GpuModel<'a> {
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
             let w = part_weight_bytes(m, range.clone(), last);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
+            // CUDA shares physical KV pages across slots. Other backends grow
+            // MoE caches when full caches would reduce concurrency.
+            if can_grow && c.is_moe() && grow_moe != Some(false) && (gpu.name() == "cuda" || room / per(ctx).max(1) < ns) {
+                grow = true;
+                kv0 = KV_START;
+            }
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
             let fit = (room / per(kv0).max(1)).clamp(1, ns);
@@ -1246,6 +1248,13 @@ impl<'a> GpuModel<'a> {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
             0
+        };
+        let attention_cache = |il, bytes| {
+            if grow && ns > 1 {
+                gpu.alloc_kv(bytes, bytes / kv0 * ctx)
+            } else {
+                kv_alloc(gpu.as_ref(), il, bytes)
+            }
         };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
@@ -1274,8 +1283,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                    kc: (0..ns).map(|_| attention_cache(il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| attention_cache(il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                     qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -2304,7 +2313,19 @@ impl<'a> GpuModel<'a> {
         // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
         let rows = upto.saturating_sub(self.kv_drop[s]);
         if rows <= cap { return Ok(()) }
-        self.kv_resize(s, rows.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
+        let paged = self.attention_buffers(s).next().is_some_and(crate::cuda::kv_pages::paged);
+        let increment = if paged { cap.min(4096) } else { cap };
+        let target = rows.max(cap + increment).next_multiple_of(self.kv0).min(self.ctx);
+        // Leave decode room after a near-limit prompt. A second resize here would
+        // require two almost full context buffers to coexist on the device.
+        if self.cache.is_some() && target < self.ctx && target >= self.ctx - self.ctx / 8
+            && !paged {
+            match self.kv_resize(s, self.ctx, true) {
+                Err(e) if e.is::<KvNoRoom>() => {}
+                result => return result,
+            }
+        }
+        self.kv_resize(s, target, true)
     }
 
     /// Whether slot `s` keeps a sliding K/V window (`kv_reserve`).
@@ -2397,6 +2418,63 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    fn attention_buffers(&self, slot: usize) -> impl Iterator<Item = &Buf> {
+        self.layers.iter().filter_map(move |layer| match &layer.mixer {
+            Mixer::Attn { kc, vc, .. } => Some([&kc[slot], &vc[slot]]),
+            _ => None,
+        }).flatten()
+    }
+
+    fn reclaim_experts(cache: &mut Option<ExpertCache>, g: &dyn Backend, model: &Model, margin: usize, need: usize) -> anyhow::Result<()> {
+        let Some(cache) = cache else { return Ok(()) };
+        let free = g.mem_info()?.0.saturating_sub(margin);
+        let short = need.saturating_sub(free) + (256 << 20);
+        let budget = cache.slot_bytes_total().saturating_sub(short);
+        if cache.resize(model, g, budget)? {
+            g.graph_clear()?;
+            g.sync_freed()?;
+        }
+        Ok(())
+    }
+
+    /// The slot remains reserved, so its recurrent state, QSA index and ownership
+    /// stay in place. Only the growing attention buffers need to leave the card.
+    pub fn suspend_kv(&mut self, slot: usize, limit: usize) -> anyhow::Result<Option<Vec<Vec<u8>>>> {
+        let Some(&cap) = self.kv_cap.get(slot) else { return Ok(None) };
+        if cap <= self.kv0 || self.next.is_some() || self.slots() <= 1 { return Ok(None) }
+        let rows = (*self.slot_pos(slot)).saturating_sub(self.kv_drop[slot]).min(cap);
+        let bytes: usize = self.attention_buffers(slot).map(|b| b.len() / cap * rows).sum();
+        if bytes == 0 || bytes > limit { return Ok(None) }
+        let mut saved = Vec::new();
+        for b in self.attention_buffers(slot) {
+            let n = b.len() / cap * rows;
+            let mut data = Vec::new();
+            if data.try_reserve_exact(n).is_err() { return Ok(None) }
+            data.resize(n, 0);
+            self.gpu.dtoh(b, 0, &mut data)?;
+            saved.push(data);
+        }
+        self.kv_resize(slot, self.kv0, false)?;
+        Ok(Some(saved))
+    }
+
+    pub fn resume_kv(&mut self, slot: usize, saved: &[Vec<u8>]) -> anyhow::Result<()> {
+        self.kv_step(slot)?;
+        for (b, data) in self.attention_buffers(slot).zip(saved) {
+            self.gpu.put(data, b, 0)?;
+        }
+        self.gpu.sync()
+    }
+
+    pub fn release_idle_kv(&mut self, slot: usize) -> anyhow::Result<bool> {
+        if self.kv_cap.get(slot).is_none_or(|&n| n <= self.kv0) { return Ok(false) }
+        let cur = self.cur;
+        self.use_slot(slot);
+        let result = self.park().and_then(|_| self.reset());
+        self.use_slot(cur);
+        result.map(|_| true)
+    }
+
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
     /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
@@ -2406,6 +2484,31 @@ impl<'a> GpuModel<'a> {
             return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
         }
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
+        if self.attention_buffers(s).next().is_some_and(crate::cuda::kv_pages::paged) {
+            let buffers: Vec<_> = self.attention_buffers(s).collect();
+            let resize = || crate::cuda::kv_pages::resize(g, &buffers, cap, new, self.vram_margin);
+            if let Err(first) = resize() {
+                if new <= cap { return Err(first) }
+                let need: usize = buffers.iter().map(|b| b.len() / cap * (new - cap)).sum();
+                drop(buffers);
+                Self::reclaim_experts(&mut self.cache, g, self.m, self.vram_margin, need)?;
+                let buffers: Vec<_> = self.attention_buffers(s).collect();
+                crate::cuda::kv_pages::resize(&*self.gpu, &buffers, cap, new, self.vram_margin)
+                    .map_err(|e| KvNoRoom(format!("cannot back {new} KV positions: {e:#}")))?;
+            }
+            for layer in &mut self.layers {
+                if let Mixer::Attn { kc, vc, .. } = &mut layer.mixer {
+                    for b in [&mut kc[s], &mut vc[s]] {
+                        b.set_view_len(b.len() / cap * new);
+                    }
+                }
+            }
+            self.kv_cap[s] = new;
+            if !keep {
+                for b in self.attention_buffers(s) { self.gpu.memset(b)?; }
+            }
+            return Ok(());
+        }
         let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
             let mut fresh = vec![];
             for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
@@ -2418,20 +2521,20 @@ impl<'a> GpuModel<'a> {
             }
             Ok(fresh)
         };
-        // Bytes the new caches of every layer need over the old ones.
-        let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
-            _ => None,
-        }).sum();
         let mut fresh = match grow(self) {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
-                // The expert slots take the VRAM the growth needs: give the cache up to this free size (main's own
-                // `ExpertCache::resize`, which refills by the routing counts) and try once more.
-                let short = g.mem_info().map_or(need, |(free, _)| need.saturating_sub(free) + (64 << 20));
-                let cache = self.cache.as_mut().unwrap();
-                let budget = cache.slot_bytes_total().saturating_sub(short);
-                if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
+                // Release the partial attempt before measuring. All replacements must
+                // coexist with the old buffers until the copy can commit.
+                g.sync_freed()?;
+                let mut need = 0;
+                for layer in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
+                    if let Mixer::Attn { kc, vc, .. } = &layer.mixer {
+                        need += (kc[s].len() / cap + vc[s].len() / cap) * new;
+                    }
+                }
+                // Allow for allocator granularity and scratch allocated during prefill.
+                Self::reclaim_experts(&mut self.cache, g, self.m, self.vram_margin, need)?;
                 grow(self)?
             }
             Err(e) => return Err(e),
@@ -5896,6 +5999,32 @@ mod tests {
         for bad in ["30", "30,70,10", "30,0", "30,-1", "30,x", "30,inf", ""] {
             assert!(split_shares(bad, 2).unwrap_err().to_string().starts_with("--split"), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn parallel_kv_resume_preserves_logits() {
+        let Ok(device) = crate::backend::open(None, 0) else { return };
+        let dir = std::env::temp_dir().join(format!("strata_resume_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let file = Gguf::open(&path).unwrap();
+        let model = Model::load(&file).unwrap();
+        let mut g = GpuModel::load_slots(&model, device, 4096, 128, 0, 2).unwrap();
+        let ids: Vec<_> = (0..1070).map(|i| i % 7 + 1).collect();
+        g.prefill(&ids).unwrap();
+        let expected = g.step(3).unwrap();
+        g.reset().unwrap();
+        g.prefill(&ids).unwrap();
+        assert!(g.suspend_kv(0, 1).unwrap().is_none());
+        let saved = g.suspend_kv(0, usize::MAX).unwrap().unwrap();
+        assert_eq!(g.kv_cap[0], g.kv0);
+        g.use_slot(1);
+        g.prefill(&ids[..800]).unwrap();
+        g.resume_kv(0, &saved).unwrap();
+        g.use_slot(0);
+        assert_eq!(g.step(3).unwrap(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A prefill chunk belongs to its own slot after `between` ran another slot's decode. Writing it under the

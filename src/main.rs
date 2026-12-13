@@ -5565,6 +5565,13 @@ impl Drop for Client {
     fn drop(&mut self) { if let Some(s) = self.slot { let _ = self.tx.send(Job::Done(s)); } }
 }
 
+type DecodeStep = (usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>);
+
+struct Suspended {
+    step: DecodeStep,
+    kv: Vec<Vec<u8>>,
+}
+
 /// The model thread's view of the slots under `--parallel` (`Serving::serve_slots`).
 #[derive(Default)]
 struct Sched {
@@ -5576,7 +5583,11 @@ struct Sched {
     who: Vec<u64>,
     /// Chat jobs waiting for a free slot, and decode steps waiting for a forward (since the first came).
     chats: std::collections::VecDeque<Job>,
-    steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
+    steps: Vec<DecodeStep>,
+    suspended: Vec<Suspended>,
+    admitted: Vec<u64>,
+    prefilling: Vec<usize>,
+    wait_for_free: Option<u64>,
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
@@ -5586,11 +5597,12 @@ impl Sched {
     /// How long a decode step waits for the other decoding slots' steps to share its forward.
     const GATHER: Duration = Duration::from_millis(2);
 
-    fn decoding(&self) -> usize { self.held.iter().filter(|&&h| h).count() }
+    fn decoding(&self) -> usize { self.held.iter().filter(|&&h| h).count() - self.suspended.len() }
 
     /// The queued chat to start next: the one whose key holds the fewest slots, the oldest among those, so that one
     /// customer's burst of requests does not hold back the others'. With one key (or none) it is the oldest.
     fn next_chat(&self) -> Option<usize> {
+        if !self.suspended.is_empty() || self.wait_for_free == Some(self.tick) { return None }
         let holds = |o: u64| self.held.iter().zip(&self.who).filter(|&(&h, &w)| h && w == o).count();
         (0..self.chats.len()).min_by_key(|&j| (if let Job::Chat { owner, .. } | Job::Image { owner, .. } = &self.chats[j] { holds(*owner) } else { usize::MAX }, j))
     }
@@ -5620,6 +5632,87 @@ impl Sched {
 
     fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
 
+    fn admit(&mut self, slot: usize, owner: u64) {
+        self.tick += 1;
+        self.admitted[slot] = self.tick;
+        self.held[slot] = true;
+        self.who[slot] = owner;
+    }
+
+    // Only suspend at a token boundary: the waiting sender owns the next token
+    // and the client cannot advance its sampler until the step is answered.
+    fn make_room(&mut self, g: &mut GpuModel, requester: usize) -> anyhow::Result<bool> {
+        for slot in 0..self.held.len() {
+            if !self.held[slot] && !self.prefilling.contains(&slot) && slot != requester
+                && g.release_idle_kv(slot)? { return Ok(true) }
+        }
+        let used: usize = self.suspended.iter().flat_map(|p| &p.kv).map(Vec::len).sum();
+        let limit = g.cache_ram.saturating_sub(used);
+        if limit == 0 { return Ok(false) }
+        let mut candidates: Vec<_> = (0..self.steps.len()).filter(|&i| self.steps[i].0 != requester).collect();
+        candidates.sort_by_key(|&i| std::cmp::Reverse(self.admitted[self.steps[i].0]));
+        for i in candidates {
+            let slot = self.steps[i].0;
+            if let Some(kv) = g.suspend_kv(slot, limit)? {
+                say!("parallel: suspended slot {slot} to RAM for slot {requester}");
+                self.suspended.push(Suspended { step: self.steps.remove(i), kv });
+                if self.steps.is_empty() { self.since = None; }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn resume(&mut self, g: &mut GpuModel) {
+        if self.decoding() != 0 || self.suspended.is_empty() { return }
+        let i = (0..self.suspended.len()).min_by_key(|&i| self.admitted[self.suspended[i].step.0]).unwrap();
+        let Suspended { step, kv } = self.suspended.remove(i);
+        let slot = step.0;
+        let result = (|| {
+            for other in 0..self.held.len() {
+                if !self.held[other] { g.release_idle_kv(other)?; }
+            }
+            g.resume_kv(slot, &kv)
+        })();
+        match result {
+            Ok(()) => {
+                say!("parallel: resumed slot {slot} from RAM");
+                self.steps.push(step);
+                self.since = Some(Instant::now());
+            }
+            Err(e) => {
+                let _ = g.erase_slot(slot);
+                let _ = step.3.send(Err(e));
+            }
+        }
+    }
+
+    // Admit at most one short text prompt per boundary. No recursion through
+    // the scheduler, and the outer prefill keeps its own slot and owner.
+    fn short_turn(&mut self, g: &mut GpuModel, remaining: usize) {
+        let Some(j) = self.next_chat() else { return };
+        let Job::Chat { ids, gone, .. } = &self.chats[j] else { return };
+        if gone.load(Relaxed) { self.chats.remove(j); return }
+        if ids.len() > g.pf_chunk().min(2048) || ids.len() >= remaining { return }
+        let Some(slot) = (0..self.held.len()).filter(|&i| !self.held[i] && !self.prefilling.contains(&i))
+            .min_by_key(|&i| self.freed[i]) else { return };
+        let Job::Chat { ids, sys, keep, owner, back, gone } = self.chats.remove(j).unwrap() else { unreachable!() };
+        let started = Instant::now();
+        let outer_owner = g.owner;
+        g.use_slot(slot);
+        g.owner = owner;
+        let result = g.prefill_cached(&ids, sys, keep);
+        g.owner = outer_owner;
+        if result.as_ref().is_err_and(|e| e.is::<rusting_strata::gpu_model::KvNoRoom>()) {
+            self.chats.insert(j, Job::Chat { ids, sys, keep, owner, back, gone });
+            return;
+        }
+        let success = result.is_ok();
+        if back.send(result.map(|(l, u)| (l, u, slot, started))).is_ok() && success {
+            self.admit(slot, owner);
+        }
+    }
+
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
     fn run(&mut self, g: &mut GpuModel) {
@@ -5629,6 +5722,16 @@ impl Sched {
         // Dense 4: at 4 rows step_batch took 15.9 ms against step_rows' 17.0 (Qwen3-4B Q4_K_M) and 29.4 against 36.9
         // (BF16), and from 5 rows step_rows needs two forwards.
         let min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
+        // Resolve pressure before draining the batch so a suspended step can
+        // never be included in a forward with its KV absent.
+        let mut pending: Vec<_> = self.steps.iter().map(|step| step.0).collect();
+        pending.sort_by_key(|&slot| self.admitted[slot]);
+        for slot in pending {
+            if !self.steps.iter().any(|step| step.0 == slot) || g.slot_shifted(slot) { continue }
+            while let Err(e) = g.kv_step(slot) {
+                if !e.is::<rusting_strata::gpu_model::KvNoRoom>() || !matches!(self.make_room(g, slot), Ok(true)) { break }
+            }
+        }
         let big = g.batch_cap() > 0 && self.steps.len() >= min;
         let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
@@ -5676,14 +5779,14 @@ impl Serving {
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
-            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], ..Default::default() });
+            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], admitted: vec![0; n], ..Default::default() });
             let mut open = true;
-            loop {
-                while open && wake.is_none() && next.lock().unwrap().is_none() {
+            let dispatch = |open: &mut bool, wake: &mut Option<PathBuf>| {
+                while *open && wake.is_none() && next.lock().unwrap().is_none() {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); *wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
                             let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
@@ -5703,9 +5806,12 @@ impl Serving {
                             });
                         }
                         Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => open = false,
+                        Err(TryRecvError::Disconnected) => *open = false,
                     }
                 }
+            };
+            loop {
+                dispatch(&mut open, &mut wake);
                 if open && self.stopped() { say!("stopped"); open = false; }
                 // Once a load or unload is requested, stop dispatching queued requests and drain every worker before
                 // returning the action to the model loop. This keeps the runner alive through active generations.
@@ -5713,6 +5819,7 @@ impl Serving {
                 // A request that comes now stays in the queue and loads the model again.
                 if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
                 s.take(&jobs, s.wait());
+                s.resume(g);
                 for j in std::mem::take(&mut s.slot_jobs) {
                     match j {
                         Job::Slot { slot, action, file, owner, back } => {
@@ -5761,45 +5868,73 @@ impl Serving {
                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
                     // long prompts share the GPU with them evenly instead of stalling them.
                     // ponytail: an even share; weigh it (or cap the prompt's chunk) if first-token time matters more.
+                    s.prefilling = adm.iter().map(|(slot, _)| *slot).collect();
+                    let text_len = match adm.as_slice() {
+                        [(_, Job::Chat { ids, .. })] if g.pf_chunk_bounds().is_none() => ids.len(),
+                        _ => 0,
+                    };
                     let (started, mut t0) = (Instant::now(), Instant::now());
-                    let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
-                        let mut between = |g: &mut GpuModel| {
-                            let end = Instant::now() + t0.elapsed();
-                            while s.decoding() > 0 && Instant::now() < end {
-                                s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
-                                if s.ready() { s.run(g); }
+                    let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = loop {
+                        let result: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
+                            let mut between = |g: &mut GpuModel| {
+                                let elapsed = t0.elapsed();
+                                dispatch(&mut open, &mut wake);
+                                s.take(&jobs, Duration::ZERO);
+                                if text_len > g.pos {
+                                    s.short_turn(g, text_len - g.pos);
+                                }
+                                let end = Instant::now() + elapsed;
+                                while s.decoding() > 0 && Instant::now() < end {
+                                    s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
+                                    if s.ready() { s.run(g); }
+                                }
+                                t0 = Instant::now();
+                                Ok(())
+                            };
+                            if adm.len() > 1 {
+                                let list: Vec<_> = adm.iter().map(|(sl, c)| {
+                                    let Job::Chat { ids, sys, keep, owner, .. } = c else { unreachable!() };
+                                    (*sl, *owner, &ids[..], *sys, *keep)
+                                }).collect();
+                                match g.prefill_slots(&list, &mut between) {
+                                    Ok(v) => v.into_iter().map(Ok).collect(),
+                                    Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
+                                }
+                            } else {
+                                match &adm[0] {
+                                    (sl, Job::Chat { ids, sys, keep, owner, .. }) => {
+                                        g.use_slot(*sl);
+                                        g.owner = *owner;
+                                        vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
+                                    }
+                                    (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
+                                        g.use_slot(*sl);
+                                        g.owner = *owner;
+                                        vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
+                                    }
+                                    _ => unreachable!(),
+                                }
                             }
-                            t0 = Instant::now();
-                            Ok(())
                         };
-                        if adm.len() > 1 {
-                            let list: Vec<_> = adm.iter().map(|(sl, c)| {
-                                let Job::Chat { ids, sys, keep, owner, .. } = c else { unreachable!() };
-                                (*sl, *owner, &ids[..], *sys, *keep)
-                            }).collect();
-                            match g.prefill_slots(&list, &mut between) {
-                                Ok(v) => v.into_iter().map(Ok).collect(),
-                                Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
-                            }
-                        } else {
-                            match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, .. }) => {
-                                    g.use_slot(*sl);
-                                    g.owner = *owner;
-                                    vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
-                                }
-                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
-                                    g.use_slot(*sl);
-                                    g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
-                                }
-                                _ => unreachable!(),
-                            }
+                        if result.len() != 1 || !result[0].as_ref().is_err_and(|e| e.is::<rusting_strata::gpu_model::KvNoRoom>()) {
+                            break result;
+                        }
+                        s.take(&jobs, Duration::ZERO);
+                        match s.make_room(g, adm[0].0) {
+                            Ok(true) => continue,
+                            Ok(false) => break result,
+                            Err(e) => break vec![Err(e)],
                         }
                     };
+                    s.prefilling.clear();
                     for ((sl, c), r) in adm.into_iter().zip(res) {
+                        if r.as_ref().is_err_and(|e| e.is::<rusting_strata::gpu_model::KvNoRoom>()) && s.decoding() > 0 {
+                            s.chats.push_front(c);
+                            s.wait_for_free = Some(s.tick);
+                            continue;
+                        }
                         let (Job::Chat { owner, back, .. } | Job::Image { owner, back, .. }) = c else { unreachable!() };
-                        (s.held[sl], s.who[sl]) = (r.is_ok(), owner);
+                        if r.is_ok() { s.admit(sl, owner); }
                         // A client that left during the prefill takes no slot.
                         if back.send(r.map(|(l, u)| (l, u, sl, started))).is_err() && s.held[sl] {
                             s.held[sl] = false;
