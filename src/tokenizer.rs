@@ -2,7 +2,7 @@
 
 use crate::gguf::Gguf;
 use anyhow::{Context, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::bpe::BPE;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
@@ -42,14 +42,169 @@ const FLINT_RE: [&str; 3] = [
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+enum Inner {
+    Hf(tokenizers::Tokenizer),
+    Spm(Spm),
+}
+
+/// SentencePiece BPE (`tokenizer.ggml.model == "llama"`), matching llama.cpp's `llm_tokenizer_spm_session`.
+struct Spm {
+    tokens: Vec<String>,
+    token_to_id: HashMap<String, u32>,
+    /// Normal (mergeable) tokens mapped to `(id, score)`.
+    merge_vocab: HashMap<String, (u32, f32)>,
+    /// Special/control/user-defined tokens `(text, id)`, longest first.
+    special_tokens: Vec<(String, u32)>,
+    special_first_byte: [bool; 256],
+    byte_tokens: [u32; 256],
+    add_space_prefix: bool,
+    prepend_always: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Bigram {
+    score: f32,
+    left: usize,
+    right: usize,
+    len: usize,
+}
+impl Eq for Bigram {}
+impl Ord for Bigram {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score.total_cmp(&other.score).then_with(|| other.left.cmp(&self.left))
+    }
+}
+impl PartialOrd for Bigram {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+
+impl Spm {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        let mut raw_start = 0;
+        let mut is_first = true;
+        let mut is_prev_special = true;
+        while i < bytes.len() {
+            let mut matched = None;
+            if self.special_first_byte[bytes[i] as usize] {
+                let tail = &text[i..];
+                for (st, id) in &self.special_tokens {
+                    if tail.starts_with(st.as_str()) {
+                        matched = Some((st.len(), *id));
+                        break;
+                    }
+                }
+            }
+            if let Some((len, id)) = matched {
+                if raw_start < i {
+                    let prepend = self.add_space_prefix && if self.prepend_always { is_prev_special } else { is_first };
+                    self.encode_raw(&text[raw_start..i], prepend, &mut out);
+                }
+                out.push(id);
+                i += len;
+                raw_start = i;
+                is_first = false;
+                is_prev_special = true;
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        if raw_start < bytes.len() {
+            let prepend = self.add_space_prefix && if self.prepend_always { is_prev_special } else { is_first };
+            self.encode_raw(&text[raw_start..], prepend, &mut out);
+        }
+        out
+    }
+
+    fn encode_raw(&self, seg: &str, prepend: bool, out: &mut Vec<u32>) {
+        if seg.is_empty() { return; }
+        let mut escaped = String::with_capacity(seg.len() + 8);
+        if prepend && (self.prepend_always || (!seg.starts_with(' ') && !seg.starts_with('\u{2581}'))) {
+            escaped.push('\u{2581}');
+        }
+        for c in seg.chars() {
+            if c == ' ' { escaped.push('\u{2581}'); } else { escaped.push(c); }
+        }
+        struct Sym { start: usize, len: usize, prev: usize, next: usize }
+        let mut syms: Vec<Sym> = Vec::with_capacity(escaped.len());
+        let mut pos = 0;
+        for c in escaped.chars() {
+            let len = c.len_utf8();
+            let idx = syms.len();
+            syms.push(Sym { start: pos, len, prev: if idx == 0 { usize::MAX } else { idx - 1 }, next: idx + 1 });
+            pos += len;
+        }
+        if syms.is_empty() { return; }
+        syms.last_mut().unwrap().next = usize::MAX;
+
+        let mut heap = BinaryHeap::new();
+        let try_add = |heap: &mut BinaryHeap<Bigram>, syms: &[Sym], left: usize, right: usize| {
+            if left == usize::MAX || right == usize::MAX { return; }
+            let len = syms[left].len + syms[right].len;
+            let piece = &escaped[syms[left].start..syms[left].start + len];
+            if let Some(&(_, score)) = self.merge_vocab.get(piece) {
+                heap.push(Bigram { score, left, right, len });
+            }
+        };
+        for i in 0..syms.len() - 1 {
+            try_add(&mut heap, &syms, i, i + 1);
+        }
+        while let Some(b) = heap.pop() {
+            if syms[b.left].len == 0 || syms[b.right].len == 0 || syms[b.left].len + syms[b.right].len != b.len {
+                continue;
+            }
+            syms[b.left].len += syms[b.right].len;
+            syms[b.right].len = 0;
+            let next = syms[b.right].next;
+            syms[b.left].next = next;
+            if next != usize::MAX { syms[next].prev = b.left; }
+            try_add(&mut heap, &syms, syms[b.left].prev, b.left);
+            try_add(&mut heap, &syms, b.left, syms[b.left].next);
+        }
+        let mut cur = 0;
+        while cur != usize::MAX {
+            let piece = &escaped[syms[cur].start..syms[cur].start + syms[cur].len];
+            if let Some(&(id, _)) = self.merge_vocab.get(piece) {
+                out.push(id);
+            } else {
+                for &b in piece.as_bytes() {
+                    out.push(self.byte_tokens[b as usize]);
+                }
+            }
+            cur = syms[cur].next;
+        }
+    }
+
+    fn decode(&self, ids: &[u32], special: &[bool]) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            let Some(t) = self.tokens.get(id as usize) else { continue };
+            if special.get(id as usize).copied().unwrap_or(false) {
+                bytes.extend_from_slice(t.as_bytes());
+            } else if let Some(h) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>'))
+                && h.len() == 2
+                && let Ok(b) = u8::from_str_radix(h, 16)
+            {
+                bytes.push(b);
+            } else {
+                bytes.extend_from_slice(t.replace('\u{2581}', " ").as_bytes());
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
 pub struct Tokenizer {
-    inner: tokenizers::Tokenizer,
+    inner: Inner,
     eos: Vec<u32>,
     /// The BOS id when the GGUF asks for one at the start (`tokenizer.ggml.add_bos_token`).
     bos: Option<u32>,
     /// Control and user-defined tokens (types 3 and 4).
     special: Vec<bool>,
-    /// Gemma 4 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
+    /// SPM vocabulary (Gemma 4 / Llama): U+2581 for a space, `<0xXX>` for a byte.
     spm: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
@@ -74,6 +229,7 @@ impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
+        if model == "llama" { return Self::spm(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
         let res: &[&str] = match pre {
@@ -137,7 +293,63 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner: Inner::Hf(inner), eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+    }
+
+    /// SentencePiece BPE (`tokenizer.ggml.model == "llama"`, e.g. Nanbeige): score-ordered merges with `<0xXX>` byte fallback.
+    fn spm(g: &Gguf) -> anyhow::Result<Tokenizer> {
+        let tokens: Vec<String> = g.get("tokenizer.ggml.tokens")?.as_arr().context("tokens")?
+            .iter().map(|v| v.as_str().map(str::to_string).context("token")).collect::<anyhow::Result<_>>()?;
+        let scores: Vec<f32> = match g.meta.get("tokenizer.ggml.scores").and_then(|v| v.as_arr()) {
+            Some(a) if a.len() == tokens.len() => a.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect(),
+            _ => vec![0.0; tokens.len()],
+        };
+        let types: Vec<u64> = match g.meta.get("tokenizer.ggml.token_type").and_then(|v| v.as_arr()) {
+            Some(a) if a.len() == tokens.len() => a.iter().map(|v| v.as_u64().unwrap_or(1)).collect(),
+            _ => vec![1; tokens.len()],
+        };
+        let unk_id = g.meta.get("tokenizer.ggml.unknown_token_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let mut token_to_id = HashMap::with_capacity(tokens.len());
+        let mut merge_vocab = HashMap::with_capacity(tokens.len());
+        let mut special_tokens = Vec::new();
+        let mut special_first_byte = [false; 256];
+        let mut byte_tokens = [unk_id; 256];
+        let mut special = Vec::with_capacity(tokens.len());
+        for (i, tok) in tokens.iter().enumerate() {
+            let id = i as u32;
+            let ty = types[i];
+            token_to_id.entry(tok.clone()).or_insert(id);
+            let is_spec = matches!(ty, 3 | 4);
+            special.push(is_spec);
+            if is_spec && !tok.is_empty() {
+                special_first_byte[tok.as_bytes()[0] as usize] = true;
+                special_tokens.push((tok.clone(), id));
+            } else if ty == 6 {
+                if let Some(h) = tok.strip_prefix("<0x").and_then(|h| h.strip_suffix('>'))
+                    && h.len() == 2
+                    && let Ok(b) = u8::from_str_radix(h, 16)
+                {
+                    byte_tokens[b as usize] = id;
+                }
+            } else if ty == 1 && !tok.is_empty() {
+                merge_vocab.entry(tok.clone()).or_insert((id, scores[i]));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        let prepend_scheme = g.meta.get("tokenizer.ggml.metaspace.prepend_scheme").and_then(|v| v.as_str()).unwrap_or("always");
+        let add_space_prefix = prepend_scheme != "never"
+            && g.meta.get("tokenizer.ggml.add_space_prefix").and_then(|v| v.as_u64()).unwrap_or(1) != 0;
+        let prepend_always = prepend_scheme == "always";
+
+        let mut eos: Vec<u32> = g.meta.get("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32).into_iter().collect();
+        if let Some(a) = g.meta.get("tokenizer.ggml.eog_token_ids").and_then(|v| v.as_arr()) {
+            for v in a { if let Some(id) = v.as_u64().map(|x| x as u32) && !eos.contains(&id) { eos.push(id); } }
+        }
+        for t in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(&id) = token_to_id.get(t) && !eos.contains(&id) { eos.push(id); }
+        }
+        let spm = Spm { tokens, token_to_id, merge_vocab, special_tokens, special_first_byte, byte_tokens, add_space_prefix, prepend_always };
+        Ok(Tokenizer { inner: Inner::Spm(spm), eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -171,13 +383,21 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner: Inner::Hf(inner), eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
     }
 
-    pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
+    pub fn token_id(&self, t: &str) -> Option<u32> {
+        match &self.inner {
+            Inner::Hf(inner) => inner.token_to_id(t),
+            Inner::Spm(s) => s.token_to_id.get(t).copied(),
+        }
+    }
 
     pub fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
-        Ok(self.inner.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec())
+        match &self.inner {
+            Inner::Hf(inner) => Ok(inner.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec()),
+            Inner::Spm(s) => Ok(s.encode(text)),
+        }
     }
 
     /// `encode` with the BOS token in front when `add_special` and the model asks for one (llama.cpp `/tokenize`).
@@ -203,8 +423,15 @@ impl Tokenizer {
             .map(|i| if self.is_special(i) { vec![] } else { self.token_bytes(i).to_vec() }).collect())).clone()
     }
 
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        match &self.inner {
+            Inner::Hf(inner) => inner.id_to_token(id),
+            Inner::Spm(s) => s.tokens.get(id as usize).cloned(),
+        }
+    }
+
     fn bytes_of(&self, id: u32) -> Vec<u8> {
-        let Some(t) = self.inner.id_to_token(id) else { return vec![] };
+        let Some(t) = self.id_to_token(id) else { return vec![] };
         if self.is_special(id) { return t.into_bytes(); }
         if self.spm {
             if let Some(h) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) && let Ok(b) = u8::from_str_radix(h, 16) { return vec![b]; }
@@ -219,12 +446,20 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
-        self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"))
+        match &self.inner {
+            Inner::Hf(inner) => inner.decode(ids, false).map_err(|e| anyhow!("{e}")),
+            Inner::Spm(s) => Ok(s.decode(ids, &self.special)),
+        }
     }
 
     pub fn eos_ids(&self) -> Vec<u32> { self.eos.clone() }
 
-    pub fn vocab_size(&self) -> usize { self.inner.get_vocab_size(true) }
+    pub fn vocab_size(&self) -> usize {
+        match &self.inner {
+            Inner::Hf(inner) => inner.get_vocab_size(true),
+            Inner::Spm(s) => s.tokens.len(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +472,64 @@ mod tests {
         assert_eq!(super::gpt2_byte('\u{100}'), Some(0));
         assert_eq!(super::gpt2_byte('\u{143}'), Some(173));  // the last of the 68 remapped bytes
         assert_eq!(super::gpt2_byte('\u{144}'), None);
+    }
+
+    #[test]
+    fn spm_encodes_merges_specials_and_bytes() {
+        use std::collections::HashMap;
+        let mut tokens: Vec<String> = vec!["<unk>".into(), "<s>".into(), "</s>".into()];
+        let mut types = vec![3u64, 3, 3];
+        let mut scores = vec![-1000.0f32, -1000.0, -1000.0];
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(6);
+            scores.push(0.0);
+        }
+        for (tok, ty, sc) in [
+            ("\u{2581}", 1, -100.0), ("h", 1, -100.0), ("i", 1, -100.0), ("!", 1, -100.0),
+            ("\u{2581}h", 1, -1.0), ("\u{2581}hi", 1, -2.0), ("hi", 1, -5.0),
+            ("<|im_start|>", 3, -1000.0), ("<|im_end|>", 3, -1000.0),
+        ] {
+            tokens.push(tok.into());
+            types.push(ty);
+            scores.push(sc);
+        }
+        let mut token_to_id = HashMap::new();
+        let mut merge_vocab = HashMap::new();
+        let mut special_tokens = Vec::new();
+        let mut special_first_byte = [false; 256];
+        let mut byte_tokens = [0u32; 256];
+        let mut special = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
+            let id = i as u32;
+            token_to_id.insert(tok.clone(), id);
+            let is_spec = matches!(types[i], 3 | 4);
+            special.push(is_spec);
+            if is_spec {
+                special_first_byte[tok.as_bytes()[0] as usize] = true;
+                special_tokens.push((tok.clone(), id));
+            } else if types[i] == 6 {
+                let b = u8::from_str_radix(&tok[3..5], 16).unwrap();
+                byte_tokens[b as usize] = id;
+            } else if types[i] == 1 {
+                merge_vocab.insert(tok.clone(), (id, scores[i]));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        let spm = super::Spm {
+            tokens, token_to_id, merge_vocab, special_tokens, special_first_byte, byte_tokens,
+            add_space_prefix: true, prepend_always: false,
+        };
+        // First raw segment prepends U+2581 -> "\u{2581}hi" merges to single token; '\n' falls back to <0x0A>.
+        let ids = spm.encode("hi\n");
+        assert_eq!(ids, vec![spm.token_to_id["\u{2581}hi"], spm.byte_tokens[b'\n' as usize]]);
+        assert_eq!(spm.decode(&ids, &special), " hi\n");
+        // After a leading special token, prepend_scheme="first" does NOT prepend U+2581.
+        let chat = spm.encode("<|im_start|>hi<|im_end|>");
+        assert_eq!(chat, vec![spm.token_to_id["<|im_start|>"], spm.token_to_id["hi"], spm.token_to_id["<|im_end|>"]]);
+        assert_eq!(spm.decode(&chat, &special), "<|im_start|>hi<|im_end|>");
+        // Multi-byte UTF-8 falls back to byte tokens and round-trips cleanly.
+        let utf8 = spm.encode("<|im_start|>中");
+        assert_eq!(spm.decode(&utf8, &special), "<|im_start|>中");
     }
 }

@@ -14,6 +14,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | [LFM3](#lfm3-vl-2b-on-cpu) | `lfm3` | CPU only | sampling | images with `--mmproj`; `--fast-cpu` |
+| [Nanbeige4.3](#nanbeige43-3b-on-cpu) | `nanbeige` | CPU only | sampling | looped 22×2 layers; `--fast-cpu` |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA | greedy only | pass the first shard |
@@ -153,6 +154,28 @@ echo 'Transcribe all the text in this image.' | ./run-lfm.sh chat --think false 
 - Video input is not supported for LFM3-VL.
 - `generate` sends the prompt without the chat template, and this model then often stops at once. Use `chat` or
   `serve`.
+
+## Nanbeige4.3-3B on CPU
+
+Nanbeige4.3-3B is a looped transformer (`nanbeige`): 22 physical layers run twice (`num_loops = 2`, 44 virtual layers
+with separate KV caches per loop and an inter-loop `output_norm` when `skip_loop_final_norm` is false), 48 query heads
+grouped onto 8 KV heads (`head_dim = 128`, Llama adjacent-pair RoPE), and a SentencePiece (`llama`) tokenizer. The
+Q4_K_M GGUF is 2.66 GB. The launcher builds a native release and runs `--fast-cpu` with four threads. It looks for
+`Nanbeige4.3-3B-Q4_K_M.gguf` in `../llama-cpp/models/`. Set `NANBEIGE_MODEL` to use another path.
+
+```bash
+./run-nanbeige.sh
+./run-nanbeige.sh chat --think false
+./run-nanbeige.sh serve --addr 127.0.0.1:8080
+./run-nanbeige.sh bench --pp 32,128 --tg 32 --reps 3
+```
+
+- The model has no GPU forward. `--gpu` stops with an error.
+- The chat template opens a `<think>` block unless `--think false`.
+- The launcher sets `STRATA_CPU_PACK_MB=2800` and `STRATA_CPU_PREFILL_CHUNK=256`. This keeps 2,586 MiB of Q4_K, Q5_K,
+  Q6_K and Q8_0 matrices in the eight-row AVX2 layout (packed in ~1.5 s at load), prioritizing the 22 shared physical
+  layers read twice per token. Set `STRATA_CPU_PACK_MB=2100` to pack only the layers, or `0` to read the file's layout.
+- Multi-turn chat reuses prompt checkpoints across turns on the fast CPU path (`--cache-ram`).
 
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 

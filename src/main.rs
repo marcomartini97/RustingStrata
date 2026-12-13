@@ -984,6 +984,8 @@ impl Engine {
         // The GPU forwards know DeltaNet and attention layers only.
         anyhow::ensure!(!m.cfg.layers.contains(&rusting_strata::config::LayerKind::Conv),
             "{} has short-convolution layers, which run on the CPU only: drop --gpu (use --fast-cpu)", m.cfg.arch);
+        anyhow::ensure!(m.cfg.arch != "nanbeige",
+            "nanbeige runs on the CPU only: drop --gpu (use --fast-cpu)");
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
@@ -2837,6 +2839,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let c = ModelConfig::from_gguf(&g)?;
                 let n_moe = c.layers.iter().enumerate().filter(|&(il, _)| c.is_moe_layer(il)).count();
                 println!("check: flint ok: {} layers ({} dense, {} MoE), {} experts ({} used), {}/{} sliding-window / no-RoPE layers, {} tensors", c.n_layer, c.n_dense, n_moe, c.n_expert, c.n_expert_used, c.swa.iter().filter(|&&s| s).count(), c.rope_layer.iter().filter(|&&r| !r).count(), g.tensors.len());
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("nanbeige") {
+                let c = ModelConfig::from_gguf(&g)?;
+                let phys_layers = c.phys_layer.iter().copied().collect::<std::collections::BTreeSet<_>>().len();
+                let loops = c.n_layer / phys_layers.max(1);
+                println!("check: nanbeige ok: {} virtual layers ({phys_layers} physical x {loops} loops, inter-loop norm {}), {} tensors",
+                    c.n_layer, if c.loop_norm_every > 0 { "on" } else { "off" }, g.tensors.len());
+                return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("sensenova_loop") {
                 let c = ModelConfig::from_gguf(&g)?;

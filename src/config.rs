@@ -83,6 +83,8 @@ fn arch(name: &str) -> Option<Arch> {
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         // LFM3: gated short convolutions (layers without KV heads) between full and sliding-window attention.
         "lfm3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
+        // Nanbeige: Llama-style GQA with shared-weight looped blocks and optional inter-loop RMSNorm.
+        "nanbeige" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
@@ -353,6 +355,10 @@ pub struct ModelConfig {
     pub mhc_layer_kinds: Vec<u8>,
     /// Physical weight layer index for each virtual execution layer `0..n_layer` (`phys_layer[il] == il` unless looped).
     pub phys_layer: Vec<usize>,
+    /// Apply `output_norm` after every `loop_norm_every` virtual layers (before the next loop; 0 = disabled).
+    pub loop_norm_every: usize,
+    /// Adjacent-pair Llama RoPE (`(2i, 2i+1)`) instead of split-half NeoX RoPE (`(i, i + n_rot/2)`).
+    pub rope_norm: bool,
     /// Per-layer (n-gram) embedding width (qwen4exp; 0 = none).
     pub n_embd_ple: usize,
     /// QSA sparse attention indexer (qwen4exp): heads, head size, and the number of cells kept per row
@@ -381,7 +387,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, lfm3)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, lfm3, nanbeige)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -390,7 +396,14 @@ impl ModelConfig {
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
-        let n_layer = req("block_count")? - n_nextn;
+        let phys_blocks = req("block_count")? - n_nextn;
+        let num_loops = if arch == "nanbeige" { opt("num_loops").max(1) } else { 1 };
+        let n_layer = phys_blocks.checked_mul(num_loops).context("virtual layer count overflow")?;
+        let skip_loop_final_norm = matches!(
+            g.meta.get(&format!("{arch}.skip_loop_final_norm")),
+            Some(crate::gguf::Value::Bool(true))
+        );
+        let loop_norm_every = if arch == "nanbeige" && num_loops > 1 && !skip_loop_final_norm { phys_blocks } else { 0 };
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
             let key = format!("{arch}.{k}");
             let Some(v) = g.meta.get(&key) else { return Ok(None) };
@@ -487,24 +500,31 @@ impl ModelConfig {
             None
         };
         let first_missing = (0..n_layer).find(|&il| !has_blk(il));
-        let phys_layer: Vec<usize> = (0..n_layer).map(|il| {
-            if has_blk(il) {
-                il
-            } else if let Some((st, en)) = loop_span {
-                st + (il.saturating_sub(st)) % (en - st)
-            } else if let Some(fm) = first_missing.filter(|&fm| fm > 0) {
-                let miss_end = (fm..n_layer).find(|&j| has_blk(j)).unwrap_or(n_layer);
-                let span = (miss_end - fm).min(fm).max(1);
-                (fm - span) + (il - fm) % span
-            } else {
-                il
-            }
-        }).collect();
+        let phys_layer: Vec<usize> = if arch == "nanbeige" {
+            (0..n_layer).map(|il| il % phys_blocks).collect()
+        } else {
+            (0..n_layer).map(|il| {
+                if has_blk(il) {
+                    il
+                } else if let Some((st, en)) = loop_span {
+                    st + (il.saturating_sub(st)) % (en - st)
+                } else if let Some(fm) = first_missing.filter(|&fm| fm > 0) {
+                    let miss_end = (fm..n_layer).find(|&j| has_blk(j)).unwrap_or(n_layer);
+                    let span = (miss_end - fm).min(fm).max(1);
+                    (fm - span) + (il - fm) % span
+                } else {
+                    il
+                }
+            }).collect()
+        };
         let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| vec![false; n_layer]);
         let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]);
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
+        if arch == "nanbeige" {
+            ensure!(opt("attention.value_length").max(head_dim) == head_dim, "Nanbeige requires equal key and value head sizes");
+        }
         if arch == "lfm3" {
             ensure!(opt("attention.value_length").max(head_dim) == head_dim, "LFM3 requires equal key and value head sizes");
             for il in (0..n_layer).filter(|&il| layers[il] == LayerKind::Attn) {
@@ -561,6 +581,8 @@ impl ModelConfig {
             mhc_streams,
             mhc_layer_kinds,
             phys_layer,
+            loop_norm_every,
+            rope_norm: arch == "nanbeige",
             n_embd_ple: opt("embedding_length_per_layer_input"),
             conv_l: if layers.contains(&LayerKind::Conv) { req("shortconv.l_cache")? } else { 0 },
             rope_base_swa: f("rope.freq_base_swa").or(f("rope.freq_base")).unwrap_or(10000.0),

@@ -239,6 +239,9 @@ pub enum Template {
     /// `tool` turn per result and Qwen3.6's `<function=name>` calls.
     // ponytail: consecutive results of one tool_call_id print as separate turns (Msg keeps no ids).
     Lfm3,
+    /// Nanbeige4.3: default system turn when none is given, `<think>\n..\n</think>\n\n` blocks, `<tool_response>`
+    /// wrapped in a `user` turn, and `<tool_call>\n<function=name>` XML calls.
+    Nanbeige,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -403,6 +406,60 @@ fn render_lfm3(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, genera
         }
     }
     if generate { s += if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" }; }
+    s
+}
+
+const NANBEIGE_SYS: &str = "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。";
+const NANBEIGE_TOOL_SYS: &str = "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。";
+const NANBEIGE_XML_TAIL: &str = "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call><|im_end|>\n";
+
+fn render_nanbeige(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
+    let mut s = String::new();
+    let first_sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
+    if !tools.is_empty() {
+        s += "<|im_start|>system\n";
+        match first_sys {
+            Some(c) => { s += c; s += "\n\n"; }
+            None => s += NANBEIGE_TOOL_SYS,
+        }
+        s += JSON_HEAD;
+        for t in tools { s += "\n"; s += &t.dump(); }
+        s += NANBEIGE_XML_TAIL;
+    } else {
+        s += &format!("<|im_start|>system\n{}<|im_end|>\n", first_sys.unwrap_or(NANBEIGE_SYS));
+    }
+    let lq = last_query(msgs, false);
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role.as_str() {
+            "system" if i == 0 => {}
+            "assistant" => {
+                let (r, c) = split_think(m, &m.content);
+                let c = c.trim();
+                let r = r.trim();
+                if !preserve && i < lq {
+                    s += &format!("<|im_start|>assistant\n<think>\n\n</think>\n\n{c}");
+                } else {
+                    s += &format!("<|im_start|>assistant\n<think>\n{r}\n</think>\n\n{c}");
+                }
+                for (k, call) in m.calls.iter().enumerate() {
+                    s += if k > 0 { "\n" } else if c.is_empty() { "" } else { "\n\n" };
+                    s += &format!("<tool_call>\n<function={}>\n", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o { s += &format!("<parameter={k}>\n{}\n</parameter>\n", lfm3_value(v)); }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                if i == 0 || msgs[i - 1].role != "tool" { s += "<|im_start|>user"; }
+                s += &format!("\n<tool_response>\n{}\n</tool_response>", m.content);
+                if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s += "<|im_end|>\n"; }
+            }
+            role => s += &format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content),
+        }
+    }
+    if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
     s
 }
 
@@ -737,6 +794,7 @@ impl Template {
             // stable protocol markers rather than one source-template expression.
             Some(s) if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") => Template::Qwen4 { effort: None },
             Some(s) if s.contains("<additional_tools>") && s.contains("<|im_start|>") && s.contains("<function=") => Template::Lfm3,
+            Some(s) if (s.contains("你是南北阁") || s.contains("tool_call_format")) && s.contains("<|im_start|>") && s.contains("<function=") => Template::Nanbeige,
             Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
@@ -760,6 +818,7 @@ impl Template {
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
             Template::Lfm3 => s += &render_lfm3(msgs, tools, think, preserve, generate),
+            Template::Nanbeige => s += &render_nanbeige(msgs, tools, think, preserve, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -1502,6 +1561,35 @@ mod qwen4_tests {
         assert_eq!(t.render(&m, &[tool], true, false, true), "<|startoftext|><|im_start|>system\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}\n</tools><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\nSunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>");
         let src = "{%- macro render_tool_response(c) -%}<additional_tools>{%- endmacro -%}<|im_start|><tool_call>\n<function=";
         assert_eq!(Template::detect(Some(src)), Template::Lfm3);
+    }
+
+    #[test]
+    fn nanbeige_template() {
+        let t = Template::Nanbeige;
+        let src = "{%- set tool_call_format = tool_call_format if tool_call_format is defined else 'xml' %}<|im_start|>system\n你是南北阁<function=x>";
+        assert_eq!(Template::detect(Some(src)), Template::Nanbeige);
+        // Default system message when none is given, think on vs off.
+        let on = t.render(&[Msg::new("user", "Hi")], &[], true, true, true);
+        assert_eq!(on, format!("<|im_start|>system\n{NANBEIGE_SYS}<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"));
+        let off = t.render(&[Msg::new("user", "Hi")], &[], false, true, true);
+        assert_eq!(off, format!("<|im_start|>system\n{NANBEIGE_SYS}<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        // Custom system message + earlier assistant turn with preserve=false vs true.
+        let msgs = vec![
+            Msg::new("system", "Be brief."),
+            Msg::new("user", "Q1"),
+            Msg { role: "assistant".into(), content: "A1".into(), reasoning: Some("R1".into()), calls: vec![], images: vec![] },
+            Msg::new("user", "Q2"),
+        ];
+        let drop_r = t.render(&msgs, &[], true, false, true);
+        assert!(drop_r.contains("<|im_start|>system\nBe brief.<|im_end|>\n"));
+        assert!(drop_r.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nA1<|im_end|>\n"));
+        let keep_r = t.render(&msgs, &[], true, true, true);
+        assert!(keep_r.contains("<|im_start|>assistant\n<think>\nR1\n</think>\n\nA1<|im_end|>\n"));
+        // Tool calls parse via the XML parser.
+        let tool = tool_def(&serde_json::from_str(r#"{"type":"function","function":{"name":"add","parameters":{"properties":{"a":{"type":"integer"}}}}}"#).unwrap()).unwrap();
+        let (vis, calls) = t.parse_calls("<tool_call>\n<function=add>\n<parameter=a>\n2\n</parameter>\n</function>\n</tool_call>", &[tool]).unwrap();
+        assert_eq!(vis, "");
+        assert_eq!(calls, vec![("add".into(), r#"{"a": 2}"#.into())]);
     }
 
     #[test]
