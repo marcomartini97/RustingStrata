@@ -179,6 +179,9 @@ struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, dow
 /// rank) as f32, and m = scale * alpha / rank.
 struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
 
+/// One adapter's dense matrix factors for `lora_rows`: A (rank x in_dim) and B (out_dim x rank) as f32.
+struct LoraDense { mult: f32, rank: usize, in_dim: usize, out_dim: usize, a: Buf, b: Buf }
+
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
     Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
@@ -782,6 +785,8 @@ pub struct GpuModel<'a> {
     lora_applied: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Routed-expert LoRA factors on the device per layer (`lora_rows`) and their scratch; empty with `lora_host`.
     lora_down: HashMap<usize, Vec<LoraDown>>,
+    /// Dense-weight LoRA factors on the device keyed by `GpuTensor::ptr` (`lora_rows`); empty with `lora_host`.
+    lora_dense: HashMap<u64, Vec<LoraDense>>,
     lora_tmp: Option<Buf>,
     /// An adapter on the old path: routed-expert deltas added on the host (`apply_lora_gpu_down`), no graphs, no
     /// chunked prefill.
@@ -1040,10 +1045,19 @@ impl<'a> GpuModel<'a> {
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
         let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
+        let lora_host = !m.loras.is_empty() && (!gpu.has_lora_rows() || c.hadamard.is_some());
+        if lora_host {
+            for name in m.loras.iter().flat_map(|l| l.entries.keys()) {
+                if crate::model::gpu_runtime_lora_target(name) {
+                    anyhow::ensure!(m.w.lora_baked.contains(name),
+                        "lora: {name} was left unbaked for CUDA runtime LoRA, which is unavailable on {}", gpu.name());
+                }
+            }
+        }
         let auto_min = auto.map_or(0, |(min, _)| min);
         let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
         let auto_given = auto.is_some();
-        let arena_ok = auto.is_some() && Self::arena_possible(m, ns);
+        let arena_ok = auto.is_some() && Self::arena_possible(m, ns) && !lora_host;
         let auto = auto.filter(|_| arena_ok);
         let chunk = match (auto_given, arena_ok) {
             (true, false) => {
@@ -1057,6 +1071,8 @@ impl<'a> GpuModel<'a> {
             }
             _ => chunk,
         };
+        let lora_dense = std::cell::RefCell::new(HashMap::<u64, Vec<LoraDense>>::new());
+        let lora_dense_rank = std::cell::Cell::new(0usize);
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
@@ -1066,6 +1082,21 @@ impl<'a> GpuModel<'a> {
                 }
             }
             let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
+            if !lora_host {
+                let name = format!("blk.{il}.{s}");
+                if !m.w.lora_baked.contains(&name) {
+                    for l in &m.loras {
+                        let Some(e) = l.entries.get(&name) else { continue };
+                        if e.n_expert != 1 || e.in_dim != gt.cols || e.out_dim != gt.rows { continue; }
+                        let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
+                        let up_f32 = |v: &[f32]| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(v.len())?; gpu.put(v, &b, 0)?; Ok(b) };
+                        lora_dense.borrow_mut().entry(gt.ptr).or_default().push(LoraDense {
+                            mult, rank: e.rank, in_dim: e.in_dim, out_dim: e.out_dim, a: up_f32(&e.a[0])?, b: up_f32(&e.b[0])?,
+                        });
+                        lora_dense_rank.set(lora_dense_rank.get().max(e.rank));
+                    }
+                }
+            }
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1507,7 +1538,30 @@ impl<'a> GpuModel<'a> {
                 .map(|t| dm.w.g.bytes(t).len()).sum();
             dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, 4096.min(ctx))
         });
-        let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
+        // Routed-expert and dense runtime LoRA factors go to the device before the expert arena budget is taken.
+        let has_exp_lora = m.loras.iter().flat_map(|l| l.entries.keys()).any(|n| n.ends_with(".ffn_down_exps.weight"));
+        let mut lora_down: HashMap<usize, Vec<LoraDown>> = HashMap::new();
+        let mut lora_tmp = None;
+        let mut lora_rank = lora_dense_rank.get();
+        if has_exp_lora && !lora_host {
+            let up = |v: &[Vec<f32>]| -> anyhow::Result<Buf> { let f = v.concat(); let b = gpu.zeros::<f32>(f.len())?; gpu.put(&f, &b, 0)?; Ok(b) };
+            for l in &m.loras {
+                for (name, e) in &l.entries {
+                    let Some(il) = name.strip_prefix("blk.").and_then(|r| r.strip_suffix(".ffn_down_exps.weight")).and_then(|i| i.parse::<usize>().ok()) else { continue };
+                    // The part's layers and the MTP block after them.
+                    if il < range.start || il > range.end { continue; }
+                    let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
+                    lora_down.entry(il).or_default().push(LoraDown { mult, rank: e.rank, nexp: e.n_expert, a: up(&e.a)?, b: up(&e.b)? });
+                    lora_rank = lora_rank.max(e.rank);
+                }
+            }
+        }
+        let lora_dense = lora_dense.into_inner();
+        if lora_rank > 0 && !lora_host {
+            let max_rows = TMAX.max(if auto.is_some() { auto_cap.max(pf_min) } else { pf_min });
+            lora_tmp = Some(gpu.zeros::<f32>(max_rows * ke.max(1) * lora_rank)?);
+        }
+        let arena_bytes = if auto.is_some() && c.is_moe() && !lora_host {
             (&*gpu).mem_info()?.0.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve)
         } else {
             0
@@ -1522,28 +1576,6 @@ impl<'a> GpuModel<'a> {
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
-        // Routed-expert LoRA factors go to the device before the expert budget is taken. The old path (host deltas in
-        // `apply_lora_gpu_down`, no graphs, no chunked prefill) stays where the backend has no `lora_rows` (Vulkan) or
-        // the experts read rotated inputs.
-        let has_exp_lora = m.loras.iter().flat_map(|l| l.entries.keys()).any(|n| n.ends_with(".ffn_down_exps.weight"));
-        let lora_host = !m.loras.is_empty() && (!gpu.has_lora_rows() || c.hadamard.is_some());
-        let mut lora_down: HashMap<usize, Vec<LoraDown>> = HashMap::new();
-        let mut lora_tmp = None;
-        if has_exp_lora && !lora_host {
-            let up = |v: &[Vec<f32>]| -> anyhow::Result<Buf> { let f = v.concat(); let b = gpu.zeros::<f32>(f.len())?; gpu.put(&f, &b, 0)?; Ok(b) };
-            let mut rank = 0;
-            for l in &m.loras {
-                for (name, e) in &l.entries {
-                    let Some(il) = name.strip_prefix("blk.").and_then(|r| r.strip_suffix(".ffn_down_exps.weight")).and_then(|i| i.parse::<usize>().ok()) else { continue };
-                    // The part's layers and the MTP block after them.
-                    if il < range.start || il > range.end { continue; }
-                    let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
-                    lora_down.entry(il).or_default().push(LoraDown { mult, rank: e.rank, nexp: e.n_expert, a: up(&e.a)?, b: up(&e.b)? });
-                    rank = rank.max(e.rank);
-                }
-            }
-            if rank > 0 { lora_tmp = Some(gpu.zeros::<f32>(TMAX.max(chunk.min(ctx)) * ke * rank)?); }
-        }
         let mut pf_arena: Option<Buf> = None;
         let mut arena_cache = None;
         if auto.is_some() && arena_bytes <= pf_slab_rest + (64 << 20) {
@@ -1772,7 +1804,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2424,7 +2456,7 @@ impl<'a> GpuModel<'a> {
     /// than the resting one.
     pub fn arena_possible(m: &Model, ns: usize) -> bool {
         let c = &m.cfg;
-        c.is_moe() && c.mhc_streams == 0 && ns == 1 && m.loras.is_empty()
+        c.is_moe() && c.mhc_streams == 0 && ns == 1 && (m.loras.is_empty() || c.hadamard.is_none())
             && !crate::expert_cache::map_wanted(m)
             && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
     }
@@ -3587,7 +3619,12 @@ impl<'a> GpuModel<'a> {
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
     fn hmv(&self, a: &HcAt, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
-        if a.gemm { self.gpu.gemm_dense(w, nt, x, xs, y, ys, 0) } else { self.mv(w, x, xs, y, ys, nt) }
+        if a.gemm {
+            self.gpu.gemm_dense(w, nt, x, xs, y, ys, 0)?;
+            self.add_dense_lora(w, x, 0, y, nt)
+        } else {
+            self.mv(w, x, xs, y, ys, nt)
+        }
     }
 
     /// Hyper-connection read of the stacks at `r` (see `Model::hc_read`): the mixed vector into `a.h` (and `a.hq`),
@@ -3644,7 +3681,19 @@ impl<'a> GpuModel<'a> {
 
     /// y[t] = W x[t] for t < nt (strides in floats).
     fn mv(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
-        if nt == 1 { self.gpu.gemv(w, x, y) } else { self.gpu.gemvn(w, x, xs, y, ys, nt) }
+        if nt == 1 { self.gpu.gemv(w, x, y)?; } else { self.gpu.gemvn(w, x, xs, y, ys, nt)?; }
+        self.add_dense_lora(w, x, 0, y, nt)
+    }
+
+    /// Add runtime dense LoRA deltas (`y += mult * B (A x)`) for `w`, if any were left unbaked on the GPU.
+    pub(super) fn add_dense_lora(&self, w: &GpuTensor, x: u64, xq: u64, y: u64, rows: usize) -> anyhow::Result<()> {
+        if self.lora_dense.is_empty() { return Ok(()); }
+        let Some(ds) = self.lora_dense.get(&w.ptr) else { return Ok(()) };
+        let tmp = self.lora_tmp.as_ref().unwrap().addr();
+        for d in ds {
+            self.gpu.lora_rows(d.a.addr(), d.b.addr(), d.rank, d.in_dim, d.out_dim, 1, x, xq, rows, 0, 0, 0, d.mult, tmp, 1, y)?;
+        }
+        Ok(())
     }
 
     /// Last hidden state (before output_norm; the stack with hyper-connections) of the last `step`.
@@ -4845,6 +4894,7 @@ impl<'a> GpuModel<'a> {
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
                         g.gemm_dense(out, nt, p("o"), c.ssm_d_inner, p("mix"), ne, 0)?;
+                        self.add_dense_lora(out, p("o"), 0, p("mix"), nt)?;
                     } else if dense.is_some() {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
                         let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
@@ -4853,7 +4903,12 @@ impl<'a> GpuModel<'a> {
                     } else {
                         let oq = if l.hc.is_some() { g.norm_gate_sig(p("o"), norm.ptr, p("z"), dv, nt * nv, eps, p("oq"))? }
                                  else { g.norm_gate_q(p("o"), norm.ptr, p("z"), dv, nt * nv, eps, p("oq"))? };
-                        if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
+                        if oq != 0 {
+                            g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?;
+                            self.add_dense_lora(out, p("o"), oq, p("mix"), nt)?;
+                        } else {
+                            mv(out, "o", c.ssm_d_inner, "mix", ne)?;
+                        }
                     }
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
@@ -4991,8 +5046,10 @@ impl<'a> GpuModel<'a> {
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
+                        self.add_dense_lora(o, p("att"), 0, p("mix"), nt)?;
                     } else if aq != 0 {
                         g.gemvq(o, p("att"), nh * hd, aq, p("mix"), ne, nt)?;
+                        self.add_dense_lora(o, p("att"), aq, p("mix"), nt)?;
                     } else {
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     }
@@ -5032,6 +5089,7 @@ impl<'a> GpuModel<'a> {
                         g.gemm_dense(gate, nt, p("h"), ne, p("ge"), down.cols, 0)?;
                         g.gemm_dense(up, nt, p("h"), ne, p("ge"), down.cols, 1 | crate::backend::SAME_X)?;
                         g.gemm_dense(down, nt, p("ge"), down.cols, p("ye"), ne, 0)?;
+                        self.add_dense_lora(down, p("ge"), 0, p("ye"), nt)?;
                     } else {
                         g.batch(&mut || mv2(gate, up, "ge", "ue"))?;
                         if let Some((s, r)) = dense {
@@ -5040,6 +5098,7 @@ impl<'a> GpuModel<'a> {
                         } else {
                             let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
                             g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
+                            self.add_dense_lora(down, p("ge"), q, p("ye"), nt)?;
                         }
                     }
                     if let Some((mk, _, mhc_f)) = &l.mhc {
@@ -5156,11 +5215,15 @@ impl<'a> GpuModel<'a> {
                     if sh_gemm {
                         let s = shared.as_ref().unwrap();
                         g.gemm_dense(&s.down, nt, p("shg"), c.n_ff_shexp, p("shy"), ne, 0)?;
+                        self.add_dense_lora(&s.down, p("shg"), 0, p("shy"), nt)?;
                         dq = swd()?;
                     } else {
                         g.batch(&mut || {
                             if !sw2 { dq = swd()?; }
-                            if let Some(s) = shared { g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)?; }
+                            if let Some(s) = shared {
+                                g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)?;
+                                self.add_dense_lora(&s.down, p("shg"), sq, p("shy"), nt)?;
+                            }
                             Ok(())
                         })?;
                     }

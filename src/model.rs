@@ -14,6 +14,15 @@ use std::path::Path;
 mod attention;
 mod delta;
 
+/// Dense LoRA targets that the CUDA GPU path applies at run time (`lora_rows`) instead of baking F32 copies.
+pub fn gpu_runtime_lora_target(name: &str) -> bool {
+    name.ends_with(".attn_output.weight")
+        || name.ends_with(".ssm_out.weight")
+        || name.ends_with(".ffn_down_shexp.weight")
+        || name.ends_with(".ffn_down.weight")
+        || name.ends_with(".ple_value.weight")
+}
+
 #[derive(Clone)]
 pub struct LoraEntry {
     pub rank: usize,
@@ -70,7 +79,8 @@ impl Model<'_> {
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
     /// evictable page cache and is not counted, so models larger than RAM still load.
     pub fn ram_estimate(&self) -> usize {
-        let lora: usize = self.loras.iter().flat_map(|l| l.entries.values()).map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4).sum();
+        let lora: usize = self.loras.iter().flat_map(|l| l.entries.values())
+            .map(|e| (e.a.iter().map(|v| v.len()).sum::<usize>() + e.b.iter().map(|v| v.len()).sum::<usize>()) * 4).sum();
         let dm = self.draft_model.as_ref().map_or(0, |d| d.ram_estimate());
         let total = self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm;
         #[cfg(target_feature = "avx2")]
@@ -444,6 +454,16 @@ impl<'a> Model<'a> {
     }
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
+        Self::load_inner(g, aux, loras, fast_matvec, false)
+    }
+
+    /// Load for CUDA GPU inference: leaves `gpu_runtime_lora_target` dense weights quantized so the GPU applies their
+    /// LoRA deltas at run time instead of baking F32 copies (saving VRAM and memory bandwidth).
+    pub fn load_for_gpu(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
+        Self::load_inner(g, aux, loras, false, true)
+    }
+
+    fn load_inner(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool, gpu_rt_lora: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -669,11 +689,15 @@ impl<'a> Model<'a> {
         } else { Default::default() };
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
             #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs };
-        m.apply_lora(loras)?;
+        m.apply_lora_inner(loras, gpu_rt_lora && m.cfg.hadamard.is_none())?;
         Ok(m)
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
+        self.apply_lora_inner(specs, false)
+    }
+
+    fn apply_lora_inner(&mut self, specs: &[(String, f32)], skip_gpu_rt_bake: bool) -> anyhow::Result<()> {
         // Load everything before touching the current overlays, so a bad adapter leaves the model unchanged.
         let loras: Vec<Lora> = specs.iter().map(|(path, scale)| load_lora(path, *scale)).collect::<anyhow::Result<_>>()?;
         // Routed-expert adapters are not baked (`bake_lora` checks the others): they index activations and the
@@ -684,16 +708,28 @@ impl<'a> Model<'a> {
             anyhow::ensure!(e.in_dim == base.cols && e.out_dim * ne == base.rows && (e.n_expert == 1 || e.n_expert == ne),
                 "lora: target {name} is {}x{} with {ne} experts, adapter is {}x{} with {}", base.rows / ne, base.cols, e.out_dim, e.in_dim, e.n_expert);
         }
+        // Token embedding adapters are applied per lookup in `embed_into` rather than baked into an F32 vocab table.
+        for e in loras.iter().filter_map(|l| l.entries.get("token_embd.weight")) {
+            let Ok(base) = self.w.get("token_embd.weight") else { continue };
+            anyhow::ensure!(e.n_expert == 1 && e.in_dim == base.rows && e.out_dim == base.cols,
+                "lora: target token_embd.weight is {}x{}, adapter is {}x{} with {} experts", base.rows, base.cols, e.in_dim, e.out_dim, e.n_expert);
+        }
         self.w.clear_baked();
         self.lora_rt.clear();
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
+        // to the quantized product instead; the CUDA GPU path likewise keeps its dense output targets quantized.
+        if !self.fast_matvec {
+            if skip_gpu_rt_bake {
+                let n_rt = self.loras.iter().flat_map(|l| l.entries.keys()).filter(|n| gpu_runtime_lora_target(n)).count();
+                if n_rt > 0 { crate::say!("lora: {n_rt} dense tensors will take their deltas at run time on the GPU"); }
+            }
+            return self.w.bake_lora_with(&self.loras, skip_gpu_rt_bake);
+        }
         for lora in &self.loras {
             for (name, e) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
+                if name == "token_embd.weight" || name.ends_with("ffn_down_exps.weight") { continue; }
                 let Ok(base) = self.w.get(name) else { crate::say!("lora: target {name} not found, skipping"); continue };
                 if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
                     crate::say!("lora: target {name} is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
@@ -780,6 +816,24 @@ impl<'a> Model<'a> {
         let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
         self.w.get("token_embd.weight").unwrap().row(idx, out);
         if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(out); }
+        self.lora_embed(idx, out);
+    }
+
+    fn lora_embed(&self, idx: usize, out: &mut [f32]) {
+        for lora in &self.loras {
+            let Some(e) = lora.entries.get("token_embd.weight") else { continue };
+            if idx >= e.in_dim { continue; }
+            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
+            let a = &e.a[0][idx * e.rank..(idx + 1) * e.rank];
+            let b = &e.b[0];
+            for r in 0..e.rank {
+                let coef = mult * a[r];
+                if coef == 0.0 { continue; }
+                for (o, yv) in out.iter_mut().enumerate().take(e.out_dim) {
+                    *yv += coef * b[o * e.rank + r];
+                }
+            }
+        }
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -1523,7 +1577,10 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
     use crate::weights::Tensor;
     anyhow::ensure!(scale.is_finite(), "lora: {path}: scale must be finite");
     let g = Gguf::open(Path::new(path))?;
-    let alpha = g.meta.get("adapter.lora.alpha").and_then(|v| v.as_f32()).unwrap_or(0.0);
+    let alpha = g.meta.get("adapter.lora.alpha")
+        .or_else(|| g.meta.get("adapter.lora_alpha"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(0.0);
     let mut bases = std::collections::BTreeSet::new();
     for name in g.tensors.keys() {
         if let Some(b) = name.strip_suffix(".lora_a") { bases.insert(b.to_string()); }
@@ -1540,13 +1597,28 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
         let a_dims = &a_info.dims;
         let b_dims = &b_info.dims;
         anyhow::ensure!(a_dims.len() >= 2 && b_dims.len() >= 2, "lora: {base}: rank or dimensions missing");
+        let n_expert = *a_dims.get(2).unwrap_or(&1) as usize;
+        anyhow::ensure!(*b_dims.get(2).unwrap_or(&1) as usize == n_expert, "lora: {base}: expert count differs between lora_a and lora_b");
+        // Embedding LoRAs in GGUF store lora_a as [rank, n_vocab] (row-indexed by token id) and lora_b as [rank, n_embd].
+        if base == "token_embd.weight" && a_dims[0] == b_dims[0] {
+            let rank = a_dims[0] as usize;
+            let n_vocab = a_dims[1] as usize;
+            let n_embd = b_dims[1] as usize;
+            anyhow::ensure!(rank > 0 && n_vocab > 0 && n_embd > 0 && n_expert == 1, "lora: {base}: invalid embedding adapter dimensions");
+            anyhow::ensure!(a_flat.len() >= n_vocab * rank, "lora: {base}: truncated lora_a");
+            anyhow::ensure!(b_flat.len() >= n_embd * rank, "lora: {base}: truncated lora_b");
+            entries.insert(base, LoraEntry {
+                rank, in_dim: n_vocab, out_dim: n_embd, n_expert: 1,
+                a: vec![a_flat[..n_vocab * rank].to_vec()],
+                b: vec![b_flat[..n_embd * rank].to_vec()],
+            });
+            continue;
+        }
         let in_dim = a_dims[0] as usize;
         let rank = a_dims[1] as usize;
-        let n_expert = *a_dims.get(2).unwrap_or(&1) as usize;
         let out_dim = b_dims[1] as usize;
         anyhow::ensure!(rank > 0 && in_dim > 0 && out_dim > 0 && n_expert > 0, "lora: {base}: empty dimension");
         anyhow::ensure!(b_dims[0] as usize == rank, "lora: {base}: lora_b rank {} != lora_a rank {rank}", b_dims[0]);
-        anyhow::ensure!(*b_dims.get(2).unwrap_or(&1) as usize == n_expert, "lora: {base}: expert count differs between lora_a and lora_b");
         anyhow::ensure!(a_flat.len() >= n_expert * rank * in_dim, "lora: {base}: truncated lora_a");
         anyhow::ensure!(b_flat.len() >= n_expert * out_dim * rank, "lora: {base}: truncated lora_b");
         let mut a_experts = vec![vec![0f32; rank * in_dim]; n_expert];
@@ -1686,6 +1758,84 @@ mod tests {
         assert_eq!((e.rank, e.in_dim, e.out_dim, e.n_expert), (2, 4, 3, 1));
         assert_eq!(e.a[0], (0..8).map(|i| i as f32).collect::<Vec<_>>());
         assert_eq!(e.b[0], (0..6).map(|i| 10.0 + i as f32).collect::<Vec<_>>());
+    }
+
+    fn embd_adapter_file(tag: &str, alpha_key: &str, alpha: f32, rank: u64, n_vocab: u64, n_embd: u64, a: &[f32], b_vals: &[f32]) -> std::path::PathBuf {
+        let (mut buf, mut off) = (Vec::new(), 0u64);
+        buf.extend(b"GGUF");
+        buf.extend(3u32.to_le_bytes());
+        buf.extend(2u64.to_le_bytes());
+        buf.extend(1u64.to_le_bytes());
+        w_str(&mut buf, alpha_key);
+        buf.extend(6u32.to_le_bytes());
+        buf.extend(alpha.to_le_bytes());
+        for (name, dims) in [
+            ("token_embd.weight.lora_a", [rank, n_vocab]),
+            ("token_embd.weight.lora_b", [rank, n_embd]),
+        ] {
+            w_str(&mut buf, name);
+            buf.extend(2u32.to_le_bytes());
+            for d in dims { buf.extend(d.to_le_bytes()); }
+            buf.extend(0u32.to_le_bytes()); // F32
+            buf.extend(off.to_le_bytes());
+            off += (dims[0] * dims[1] * 4).next_multiple_of(32);
+        }
+        while buf.len() % 32 != 0 { buf.push(0); }
+        for t in [a, b_vals] {
+            buf.extend(t.iter().flat_map(|f| f.to_le_bytes()));
+            while buf.len() % 32 != 0 { buf.push(0); }
+        }
+        let p = std::env::temp_dir().join(format!("strata-lora-{}-{tag}.gguf", std::process::id()));
+        std::fs::write(&p, &buf).unwrap();
+        p
+    }
+
+    #[test]
+    fn token_embd_lora_loads_and_applies_at_lookup() {
+        let mp = std::env::temp_dir().join(format!("strata-embd-lora-model-{}.gguf", std::process::id()));
+        make_qwen3(&mp, 0);
+        let g = Gguf::open(&mp).unwrap();
+        let base = Model::load(&g).unwrap();
+        let (n_vocab, n_embd, rank) = (base.cfg.n_vocab, base.cfg.n_embd, 2usize);
+        let a: Vec<f32> = (0..n_vocab * rank).map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1).collect();
+        let b: Vec<f32> = (0..n_embd * rank).map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1).collect();
+        let p = embd_adapter_file("embd", "adapter.lora_alpha", 4.0, rank as u64, n_vocab as u64, n_embd as u64, &a, &b);
+        let spec = [(p.to_str().unwrap().to_string(), 0.5f32)];
+        let m_baked = Model::load_with_matvec(&g, None, &spec, false).unwrap();
+        let m_fast = Model::load_with_matvec(&g, None, &spec, true).unwrap();
+        std::fs::remove_file(&p).ok();
+
+        assert_eq!(m_baked.loras[0].alpha, 4.0);
+        assert!(!m_baked.w.lora_baked.contains("token_embd.weight"), "token_embd.weight must not be baked into F32");
+        let mult = 0.5 * 4.0 / rank as f32;
+        for tok in [0u32, 3, (n_vocab - 1) as u32] {
+            let e0 = base.embed(tok);
+            let e_baked = m_baked.embed(tok);
+            let e_fast = m_fast.embed(tok);
+            assert_eq!(e_baked, e_fast);
+            for o in 0..n_embd {
+                let delta: f32 = (0..rank).map(|r| a[tok as usize * rank + r] * b[o * rank + r]).sum();
+                let want = e0[o] + mult * delta;
+                assert!((e_baked[o] - want).abs() < 1e-6, "tok {tok} dim {o}: {} vs {want}", e_baked[o]);
+            }
+        }
+        drop((base, m_baked, m_fast));
+        drop(g);
+        std::fs::remove_file(&mp).ok();
+    }
+
+    #[test]
+    fn token_embd_lora_dimensions_are_checked() {
+        let mp = std::env::temp_dir().join(format!("strata-embd-lora-bad-{}.gguf", std::process::id()));
+        make_qwen3(&mp, 0);
+        let g = Gguf::open(&mp).unwrap();
+        let p = embd_adapter_file("embd-bad", "adapter.lora.alpha", 1.0, 1, 3, 5, &[0.0; 3], &[0.0; 5]);
+        let r = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 1.0)]);
+        std::fs::remove_file(&p).ok();
+        let e = format!("{:#}", r.err().expect("mismatched token_embd LoRA must be refused"));
+        assert!(e.contains("token_embd.weight") && e.contains("adapter is 3x5"), "{e}");
+        drop(g);
+        std::fs::remove_file(&mp).ok();
     }
 
     /// A routed-expert adapter whose dimensions are not the base tensor's is refused (needs `STRATA_MODEL`, a MoE model).

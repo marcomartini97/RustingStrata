@@ -396,10 +396,15 @@ impl<'a> Weights<'a> {
     }
 
     pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
+        self.bake_lora_with(loras, false)
+    }
+
+    pub fn bake_lora_with(&mut self, loras: &[crate::model::Lora], skip_gpu_rt: bool) -> anyhow::Result<()> {
         let mut todo = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
+                if name == "token_embd.weight" || name.ends_with("ffn_down_exps.weight") { continue; }
+                if skip_gpu_rt && crate::model::gpu_runtime_lora_target(name) { continue; }
                 if entry.n_expert != 1 {
                     crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
                     continue;

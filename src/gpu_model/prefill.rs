@@ -1036,7 +1036,9 @@ impl GpuModel<'_> {
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
-                    g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    let ox = rot(at(l.d), c.ssm_d_inner, perm, t)?;
+                    g.gemm_dense(out, t, ox, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    self.add_dense_lora(out, ox, 0, mx, t)?;
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
@@ -1055,6 +1057,7 @@ impl GpuModel<'_> {
                         1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
                     g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
+                    self.add_dense_lora(o, at(l.d), 0, mx, t)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
@@ -1070,7 +1073,9 @@ impl GpuModel<'_> {
                     g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
                     g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
-                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
+                    let ox = rot(at(l.d), nh * hd, 0, t)?;
+                    g.gemm_dense(o, t, ox, nh * hd, mx, ne, mact | BATCHED)?;
+                    self.add_dense_lora(o, ox, 0, mx, t)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
@@ -1150,7 +1155,9 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
-                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    let ox = rot(at(l.d), nh * hd, 0, t)?;
+                    g.gemm_dense(o, t, ox, nh * hd, mx, ne, mact)?;
+                    self.add_dense_lora(o, ox, 0, mx, t)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
@@ -1188,6 +1195,7 @@ impl GpuModel<'_> {
                     if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                     if let Some((mk, _, mhc_f)) = &ly.mhc {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                        self.add_dense_lora(down, at(l.ge), 0, at(l.mo), t)?;
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
                         let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);
                         g.hc_write(at(l.hg), at(l.mo), mhc_f.buf.addr(), ne, code_f, t, false)?;
@@ -1196,6 +1204,7 @@ impl GpuModel<'_> {
                         }
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
+                        self.add_dense_lora(down, at(l.ge), 0, x, t)?;
                     }
                 }
                 Ffn::Moe { router, shared, bias } => {
@@ -1472,7 +1481,15 @@ impl GpuModel<'_> {
                         }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
-                    if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
+                    if let Some(s) = shared {
+                        g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
+                        if let Some(ds) = self.lora_dense.get(&s.down.ptr) {
+                            let tmp = self.lora_tmp.as_ref().unwrap().addr();
+                            for d in ds {
+                                g.lora_rows(d.a.addr(), d.b.addr(), d.rank, d.in_dim, d.out_dim, 1, at(l.shg), 0, t, 0, 0, 0, d.mult, tmp, 1, at(l.shy))?;
+                            }
+                        }
+                    }
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
                     probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
                     probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;
@@ -1721,10 +1738,12 @@ impl GpuModel<'_> {
                 g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                             sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                 g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
+                self.add_dense_lora(o, at(l.d), 0, x, t)?;
                 g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
                 g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
                 g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                self.add_dense_lora(down, at(l.ge), 0, x, t)?;
                 g.kick()?;
             }
             }

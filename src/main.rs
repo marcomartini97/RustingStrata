@@ -1763,7 +1763,14 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        let gpu_rt_lora = self.gpu
+            && self.backend.as_deref().is_none_or(|b| b == "cuda")
+            && !rusting_strata::cuda::device_uuids().is_empty();
+        if gpu_rt_lora {
+            Model::load_for_gpu(g, aux, &self.lora_specs())
+        } else {
+            Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        }
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {

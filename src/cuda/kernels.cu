@@ -7188,7 +7188,7 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
 extern "C" __global__ void lora_a(const float* A, int rank, int n, int nexp, const float* x, const signed char* xq,
                                   int rows, const int* ids, const int* gate, float* tmp) {
     int row = blockIdx.x, r = blockIdx.y, e = nexp == 1 ? 0 : ids[row];
-    if (gate[row] < 0 || e < 0 || e >= nexp) { if (threadIdx.x == 0) tmp[row * rank + r] = 0.0f; return; }
+    if ((gate && gate[row] < 0) || e < 0 || e >= nexp) { if (threadIdx.x == 0) tmp[row * rank + r] = 0.0f; return; }
     const float* a = A + ((size_t)e * rank + r) * n;
     float s = 0.0f;
     if (xq) {
@@ -7211,7 +7211,7 @@ extern "C" __global__ void lora_b(const float* B, int rank, int n, int nexp, con
     float s = 0.0f;
     for (int j = 0; j < group; j++) {
         int row = d * group + j, e = nexp == 1 ? 0 : ids[row];
-        if (gate[row] < 0 || e < 0 || e >= nexp) continue;
+        if ((gate && gate[row] < 0) || e < 0 || e >= nexp) continue;
         const float* b = B + ((size_t)e * n + o) * rank;
         float t = 0.0f;
         for (int r = 0; r < rank; r++) t += b[r] * tmp[row * rank + r];
