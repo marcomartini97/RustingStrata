@@ -2,7 +2,7 @@
 use crate::ops;
 use rayon::prelude::*;
 
-// Qwen4 has eight queries per KV head, LFM3 four. Four queries per task keep four cores busy.
+// Qwen4 has eight queries per KV head, Nanbeige six, LFM3 four.
 const HEADS: usize = 4;
 const DIM: usize = 256;
 const SMALL_DIM: usize = 128;
@@ -20,6 +20,21 @@ fn dots<const D: usize>(q: &[[f32; HEADS]; D], keys: [&[f32; D]; CELLS]) -> [[f3
     for j in 0..D {
         for t in 0..CELLS {
             for h in 0..HEADS { scores[t][h] += q[j][h] * keys[t][j]; }
+        }
+    }
+    scores
+}
+
+/// Vectorize across the eight cache positions (one AVX2 register per head), keeping every sum
+/// in exact dimension order for bit-identical results with any query group size `H`.
+#[inline(always)]
+fn dots_h<const H: usize, const D: usize>(qs: &[f32], keys: [&[f32; D]; CELLS]) -> [[f32; CELLS]; H] {
+    let mut scores = [[0.0; CELLS]; H];
+    for j in 0..D {
+        let kj: [f32; CELLS] = std::array::from_fn(|t| keys[t][j]);
+        for h in 0..H {
+            let qjh = qs[h * D + j];
+            for t in 0..CELLS { scores[h][t] += qjh * kj[t]; }
         }
     }
     scores
@@ -59,15 +74,48 @@ pub(super) fn mix(
 ) -> Vec<f32> {
     let group = q.len() / hd / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
-    if fast && group.is_multiple_of(HEADS) && cells.len() >= 2 * CELLS {
-        // Qwen4 heads are 256 wide, LFM3 heads 128.
-        match hd {
-            DIM => return mix_tiled::<DIM>(q, k, v, nkv, group, cells, sinks, scale),
-            SMALL_DIM => return mix_tiled::<SMALL_DIM>(q, k, v, nkv, group, cells, sinks, scale),
-            _ => {}
+    if fast && cells.len() >= 2 * CELLS {
+        // Qwen4 heads are 256 wide (group 8), Nanbeige 128 (group 6), LFM3 128 (group 4).
+        if group.is_multiple_of(4) {
+            match hd {
+                DIM => return mix_tiled::<4, DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                SMALL_DIM => return mix_tiled::<4, SMALL_DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                _ => {}
+            }
+        } else if group.is_multiple_of(6) {
+            match hd {
+                DIM => return mix_tiled::<6, DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                SMALL_DIM => return mix_tiled::<6, SMALL_DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                _ => {}
+            }
+        } else if group.is_multiple_of(2) {
+            match hd {
+                DIM => return mix_tiled::<2, DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                SMALL_DIM => return mix_tiled::<2, SMALL_DIM>(q, k, v, nkv, group, cells, sinks, scale),
+                _ => {}
+            }
         }
     }
     let mut out = vec![0.0; q.len()];
+    if fast && nkv >= 4 {
+        out.par_chunks_mut(group * hd).enumerate().for_each(|(g, out_g)| {
+            let mut sc = vec![0.0; cells.len()];
+            for (h, oh) in out_g.chunks_exact_mut(hd).enumerate() {
+                let i = g * group + h;
+                let qh = &q[i * hd..(i + 1) * hd];
+                for (&t, s) in cells.iter().zip(&mut sc) {
+                    let kt = &k[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                for (&t, p) in cells.iter().zip(&sc) {
+                    let vt = &v[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
+                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                }
+            }
+        });
+        return out;
+    }
     let mut sc = vec![0.0; cells.len()];
     for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
         let g = i / group;
@@ -85,26 +133,25 @@ pub(super) fn mix(
     out
 }
 
-/// `mix` for heads `D` wide, four query heads of one KV group per task. Same sums in the same order.
+/// `mix` for heads `D` wide, `H` query heads of one KV group per task. Same sums in the same order.
 #[allow(clippy::too_many_arguments)]
-fn mix_tiled<const D: usize>(
+fn mix_tiled<const H: usize, const D: usize>(
     q: &[f32], k: &[f32], v: &[f32], nkv: usize, group: usize,
     cells: &[usize], sinks: &[f32], scale: f32,
 ) -> Vec<f32> {
     let mut out = vec![0.0; q.len()];
-    out.par_chunks_mut(HEADS * D).enumerate().for_each(|(i, ys)| {
-        let start = i * HEADS;
+    out.par_chunks_mut(H * D).enumerate().for_each(|(i, ys)| {
+        let start = i * H;
         let g = start / group;
         let row = |t: usize| (t * nkv + g) * D..(t * nkv + g + 1) * D;
         let key = |t| -> &[f32; D] { k[row(t)].try_into().unwrap() };
-        let mut sc = vec![0.0; HEADS * cells.len()];
-        let qs = &q[start * D..(start + HEADS) * D];
-        let qt = queries::<D>(qs);
+        let mut sc = vec![0.0; H * cells.len()];
+        let qs = &q[start * D..(start + H) * D];
         let (blocks, tail) = cells.as_chunks::<CELLS>();
         for (b, block) in blocks.iter().enumerate() {
-            let scores = dots(&qt, block.map(key));
-            for t in 0..CELLS {
-                for h in 0..HEADS { sc[h * cells.len() + b * CELLS + t] = scores[t][h] * scale; }
+            let scores = dots_h::<H, D>(qs, block.map(key));
+            for h in 0..H {
+                for t in 0..CELLS { sc[h * cells.len() + b * CELLS + t] = scores[h][t] * scale; }
             }
         }
         for (h, s) in sc.chunks_exact_mut(cells.len()).enumerate() {
@@ -114,13 +161,13 @@ fn mix_tiled<const D: usize>(
             }
             ops::softmax_sink(s, sinks.get(start + h).copied());
         }
-        // Read each value once for all four heads, in the original cell order.
-        let mut accum = [[0.0; D]; HEADS];
+        // Read each value once for all `H` heads, in the original cell order; vectorize across `D`.
+        let mut accum = [[0.0; D]; H];
         for (j, &t) in cells.iter().enumerate() {
             let vt: &[f32; D] = v[row(t)].try_into().unwrap();
-            let ps: [_; HEADS] = std::array::from_fn(|h| sc[h * cells.len() + j]);
-            for d in 0..D {
-                for h in 0..HEADS { accum[h][d] += ps[h] * vt[d]; }
+            for h in 0..H {
+                let p = sc[h * cells.len() + j];
+                for d in 0..D { accum[h][d] += p * vt[d]; }
             }
         }
         ys.copy_from_slice(accum.as_flattened());
@@ -157,12 +204,15 @@ fn grouped_attention_keeps_reference_bits() {
         seed as i32 as f32 * 2e-10
     }).collect::<Vec<_>>();
     for d in [DIM, SMALL_DIM] {
-        let (q, k, v, sinks) = (random(16 * d), random(128 * 2 * d), random(128 * 2 * d), random(16));
-        for n in 15..=24 {
-            let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
-            for sink in [&sinks[..], &[]] {
-                let run = |fast| mix(&q, &k, &v, 2, d, &cells, sink, fast);
-                assert!(run(true).iter().map(|x| x.to_bits()).eq(run(false).iter().map(|x| x.to_bits())));
+        for (nkv, group) in [(2, 8), (4, 6), (2, 2)] {
+            let (q, k, v, sinks) = (random(nkv * group * d), random(128 * nkv * d), random(128 * nkv * d), random(nkv * group));
+            for n in [4, 15, 16, 17, 23, 24] {
+                let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
+                for sink in [&sinks[..], &[]] {
+                    let run = |fast| mix(&q, &k, &v, nkv, d, &cells, sink, fast);
+                    assert!(run(true).iter().map(|x| x.to_bits()).eq(run(false).iter().map(|x| x.to_bits())),
+                        "d={d} nkv={nkv} group={group} n={n}");
+                }
             }
         }
     }

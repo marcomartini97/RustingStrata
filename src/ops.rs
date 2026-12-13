@@ -44,6 +44,37 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// NEOX-style rotary embedding on the first `n_rot` dims using precomputed `cos`/`sin` tables.
+pub fn rope_neox_cs(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = cos.len();
+    for i in 0..half {
+        let (a, b, c, s) = (x[i], x[i + half], cos[i], sin[i]);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
+/// Standard Llama-style rotary embedding on the first `n_rot` dims: adjacent pairs (2i, 2i + 1).
+pub fn rope_norm(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
+    let half = n_rot / 2;
+    for i in 0..half {
+        let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
+        let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+        let (a, b) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
+    }
+}
+
+/// Standard Llama-style rotary embedding using precomputed `cos`/`sin` tables.
+pub fn rope_norm_cs(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+    for (i, (&c, &s)) in cos.iter().zip(sin).enumerate() {
+        let (a, b) = (x[2 * i], x[2 * i + 1]);
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
+    }
+}
+
 /// `rope_neox` with each pair's angle divided by `factors[i]` (llama.cpp `rope_freqs`).
 pub fn rope_neox_factors(x: &mut [f32], n_rot: usize, pos: usize, base: f32, factors: &[f32]) {
     let half = n_rot / 2;
@@ -441,6 +472,25 @@ mod tests {
             for (x, y) in neox.iter().zip(&mrope) {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
+        }
+    }
+
+    #[test]
+    fn rope_cs_matches_direct_bits() {
+        let (n_rot, base) = (128, 120_000_000.0f32);
+        let inv: Vec<f64> = (0..n_rot / 2).map(|i| (base as f64).powf(-2.0 * i as f64 / n_rot as f64)).collect();
+        for pos in [0usize, 1, 17, 513] {
+            let (mut cos, mut sin) = (Vec::new(), Vec::new());
+            for &f in &inv { let (s, c) = (pos as f64 * f).sin_cos(); cos.push(c as f32); sin.push(s as f32); }
+            let base_v: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.19 - 3.0).cos()).collect();
+            let (mut a, mut b) = (base_v.clone(), base_v.clone());
+            rope_norm(&mut a, n_rot, pos, base);
+            rope_norm_cs(&mut b, &cos, &sin);
+            assert!(a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits())));
+            let (mut c, mut d) = (base_v.clone(), base_v);
+            rope_neox(&mut c, n_rot, pos, base);
+            rope_neox_cs(&mut d, &cos, &sin);
+            assert!(c.iter().map(|x| x.to_bits()).eq(d.iter().map(|x| x.to_bits())));
         }
     }
 }
