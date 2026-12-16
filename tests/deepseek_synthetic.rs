@@ -414,6 +414,23 @@ fn parallel_http(model: &std::path::Path, room: &str) {
         assert_eq!(request("/health", String::new())["slots"], 2);
         assert!(overlap, "both requests must be in flight at once");
     });
+    // Interleaved conversations each continue on the sequence that holds their history, whichever worker is free.
+    let turn = |msgs: &Value| request("/v1/chat/completions", json!({"messages": msgs, "max_tokens": 8}).to_string());
+    let mut convs = [a, b].map(|m| json!([{"role": "user", "content": m}]));
+    for round in 0..4 {
+        // B answers twice in a row: a worker that alternates with the other would land on A's sequence.
+        for k in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let msgs = &mut convs[k];
+            let r = turn(msgs);
+            let cached = r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+            let prompt = r["usage"]["prompt_tokens"].as_u64().unwrap();
+            eprintln!("round {round}: cached {cached} of {prompt}");
+            if round > 0 { assert!(cached > 0, "round {round} lost its cache: {r}"); }
+            let msgs = msgs.as_array_mut().unwrap();
+            msgs.push(json!({"role": "assistant", "content": r["choices"][0]["message"]["content"]}));
+            msgs.push(json!({"role": "user", "content": format!("next {round}")}));
+        }
+    }
 }
 
 fn sparse_attention(path: &std::path::Path) {

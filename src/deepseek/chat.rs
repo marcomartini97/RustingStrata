@@ -173,9 +173,35 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<u
 pub type Worker<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &crate::serve::ChatRequest)
     -> anyhow::Result<crate::serve::Done> + Send + 'a>;
 
-/// Build the weights once. Each worker owns a sequence for the lifetime of the server.
+/// A cached sequence: its model, the owner of its tokens and when it last answered.
+struct Seq<'a> { model: DsModel<'a>, owner: Option<u64>, used: u64 }
+
+/// The idle sequence (`None` while taken) to answer `ids` for `owner`: the one whose cached tokens are the longest
+/// prefix of `ids`, else the least recently used one, so other conversations keep their caches.
+fn pick(idle: &[Option<(Option<u64>, &[u32], u64)>], owner: u64, ids: &[u32]) -> Option<usize> {
+    let reuse = |o: Option<u64>, toks: &[u32]| if o == Some(owner) && toks.len() < ids.len() && ids.starts_with(toks) { toks.len() } else { 0 };
+    idle.iter().enumerate().filter_map(|(i, s)| s.map(|(o, toks, used)| (i, reuse(o, toks), used)))
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2))).map(|(i, ..)| i)
+}
+
+#[test]
+fn pick_longest_cached_prefix_else_least_recent() {
+    let (a, b): (&[u32], &[u32]) = (&[1, 2], &[1, 2, 3]);
+    let ids = [1, 2, 3, 4];
+    assert_eq!(pick(&[Some((Some(7), a, 5)), Some((Some(7), b, 1)), None], 7, &ids), Some(1));
+    // Another owner's cache, or a sequence that diverges, is worth nothing: the oldest is replaced.
+    assert_eq!(pick(&[Some((Some(7), a, 5)), Some((Some(8), b, 1))], 9, &ids), Some(1));
+    assert_eq!(pick(&[Some((Some(7), &[1, 5], 5)), Some((None, &[], 0)), Some((Some(7), b, 3))], 7, &[9]), Some(1));
+    // A prompt equal to the cached one is prefilled from scratch, so it falls back to the least recent.
+    assert_eq!(pick(&[Some((Some(7), b, 2)), Some((Some(7), &[], 3))], 7, b), Some(0));
+    assert_eq!(pick(&[None, None], 7, &ids), None);
+}
+
+/// Build the weights once. The sequences are shared by the workers: each request takes the idle sequence that
+/// already holds the longest prefix of its prompt, so a conversation keeps its cache whichever worker answers it.
 pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>,
     count: usize, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>) -> anyhow::Result<Vec<Worker<'a>>> {
+    use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
     ds_defaults();
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
@@ -187,11 +213,22 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
     }).collect();
     let mut slots: Vec<_> = (1..count).map(|_| m.new_slot()).collect();
     slots.push(m);
-    Ok(slots.into_iter().enumerate().map(|(id, mut model)| {
-        let stats = stats.clone();
-        let mut owner = None;
+    let pool = Arc::new(Mutex::new(slots.into_iter().map(|model| Some(Seq { model, owner: None, used: 0 })).collect::<Vec<_>>()));
+    let clock = Arc::new(AtomicU64::new(0));
+    Ok((0..count).map(|_| {
+        let (stats, pool, clock) = (stats.clone(), pool.clone(), clock.clone());
         Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-            if owner != Some(q.owner) { model.reset(); owner = Some(q.owner); }
+            use anyhow::Context;
+            let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true))
+                .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+            let (id, mut seq) = {
+                let mut p = pool.lock().unwrap();
+                let idle: Vec<_> = p.iter().map(|s| s.as_ref().map(|s| (s.owner, s.model.toks.as_slice(), s.used))).collect();
+                let id = pick(&idle, q.owner, &ids).context("no idle DeepSeek sequence")?;
+                (id, p[id].take().unwrap())
+            };
+            if seq.owner != Some(q.owner) { seq.model.reset(); seq.owner = Some(q.owner); }
+            let mut model = seq.model;
             {
                 let mut st = stats.lock().unwrap();
                 let slot = &mut st.slot_list[id];
@@ -200,25 +237,26 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
                 slot.n_cache_tokens = model.toks.len();
                 slot.n_ctx_processed = model.toks.len();
             }
-            let result = respond(&mut model, tok, name, ctx, c, q);
+            let result = respond(&mut model, tok, name, ctx, c, q, &ids);
             if result.is_err() { model.reset(); }
-            let mut st = stats.lock().unwrap();
-            let slot = &mut st.slot_list[id];
-            slot.is_processing = false;
-            slot.n_cache_tokens = model.toks.len();
-            slot.n_ctx_processed = model.toks.len();
+            {
+                let mut st = stats.lock().unwrap();
+                let slot = &mut st.slot_list[id];
+                slot.is_processing = false;
+                slot.n_cache_tokens = model.toks.len();
+                slot.n_ctx_processed = model.toks.len();
+            }
+            pool.lock().unwrap()[id] = Some(Seq { model, owner: seq.owner, used: clock.fetch_add(1, Relaxed) + 1 });
             result
         }) as Worker<'a>
     }).collect())
 }
 
 fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
-    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest) -> anyhow::Result<crate::serve::Done> {
-    use anyhow::Context;
+    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, ids: &[u32]) -> anyhow::Result<crate::serve::Done> {
     use serde_json::json;
     let eos = tok.eos_ids();
     let mut lim = crate::grammar::Constraint::new(q, tok)?;
-    let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
     anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
     let t = std::time::Instant::now();
     let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
