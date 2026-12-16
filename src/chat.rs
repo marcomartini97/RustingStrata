@@ -828,6 +828,10 @@ impl Template {
         }
     }
 
+    /// Whether forced `--thinking-budget` close uses newlines (`\n</think>\n\n`, e.g. Qwen3.6) vs bare `</think>`
+    /// (Qwen4 renders `<think>{r.trim()}</think>{c.trim()}` with no newlines around `</think>`).
+    pub fn think_close_newlines(&self) -> bool { !matches!(self, Template::Qwen4 { .. }) }
+
     /// The prompt for `msgs` and `tools` (from `tool_def`). `generate` adds the assistant header the reply follows;
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
     /// every earlier reply, not only of those after the last user turn (Qwen3.6's `preserve_thinking`), so a new user
@@ -960,6 +964,29 @@ impl Template {
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
+    /// `render` through the Jinja template `j` when there is one (Qwen4's effort level goes in as `reasoning_effort`).
+    pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
+        let effort = if let Template::Qwen4 { effort } = self { *effort } else { None };
+        match j {
+            Some(j) => j.render(msgs, tools, think, preserve, effort, generate),
+            None => Ok(self.render(msgs, tools, think, preserve, generate)),
+        }
+    }
+
+    /// `render_open` through `j` when there is one: the whole chat is rendered and cut where the last message's
+    /// content ends, so a thinking template writes its (closed) think block before the prefill as it does for a reply.
+    pub fn prompt_open(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> anyhow::Result<Option<String>> {
+        let Some(j) = j else { return Ok(self.render_open(msgs, tools, think, preserve)) };
+        let Some(last) = msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty()) else { return Ok(None) };
+        // A mark after the content shows where it ends, even when the template trims or reshapes it.
+        const MARK: &str = "\u{1}strata-prefill-end\u{1}";
+        let mut marked = msgs.to_vec();
+        marked.last_mut().unwrap().content = format!("{}{MARK}", last.content);
+        let s = self.prompt(Some(j), &marked, tools, think, preserve, false)?;
+        let end = s.rfind(MARK).ok_or_else(|| anyhow::anyhow!("the chat template drops the assistant prefill"))?;
+        Ok(Some(s[..end].to_string()))
+    }
+
     /// The text that starts a tool call in a reply.
     pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
 
@@ -1015,6 +1042,169 @@ impl Template {
         }
         out
     }
+}
+
+/// A Jinja chat template (`--chat-template FILE`, `--jinja`), rendered with the context llama.cpp gives it. The prompt
+/// comes from it; tool calls and thinking still follow the family `Template` detected from the GGUF.
+pub struct Jinja { env: minijinja::Environment<'static>, name: String, bos: String, eos: String, add_bos: bool }
+
+impl Jinja {
+    /// Compiles `src` (named `name` in errors) and renders a one-message chat with it, so that syntax and render
+    /// errors show at load. `add_bos`: the model wants BOS first, which goes in front when the template has not
+    /// printed it (llama.cpp adds it when tokenizing).
+    pub fn new(name: &str, src: String, bos: &str, eos: &str, add_bos: bool) -> anyhow::Result<Jinja> {
+        use minijinja::{Error, ErrorKind, Value, value::Kwargs};
+        let mut env = minijinja::Environment::new();
+        // HF transformers and llama.cpp render chat templates with both on.
+        env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().unwrap());
+        env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Chainable);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        // llama.cpp prints none as nothing and booleans as Python does.
+        env.set_formatter(|out, state, v| match py(v) {
+            Some(s) => out.write_str(if v.is_none() { "" } else { s }).map_err(|_| Error::from(ErrorKind::WriteFailure)),
+            None => minijinja::escape_formatter(out, state, v),
+        });
+        env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
+        env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        // ponytail: `indent` and the other json.dumps options are ignored; add when a template needs them.
+        env.add_filter("tojson", |v: Value, _: Kwargs| to_json(&v).dump());
+        env.add_filter("string", |v: Value| py(&v).map_or_else(|| v.to_string(), str::to_string));
+        env.add_template_owned(name.to_string(), no_generation(&src)).map_err(|e| jinja_err(name, &e))?;
+        let j = Jinja { env, name: name.into(), bos: bos.into(), eos: eos.into(), add_bos };
+        j.render(&[Msg::new("user", "hi")], &[], true, false, None, true)?;
+        Ok(j)
+    }
+
+    /// The prompt, with llama.cpp's context: `messages` (content as one string, image marks kept; `reasoning_content`
+    /// and `tool_calls` when present), `tools` when there are any, `add_generation_prompt`, `bos_token`,
+    /// `eos_token`, `enable_thinking`, `preserve_thinking` and `reasoning_effort` when given.
+    pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, effort: Option<&str>, generate: bool) -> anyhow::Result<String> {
+        let s = |x: &str| Json::Str(x.into());
+        let msg = |m: &Msg| {
+            let mut o = vec![("role".into(), s(&m.role)), ("content".into(), s(&m.content))];
+            if let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty()) { o.push(("reasoning_content".into(), s(r))); }
+            if !m.calls.is_empty() {
+                o.push(("tool_calls".into(), Json::Arr(m.calls.iter().map(|c| Json::Obj(vec![
+                    ("type".into(), s("function")),
+                    ("function".into(), Json::Obj(vec![("name".into(), s(&c.name)), ("arguments".into(), c.args.clone())])),
+                ])).collect())));
+            }
+            Json::Obj(o)
+        };
+        let mut ctx = vec![
+            ("messages".into(), Json::Arr(msgs.iter().map(msg).collect())),
+            ("add_generation_prompt".into(), Json::Bool(generate)),
+            ("bos_token".into(), s(&self.bos)),
+            ("eos_token".into(), s(&self.eos)),
+            ("enable_thinking".into(), Json::Bool(think)),
+            ("preserve_thinking".into(), Json::Bool(preserve)),
+        ];
+        if !tools.is_empty() { ctx.push(("tools".into(), Json::Arr(tools.to_vec()))); }
+        if let Some(e) = effort { ctx.push(("reasoning_effort".into(), s(e))); }
+        let out = self.env.get_template(&self.name).and_then(|t| t.render(jinja_value(&Json::Obj(ctx)))).map_err(|e| jinja_err(&self.name, &e))?;
+        Ok(if self.add_bos && !self.bos.is_empty() && !out.starts_with(&self.bos) { format!("{}{out}", self.bos) } else { out })
+    }
+}
+
+/// `src` with HF's `{% generation %}` blocks (an assistant-token mask for training) made plain `if true` blocks, as
+/// llama.cpp renders them; MiniJinja does not know the tag. Lines stay where they were.
+fn no_generation(src: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("{%") {
+        let after = &rest[i + 2..];
+        let body = after.trim_start_matches(['-', '+']).trim_start();
+        out += &rest[..i + 2 + after.len() - body.len()];
+        let word = |w: &str| body.strip_prefix(w).filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '-' || c == '%'));
+        rest = if let Some(r) = word("endgeneration") { out += "endif"; r } else if let Some(r) = word("generation") { out += "if true"; r } else { body };
+    }
+    out + rest
+}
+
+/// One plain line for a template error: the file, the line and what went wrong.
+fn jinja_err(name: &str, e: &minijinja::Error) -> anyhow::Error {
+    let what = e.detail().map_or_else(|| e.kind().to_string(), str::to_string);
+    match e.line() {
+        Some(l) => anyhow::anyhow!("chat template {name} line {l}: {what}"),
+        None => anyhow::anyhow!("chat template {name}: {what}"),
+    }
+}
+
+/// Python's spelling of booleans and none, as the `string` filter gives them (printing gives booleans so too).
+fn py(v: &minijinja::Value) -> Option<&'static str> {
+    match v.kind() {
+        minijinja::value::ValueKind::Bool => Some(if v.is_true() { "True" } else { "False" }),
+        minijinja::value::ValueKind::None => Some("None"),
+        _ => None,
+    }
+}
+
+fn jinja_value(j: &Json) -> minijinja::Value {
+    use minijinja::Value;
+    match j {
+        Json::Null => Value::from(()),
+        Json::Bool(b) => Value::from(*b),
+        Json::Num(n) => n.as_i64().map(Value::from).or_else(|| n.as_u64().map(Value::from)).unwrap_or_else(|| Value::from(n.as_f64().unwrap_or(0.0))),
+        Json::Str(s) => Value::from(s.as_str()),
+        Json::Arr(a) => a.iter().map(jinja_value).collect(),
+        Json::Obj(o) => Value::from(o.iter().map(|(k, v)| (Value::from(k.as_str()), jinja_value(v))).collect::<indexmap::IndexMap<_, _>>()),
+    }
+}
+
+/// A template value as `Json`, so `tojson` prints it as llama.cpp does (`Json::dump`).
+fn to_json(v: &minijinja::Value) -> Json {
+    use minijinja::value::ValueKind as K;
+    let items = || v.try_iter().into_iter().flatten();
+    match v.kind() {
+        K::Undefined | K::None => Json::Null,
+        K::Bool => Json::Bool(v.is_true()),
+        K::Number => match v.as_i64().filter(|_| v.is_integer()) {
+            Some(i) => Json::Num(i.into()),
+            None => f64::try_from(v.clone()).ok().and_then(serde_json::Number::from_f64).map_or(Json::Null, Json::Num),
+        },
+        K::String => Json::Str(v.as_str().unwrap_or("").into()),
+        K::Map => Json::Obj(items().map(|k| (k.as_str().map_or_else(|| k.to_string(), str::to_string), to_json(&v.get_item(&k).unwrap_or_default()))).collect()),
+        K::Seq | K::Iterable => Json::Arr(items().map(|x| to_json(&x)).collect()),
+        _ => Json::Str(v.to_string()),
+    }
+}
+
+/// `strftime_now(fmt)` with `%Y %m %d %e %b %B %H %M %S %%`.
+// ponytail: UTC, not local time as llama.cpp; add a time zone when a template's date matters.
+fn strftime_now(fmt: &str) -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let month = MONTHS[(m - 1) as usize];
+    let mut s = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' { s.push(c); continue; }
+        match it.next() {
+            Some('Y') => s += &y.to_string(),
+            Some('m') => s += &format!("{m:02}"),
+            Some('d') => s += &format!("{d:02}"),
+            Some('e') => s += &format!("{d:2}"),
+            Some('b') => s += &month[..3],
+            Some('B') => s += month,
+            Some('H') => s += &format!("{:02}", secs / 3600),
+            Some('M') => s += &format!("{:02}", secs / 60 % 60),
+            Some('S') => s += &format!("{:02}", secs % 60),
+            Some(x) => { s.push('%'); if x != '%' { s.push(x); } }
+            None => s.push('%'),
+        }
+    }
+    s
 }
 
 /// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`.
@@ -1103,6 +1293,48 @@ fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(St
     })
 }
 
+/// Opening tag of an XML tool parameter: standard `<parameter=key>` (`bare = false`), or tolerant `<key>`
+/// (`bare = true`) when `key` is a declared property in the tool's schema.
+fn xml_param_open<'a>(r: &'a str, props: &Json) -> Option<(&'a str, &'a str, bool)> {
+    if let Some(rest) = r.strip_prefix("<parameter=") {
+        let (k, after) = rest.split_once('>')?;
+        let k = k.trim();
+        return (!k.is_empty()).then_some((k, after, false));
+    }
+    if let Some(rest) = r.strip_prefix('<')
+        && !rest.starts_with('/')
+        && let Some((raw, after)) = rest.split_once('>')
+    {
+        let tag = raw.trim();
+        if !tag.is_empty()
+            && !tag.contains(|c: char| c.is_whitespace() || c == '<' || c == '=')
+            && !matches!(props.get(tag), Json::Null)
+        {
+            return Some((tag, after, true));
+        }
+    }
+    None
+}
+
+/// Closing tag of an XML tool parameter: `<parameter=key>` closes only on `</parameter>`, while a bare `<key>` closes
+/// on `</key>` or `</parameter>`, whichever comes first.
+fn xml_param_close<'a>(x: &'a str, key: &str, bare: bool) -> Option<(&'a str, &'a str)> {
+    let std_pos = x.find("</parameter>").map(|p| (p, "</parameter>".len()));
+    if !bare {
+        let (p, len) = std_pos?;
+        return Some((&x[..p], &x[p + len..]));
+    }
+    let alt = format!("</{key}>");
+    let alt_pos = x.find(&alt).map(|p| (p, alt.len()));
+    let (p, len) = match (std_pos, alt_pos) {
+        (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&x[..p], &x[p + len..]))
+}
+
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
 /// says so, else JSON if it parses as JSON, else a string.
 fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
@@ -1116,8 +1348,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
             if !x.trim().is_empty() { return None; }
             break;
         }
-        let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
-        let (v, x) = x.split_once("</parameter>")?;
+        let (k, x, bare) = xml_param_open(r, props)?;
+        let (v, x) = xml_param_close(x, k, bare)?;
         r = x;
         args.push((k.to_string(), xml_value(v, props.get(k))));
     }
@@ -1138,9 +1370,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
     let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
     let key = |k: &str| serde_json::to_string(k).unwrap();
     let mut s = String::from("{");
-    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
+    let mut saw_param = false;
+    while let Some((k, x, bare)) = xml_param_open(r.trim_start(), props) {
+        saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
-        if let Some((v, x)) = x.split_once("</parameter>") {
+        if let Some((v, x)) = xml_param_close(x, k, bare) {
             s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
             r = x;
             continue;
@@ -1148,8 +1382,14 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         if props.get(k).get("type").as_str() == Some("string") {
             // Hold back a tail that could still be the closing tag, with or without its preceding newline.
             let v = x.strip_prefix('\n').unwrap_or(x);
+            let alt_n = bare.then(|| format!("\n</{k}>"));
+            let alt = bare.then(|| format!("</{k}>"));
             let mut hold = 0;
-            for end in ["\n</parameter>", "</parameter>"] {
+            for end in ["\n</parameter>", "</parameter>"]
+                .into_iter()
+                .chain(alt_n.as_deref())
+                .chain(alt.as_deref())
+            {
                 if let Some(n) = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])) {
                     hold = hold.max(n);
                 }
@@ -1158,6 +1398,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
             s += &format!("{sep}{}: {}", key(k), &q[..q.len() - 1]);
         }
         break;
+    }
+    // Hold back the opening `{` until a valid parameter or `</function>` is seen so a malformed call
+    // never leaks a dangling `Raw JSON: {` tool-call delta to the client.
+    if !saw_param && !r.trim_start().starts_with("</function>") {
+        return None;
     }
     Some((name.to_string(), s))
 }
@@ -1298,6 +1543,61 @@ mod think_tests {
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+
+    #[test]
+    fn xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[
+            {"type":"function","function":{"name":"todo","parameters":{"properties":
+                {"op":{"type":"string"},"intent":{"type":"string"},"list":{"type":"array"}}}}},
+            {"type":"function","function":{"name":"render","parameters":{"properties":
+                {"body":{"type":"string"},"title":{"type":"string"}}}}}
+        ]"#).unwrap();
+        let check_prefixes = |text: &str, want_fn: &str| -> Json {
+            let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, want_fn);
+            for (p, _) in text.char_indices() {
+                for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+                    assert_eq!(f, &done[k].0);
+                    assert!(done[k].1.starts_with(a.as_str()), "at byte {p}: {a:?} vs {:?}", done[k].1);
+                }
+            }
+            assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+            serde_json::from_str(&done[0].1).unwrap()
+        };
+
+        // 1. Bare `<op>` closed by `</parameter>`, followed by a normal `<parameter=list>`.
+        let bare_param_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</parameter>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_param_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 2. Bare `<op>` closed by `</op>`, followed by a normal `<parameter=list>...</parameter>`:
+        //    must close on whichever comes first (`</op>`) so `list` is not swallowed into `op`.
+        let bare_self_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</op>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_self_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 3. Normal `<parameter=body>` containing HTML `</body>` must close ONLY on `</parameter>`.
+        let html_body = "<tool_call>\n<function=render>\n<parameter=body>\n<html><body>hi</body></html>\n</parameter>\n<parameter=title>\nDemo\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(html_body, "render");
+        assert_eq!(args.get("body").as_str(), Some("<html><body>hi</body></html>"));
+        assert_eq!(args.get("title").as_str(), Some("Demo"));
+
+        // 4. Leading/trailing whitespace around parameter names normalizes cleanly.
+        let ws = "<tool_call>\n<function=todo>\n<parameter=\nop>\ninit\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(ws, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+
+        // 5. Unknown malformed tag must NOT leak a dangling `{` streaming tool_call delta.
+        assert!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n<bogus>\nfoo\n</parameter>", &tools).is_empty());
+
+        // 6. Zero-arg call still works cleanly once `</function>` arrives.
+        let zero = "<tool_call>\n<function=todo>\n</function>\n</tool_call>";
+        assert_eq!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n</function>", &tools), vec![("todo".into(), "{".into())]);
+        assert_eq!(Template::Xml.parse_calls(zero, &tools).unwrap().1, vec![("todo".into(), "{}".into())]);
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]

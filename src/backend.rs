@@ -239,6 +239,10 @@ pub trait Backend: Send {
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
+    /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
+    /// to read from the GPU; the default is `alloc_host`.
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -698,6 +702,25 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
+    /// collapse streams with the same constant gate as decode. Scratch holds one tile.
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let tile = if hc == 0 { nt } else { scratch.len() / (4 * n) };
+        for start in (0..nt).step_by(tile) {
+            let rows = tile.min(nt - start);
+            let (src, base) = if hc > 0 {
+                self.hc_mix(x.addr() + (4 * start * hc * n) as u64, gate.addr(), scratch.addr(), n, hc, rows)?;
+                (scratch, 0)
+            } else { (x, start) };
+            self.batch(&mut || {
+                for r in 0..rows {
+                    self.dtod(src, 4 * (base + r) * n, out, 4 * ((start + r) * layers + layer) * n, 4 * n)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
     /// `qg` 0: no output gate.
@@ -786,8 +809,8 @@ pub trait Backend: Send {
     /// Ok(false): nothing ran, the caller takes the separate kernels.
     fn hc_read_fused(&self, _a: &HcFused) -> anyhow::Result<bool> { Ok(false) }
     /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
-    /// the hyper-connection read then asks the norm for it.
-    fn hc_norm_xq(&self) -> bool { false }
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
     /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
     /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
     fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }

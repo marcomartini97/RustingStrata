@@ -10,7 +10,7 @@ Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-
 DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
 types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.8.3.
+Version 1.8.5.
 
 ## Numbers
 
@@ -147,6 +147,7 @@ run `./run-qwen4.sh` from the checkout. It looks for the two shards in `../llama
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](docs/HOSTING.md): running a server for other people.
+- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
 - [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
 - [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
   [benchmark history](docs/README.md#benchmark-history).

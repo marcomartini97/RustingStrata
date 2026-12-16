@@ -9,7 +9,9 @@ use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 mod host_share;
 pub(crate) mod kv_pages;
@@ -19,11 +21,11 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 98] = [
+pub(crate) const KERNELS: [&str; 99] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
-    "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
+    "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
@@ -672,10 +674,64 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
     h.finish()
 }
 
+/// The NVRTC part of the cubin key: toolkit version plus `STRATA_NVRTC_OPTS`. Kept separate from `ptx` so the tests
+/// can derive the same key without compiling (and without a device).
+fn nvrtc_tag(version: Option<(i32, i32)>, extra: &str) -> String {
+    let v = version.map(|(maj, min)| format!("{maj}.{min}")).unwrap_or_else(|| "unverified".to_string());
+    format!("{v} {extra}").trim_end().to_string()
+}
+
+/// Cubin directory: `STRATA_CUBIN_CACHE_DIR` when non-empty, else exactly the `expert_cache::cache_dir()` that
+/// routing profiles and calibration use. This override is cubins-only: it never redirects `XDG_CACHE_HOME`,
+/// `LOCALAPPDATA`, the profile files or the HIP paths.
+fn cubin_cache_dir_from(override_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    override_dir.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(crate::expert_cache::cache_dir)
+}
+
+fn cubin_cache_dir() -> PathBuf {
+    cubin_cache_dir_from(std::env::var_os("STRATA_CUBIN_CACHE_DIR").as_deref())
+}
+
+fn cubin_path(dir: &Path, src: &str, arch: &str, tag: &str) -> PathBuf {
+    dir.join(format!("{:016x}.cubin", cache_key(src, arch, tag)))
+}
+
+/// A cache hit also refreshes mtime, so `prune_ptx` keeps a cubin that is still in use.
+fn read_cached_cubin(path: &Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(path).ok()?;
+    let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
+    Some(b)
+}
+
+/// Publish through a temp file in the same directory and rename, so a reader can never see partial bytes.
+/// Write failures stay non-fatal, exactly as with the old direct `fs::write`.
+fn publish_cubin(dir: &Path, path: &Path, bytes: &[u8]) {
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        // The pid alone is not unique: two threads of one process (two devices of the same arch, or the tests)
+        // can publish the same key at once and would rename each other's half-written file.
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp = path.with_extension(format!("cubin.tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+        let r = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
+        if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+        r
+    };
+    if let Err(e) = write() {
+        crate::detail!("cubin cache: could not publish {}: {e}", path.display());
+    }
+}
+
+/// Recheck after compiling: a cubin another process published while we compiled wins; otherwise publish ours.
+fn cached_or_publish(dir: &Path, path: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    if let Some(existing) = read_cached_cubin(path) { return existing; }
+    publish_cubin(dir, path, &bytes);
+    bytes
+}
+
 /// Compile `src` to a cubin for `arch`, reusing `<cache_dir>/<hash>.cubin` when present. A cubin,
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
-/// covers `(src, arch, NVRTC version)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache entry is
-/// no longer reusable and the run reports the missing library instead of silently reusing a cubin.
+/// covers `(src, arch, NVRTC version + options)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache
+/// entry is no longer reusable and the run reports the missing library instead of silently reusing a cubin.
 fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     let nvrtc = nvrtc::version();
     // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
@@ -684,33 +740,32 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
             return Err(anyhow::anyhow!("{msg}"));
         }
     }
-    let tag = nvrtc.map(|(maj, min)| format!("{maj}.{min}")).unwrap_or_else(|| "unverified".to_string());
-    let tag = format!("{tag} {}", nvrtc::extra_opts()).trim_end().to_string();
+    let tag = nvrtc_tag(nvrtc, &nvrtc::extra_opts());
     // Windows has no HOME: the cubins went to `.cache` in the working folder, unwritable from system32, and were
-    // compiled again on every start.
-    let dir = crate::expert_cache::cache_dir();
-    let path = dir.join(format!("{:016x}.cubin", cache_key(src, arch, &tag)));
-    if let Ok(b) = std::fs::read(&path) {
-        // Refresh mtime so pruning below keeps a cubin that is still in use.
-        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        return Ok(Ptx::from_binary(b));
-    }
+    // compiled again on every start. The override below keeps that directory separate from routing/calibration.
+    let dir = cubin_cache_dir();
+    let path = cubin_path(&dir, src, arch, &tag);
+    if let Some(b) = read_cached_cubin(&path) { return Ok(Ptx::from_binary(b)); }
     // "CUDA init" lets `backend::open` fall back to Vulkan.
     if !nvrtc::present() { return Err(nvrtc::missing()).context("CUDA init"); }
-    prune_ptx(&dir, std::time::Duration::from_secs(7 * 86400));
-    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
+    prune_ptx(&dir, Duration::from_secs(7 * 86400));
+    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only)");
     let b = nvrtc::cubin(src, arch)?;
-    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
+    // Publication is atomic and rechecks first, so two processes that miss the same key only waste a compile.
+    let b = cached_or_publish(&dir, &path, b);
     Ok(Ptx::from_binary(b))
 }
 
 /// Delete cached `.ptx`/`.cubin` files in `dir` not used for `age`; every kernel edit leaves a stale file behind.
-fn prune_ptx(dir: &std::path::Path, age: std::time::Duration) {
+/// Abandoned temp files from an interrupted publication are pruned on the same schedule.
+fn prune_ptx(dir: &Path, age: Duration) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > age);
-        if old && p.extension().is_some_and(|x| x == "ptx" || x == "cubin") { let _ = std::fs::remove_file(p); }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let cache = p.extension().is_some_and(|x| x == "ptx" || x == "cubin") || name.contains(".cubin.tmp-");
+        if old && cache { let _ = std::fs::remove_file(p); }
     }
 }
 
@@ -2458,6 +2513,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, _scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let dst = out.addr() + (4 * layer * n) as u64;
+        launch!(self, "dflash_capture", Self::grid(nt * n), x.addr(), dst, gate.addr(), n as i32, hc as i32, nt as i32, layers as i32);
+        Ok(())
+    }
+
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         let grid = (h.div_ceil(256) as u32, t as u32);
         launch!(self, "dflash2_conv", cfg(grid, 256, 0), x, dyn_w, base, out, h as i32, gs as i32, k as i32, t as i32, part as i32);
@@ -2974,31 +3035,113 @@ mod tests {
             }
         }
         let src = super::source(0, 0, true);
-        super::nvrtc::cubin(&src, "sm_70").unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
-        super::nvrtc::cubin(&src, "sm_80").expect("the sm_80 path must keep compiling (cubin for sm_80)");
+        super::ptx(&src, "sm_70", (7, 0)).unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
+        super::ptx(&src, "sm_80", (8, 0)).expect("the sm_80 path must keep compiling (cubin for sm_80)");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
-        super::nvrtc::cubin(&super::source(0, 0, false), "sm_70").expect("the STRATA_GEMM_FMA sm_70 source must compile");
+        super::ptx(&super::source(0, 0, false), "sm_70", (7, 0)).expect("the STRATA_GEMM_FMA sm_70 source must compile");
         // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
         let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
-        super::nvrtc::cubin(&c23, "sm_70").expect("the C2/C3 candidate tiles must compile for sm_70");
+        super::ptx(&c23, "sm_70", (7, 0)).expect("the C2/C3 candidate tiles must compile for sm_70");
         // M2-T5 load-width candidate: one 16-byte Q4_K header load in the GEMV path must compile for both arches.
         let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
-        super::nvrtc::cubin(&lw, "sm_70").expect("the GEMV_LOADW candidate must compile for sm_70");
-        super::nvrtc::cubin(&lw, "sm_80").expect("the GEMV_LOADW candidate must compile for sm_80");
+        super::ptx(&lw, "sm_70", (7, 0)).expect("the GEMV_LOADW candidate must compile for sm_70");
+        super::ptx(&lw, "sm_80", (8, 0)).expect("the GEMV_LOADW candidate must compile for sm_80");
     }
 
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
     #[test]
     fn nvrtc_compiles_full_source_for_sm75() {
         if !super::nvrtc::present() { return; }
-        super::nvrtc::cubin(&super::source(0, 0, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(1, 1, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(2, 2, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
+        super::ptx(&super::source(0, 0, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
+        super::ptx(&super::source(1, 1, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
+        super::ptx(&super::source(2, 2, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
+        super::ptx(&super::source(3, 3, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
+        super::ptx(&super::source(4, 4, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
         let fma = super::device_source(0, 0, false, true);
-        super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
+        super::ptx(&fma, "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
+    }
+
+    /// CPU-only: the 12 (source, arch) pairs compiled by the two full-source tests must map to distinct cubin
+    /// cache keys, since they share one cache directory and a collision would make one test reuse another
+    /// variant's cubin. Explicit `Tune::def()` and a fixed tag keep this independent of the caller's environment;
+    /// no NVRTC compile or device is involved.
+    #[test]
+    fn full_source_variants_have_distinct_cubin_cache_keys() {
+        let def = super::Tune::def();
+        let c23 = super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..def };
+        let lw = super::Tune { gemv_loadw: 1, ..def };
+        let pairs = [
+            (super::source_with(0, 0, true, def), "sm_70"),
+            (super::source_with(0, 0, true, def), "sm_80"),
+            (super::source_with(0, 0, false, def), "sm_70"),
+            (super::source_with(0, 0, true, c23), "sm_70"),
+            (super::source_with(0, 0, true, lw), "sm_70"),
+            (super::source_with(0, 0, true, lw), "sm_80"),
+            (super::source_with(0, 0, false, def), "sm_75"),
+            (super::source_with(1, 1, false, def), "sm_75"),
+            (super::source_with(2, 2, false, def), "sm_75"),
+            (super::source_with(3, 3, false, def), "sm_75"),
+            (super::source_with(4, 4, false, def), "sm_75"),
+            (format!("#define MMA_FMA 1\n{}", super::source_with(0, 0, false, def)), "sm_75"),
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for (src, arch) in &pairs {
+            assert!(keys.insert(super::cache_key(src, arch, "12.9")), "duplicate cubin key for {arch}");
+        }
+        assert_eq!(keys.len(), 12);
+    }
+
+    /// The cubin-only override must not touch `XDG_CACHE_HOME`, profiles or calibration: with no override (or an
+    /// empty one) the cubin directory is exactly `expert_cache::cache_dir()`.
+    #[test]
+    fn cubin_cache_dir_override_only_affects_cubins() {
+        let base = crate::expert_cache::cache_dir();
+        assert_eq!(super::cubin_cache_dir_from(None), base);
+        assert_eq!(super::cubin_cache_dir_from(Some(std::ffi::OsStr::new(""))), base);
+        let want = std::path::PathBuf::from("/srv/strata/cubins");
+        assert_eq!(super::cubin_cache_dir_from(Some(want.as_os_str())), want);
+        assert_eq!(crate::expert_cache::cache_dir(), base, "the override must not move profiles or XDG paths");
+    }
+
+    /// The key still includes the toolkit tag, and different `STRATA_NVRTC_OPTS` tags must stay distinct: a warm
+    /// run with diagnostics enabled cannot silently reuse a cubin compiled without them.
+    #[test]
+    fn nvrtc_tag_includes_extra_opts() {
+        let empty = super::nvrtc_tag(Some((12, 9)), "");
+        assert_eq!(empty, "12.9");
+        let line = super::nvrtc_tag(Some((12, 9)), "--generate-line-info");
+        let debug = super::nvrtc_tag(Some((12, 9)), "-G");
+        assert_ne!(line, empty);
+        assert_ne!(debug, empty);
+        assert_ne!(line, debug);
+        assert_eq!(line, super::nvrtc_tag(Some((12, 9)), "--generate-line-info"));
+        assert_ne!(super::nvrtc_tag(None, ""), empty);
+        assert_eq!(super::cache_key(SRC, "sm_70", &line), super::cache_key(SRC, "sm_70", &line));
+        assert_ne!(super::cache_key(SRC, "sm_70", &line), super::cache_key(SRC, "sm_70", &debug));
+        assert_ne!(super::cache_key(SRC, "sm_70", &line), super::cache_key(SRC, "sm_70", &empty));
+    }
+
+    /// Atomic publication replaces the final file, leaves no temp file behind, and the post-compile recheck never
+    /// overwrites a cubin another process published first.
+    #[test]
+    fn cubin_publication_recheck_keeps_existing_and_leaves_no_temp() {
+        let d = std::env::temp_dir().join(format!("strata_cubin_pub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let path = super::cubin_path(&d, SRC, "sm_70", "12.9");
+        assert_eq!(super::cached_or_publish(&d, &path, b"first".to_vec()), b"first");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        // Another compiler published between our cache check and our write: its bytes win.
+        assert_eq!(super::cached_or_publish(&d, &path, b"second".to_vec()), b"first");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        // With no final file, ours is published by temp-file + rename.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(super::cached_or_publish(&d, &path, b"second".to_vec()), b"second");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left.len(), 1, "no temp file may survive a successful rename: {left:?}");
+        assert_eq!(left[0], path.file_name().unwrap().to_str().unwrap());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -3138,12 +3281,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 545 names today (sm_80), 473 on sm_70.
+    /// them out.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 596);
-        assert_eq!(sm70.len(), 524);
+        assert_eq!(sm80.len(), 597);
+        assert_eq!(sm70.len(), 525);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -3151,12 +3294,13 @@ mod tests {
         assert!(sm80.contains(&"gemmis_q2_k".to_string()));
         assert!(sm80.contains(&"topk_part".to_string()));
         assert!(sm80.contains(&"topk_rows".to_string()));
+        assert!(sm70.contains(&"dflash_capture".to_string()));
     }
 
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 572);
+        assert_eq!(tu11x.len(), 573);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

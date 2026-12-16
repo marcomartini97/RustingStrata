@@ -26,6 +26,21 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
+/// round-trips through `htod`/`dtoh`.
+#[test]
+fn host_cache_gpu_reads_round_trip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20;
+        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        g.htod(&src, &b, 0).unwrap();
+        let mut dst = vec![0u8; len];
+        g.dtoh(&b, 0, &mut dst).unwrap();
+        assert_eq!(dst, src, "{bk}");
+    }
+}
+
 /// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
@@ -275,6 +290,36 @@ fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
             }).unwrap();
             g.beside_join().unwrap();
             assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
+        }
+    }
+}
+
+#[test]
+fn dflash_capture_interleaves_layers_across_tiles() {
+    for (bk, g) in common::backends() {
+        let (n, nt, tile, layers) = (259, 11, 3, 5);
+        for hc in [0usize, 4] {
+            let count = nt * n * hc.max(1);
+            let input: Vec<f32> = (0..count).map(|i| (i % 79) as f32 - 40.).collect();
+            let x = g.zeros::<f32>(count).unwrap();
+            g.put(&input, &x, 0).unwrap();
+            let gate = g.zeros::<f32>(tile * n * hc.max(1)).unwrap();
+            g.put(&vec![12f32; tile * n * hc.max(1)], &gate, 0).unwrap();
+            let scratch = g.zeros::<f32>(tile * n).unwrap();
+            let dst = g.zeros::<f32>(nt * layers * n).unwrap();
+            g.dflash_capture(&x, &dst, &gate, &scratch, n, hc, nt, 3, layers).unwrap();
+            let got = g.get::<f32>(&dst, 0, nt * layers * n).unwrap();
+            let mut want = vec![0f32; got.len()];
+            for t in 0..nt {
+                for i in 0..n {
+                    want[(t * layers + 3) * n + i] = if hc == 0 { input[t * n + i] } else {
+                        (0..hc).map(|c| input[(t * hc + c) * n + i] / (1. + (-12f32).exp()) / hc as f32).sum()
+                    };
+                }
+            }
+            for (j, (&a, b)) in got.iter().zip(want).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{bk} hc={hc} at {j}: {a} vs {b}");
+            }
         }
     }
 }
