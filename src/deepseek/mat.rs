@@ -1122,35 +1122,51 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[3] / 4, nt * nh * vd).ok()
         }
-        /// DeepSeek-V4.1 attention of one decode token on GPU `d` in one round trip: q = wq_b qr, roped into the
-        /// padded query rows of `mla_attn_on` (`cs`: cos, sin of each rope pair at the token's position; times
-        /// `scale`, sink dims from vd), attention over the rows `idx` of the key rows under `key`, the output de-roped,
-        /// wo_a group by group (`wo_a[g]` reads heads' slice g) and wo_b. None when a matrix is on another GPU or the
-        /// backend lacks a kernel.
-        pub fn ds_attn_on(&mut self, d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+        /// One round trip for the whole prompt chunk or decode token. Reuse
+        /// the two matmul workspaces for Q, padded Q, attention, the de-roped
+        /// heads and the grouped output. Only low-rank inputs, positions,
+        /// indices and the final hidden rows cross the device boundary.
+        pub fn ds_attn_on(&mut self, d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
             if std::iter::once(wq_b).chain(wo_a).chain([wo_b]).any(|m| self.part_of(m) != Some(d)) { return None; }
-            let (hd, n_rot, og) = (wq_b.rows / nh, cs.len(), wo_a.len());
+            if !matches!(self.parts.get(d)?.be.name(), "cuda" | "hip") { return None; }
+            let (nt, og, hd) = (cnt.len(), wo_a.len(), wq_b.rows / nh);
+            let (ns, n_rot) = (idx.len() / nt, cs.len() / nt);
             let (gsz, r) = (nh * hd / og, wo_a.first()?.rows);
             let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * w)?;
             let p = &self.parts[d];
-            let (owned, ts) = self.tensors(p, &[&[*wq_b], wo_a, &[*wo_b]])?;
+            let (_owned, ts) = self.tensors(p, &[&[*wq_b], wo_a, &[*wo_b]])?;
             let be = &p.be;
-            let (b, o) = sections(p, &[4 * qr.len(), 4 * nh * hd, 4 * nh * w, 4 * idx.len(), 4, 4 * nh * vd, 4 * nh * hd, 4 * og * r, 4 * wo_b.rows, 4 * n_rot])?;
-            let a = |i: usize| b.addr() + o[i] as u64;
+            let (x, y) = (p.x.addr(), p.y.addr());
+            let cap = (p.x.len() / (4 * (nh * vd).max(og * r))).min(p.y.len() / (4 * nh * w));
+            if cap == 0 { return None; }
+            let tile = if nt > cap && cap >= 32 { cap / 32 * 32 } else { cap };
+            let (b, o) = sections(p, &[4 * qr.len(), 4 * idx.len(), 4 * nt, 4 * cs.len(), 4 * nt * wo_b.rows])?;
             be.put(qr, &b, 0).ok()?;
-            be.put(idx, &b, o[3] / 4).ok()?;
-            be.put(&[idx.len() as i32], &b, o[4] / 4).ok()?;
-            be.put(cs, &b, o[9] / 4).ok()?;
-            be.gemv(&ts[0], a(0), a(1)).ok()?;
-            be.ds_rope(a(1), hd, a(2), w, nh, nh, hd, w, n_rot, a(9), false, scale, vd).ok()?;
-            be.mla_attn(a(2), kaddr, a(3), a(4), a(5), 1, nh, w, vd, idx.len(), idx.len(), 0, 0, 1.0).ok()?;
-            be.ds_rope(a(5), vd, a(6), hd, nh, nh, hd, hd, n_rot, a(9), true, 1.0, 0).ok()?;
-            for g in 0..og { be.gemv(&ts[1 + g], a(6) + 4 * (g * gsz) as u64, a(7) + 4 * (g * r) as u64).ok()?; }
-            be.gemv(&ts[1 + og], a(7), a(8)).ok()?;
+            be.put(idx, &b, o[1] / 4).ok()?;
+            be.put(cnt, &b, o[2] / 4).ok()?;
+            if !cs.is_empty() { be.put(cs, &b, o[3] / 4).ok()?; }
+            for start in (0..nt).step_by(tile) {
+                let n = tile.min(nt - start);
+                let a = |i: usize, stride: usize| b.addr() + (o[i] + 4 * start * stride) as u64;
+                let project = |m: &GpuTensor, src, xs, dst, ys| {
+                    if n == 1 { be.gemv(m, src, dst) }
+                    else if n <= 4 || m.cols % 64 != 0 { be.gemvn(m, src, xs, dst, ys, n) }
+                    else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
+                };
+                project(&ts[0], a(0, wq_b.cols), wq_b.cols, x, nh * hd).ok()?;
+                be.ds_rope(x, hd, y, w, n * nh, nh, hd, w, n_rot, a(3, n_rot), false, scale, vd).ok()?;
+                let nmax = *cnt[start..start + n].iter().max()? as usize;
+                be.mla_attn(y, kaddr, a(1, ns), a(2, 1), x, n, nh, w, vd, ns, nmax, 0, 0, 1.0).ok()?;
+                be.ds_rope(x, vd, y, hd, n * nh, nh, hd, hd, n_rot, a(3, n_rot), true, 1.0, 0).ok()?;
+                // Each group reads its slice of heads and writes its slice of
+                // the row consumed by wo_b. No host or device transpose.
+                for g in 0..og {
+                    project(&ts[1 + g], y + (4 * g * gsz) as u64, nh * hd, x + (4 * g * r) as u64, og * r).ok()?;
+                }
+                project(&ts[1 + og], x, og * r, a(4, wo_b.rows), wo_b.rows).ok()?;
+            }
             trip();
-            let y = be.get(&b, o[8] / 4, wo_b.rows).ok();
-            drop(owned);
-            y
+            be.get(&b, o[4] / 4, nt * wo_b.rows).ok()
         }
         /// A whole absorbed MLA attention of a prompt on the first GPU: `q` [t][head][kd] (nope dims, then rope dims,
         /// roped), `kb[h]` (kl x nope) absorbs head h's query, `mla_attn` runs on the cached rows `kc` (hd = kl + rope
@@ -1659,9 +1675,16 @@ pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel:
 /// `Dev::ds_attn_on` on the open GPU path.
 /// The shapes come from the GGUF: launch only when they agree (`chain_ok`), else None and the CPU path runs.
 pub fn ds_attn_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+    ds_attn_chunk_on(d, key, new, kc, idx, &[idx.len() as i32], qr, wq_b, wo_a, wo_b, cs, nh, hd, w, vd, scale)
+}
+
+pub(crate) fn ds_attn_chunk_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
     let sh = |m: &Mat| (m.rows, m.cols);
-    if !chain_ok(nh, hd, w, vd, cs.len(), qr.len(), sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), kc.len(), idx) { return None; }
-    dev::get().and_then(|g| g.lock().unwrap().ds_attn_on(d, key, new, kc, idx, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale))
+    let nt = cnt.len();
+    if nt == 0 || cs.len() % nt != 0 || qr.len() % nt != 0 || idx.len() % nt != 0 ||
+        cnt.iter().any(|&v| v < 1 || v as usize > idx.len() / nt) ||
+        !chain_ok(nh, hd, w, vd, cs.len() / nt, qr.len() / nt, sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), kc.len(), idx) { return None; }
+    dev::get()?.lock().unwrap().ds_attn_on(d, key, new, kc, idx, cnt, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale)
 }
 /// Whether the shapes of `ds_attn_on` are ones its kernels index safely: (rows, cols) of wq_b, each wo_a group and
 /// wo_b; `n_rot` rope dims (even, at most `hd`); key rows of `w` = at least `vd` + `nh` halves, `vd` >= `hd`; every

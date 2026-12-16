@@ -3211,7 +3211,7 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
 }
 
 // DeepSeek-V4.1 query/output rows for `mla_attn`: row r of x (hd floats, xs apart) times `scale` into row r of y
-// (ow floats, ys apart), its last n_rot dims rotated in adjacent pairs by cs (cos, sin of each pair; `inverse`
+// (ow floats, ys apart), its last n_rot dims rotated in adjacent pairs by cs (one cos/sin row per token; `inverse`
 // de-ropes), dims hd..ow zero but dim sink + r % nh, which is 1 (sink 0: no sink dims).
 extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int rows, int nh, int hd, int ow, int n_rot,
                                    const float* cs, int inverse, float scale, int sink) {
@@ -3223,6 +3223,7 @@ extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int
     if (j >= hd) v = (sink > 0 && j == sink + r % nh) ? 1.f : 0.f;
     else if (j < off) v = xr[j] * scale;
     else {
+        cs += (size_t)(r / nh) * n_rot;
         int p = (j - off) / 2;
         float c = cs[2 * p], s = inverse ? -cs[2 * p + 1] : cs[2 * p + 1], a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
         v = ((j - off) % 2 == 0 ? a * c - b * s : a * s + b * c) * scale;
@@ -3611,9 +3612,9 @@ extern "C" __global__ void mla_attn(const float* q, const u16* kc, const unsigne
     for (int k = 0; k < nv; k++) { o[2 + 64 * k + 2 * c] = acc[k].x; o[2 + 64 * k + 2 * c + 1] = acc[k].y; }
 }
 
-// `mla_attn` for prompts on the tensor cores (mma m16n8k16, f16 in, f32 sums): block = (query t, 32 heads, key
-// split z), 8 warps. Q (f16) and a tile of 32 key rows sit in shared memory with rows of hd + 8 halves; warp w takes
-// heads 16 (w & 1) .. +16 and, for S = Q K^T, keys 8 (w >> 1) .. +8 of the tile, for O += P V, a quarter of vd.
+// `mla_attn` for prompts on the tensor cores (mma m16n8k16, f16 in, f32 sums): block = (query t, 16 or 32 heads, key
+// split z), 4 or 8 warps. Q (f16) and a tile of 32 key rows sit in shared memory with rows of hd + 8 halves; warp w takes
+// 16 heads and 8 keys for S = Q K^T, and a quarter of vd for O += P V. At 576 dims a 16-head tile fits in 64 KiB.
 // The online softmax goes through shared memory (S f32, P f16), warp w keeping max and sum of heads 4w .. 4w + 3.
 // Same inputs and outputs as `mla_attn`, Q scaled by qsc; with qp the dims from vd on come from qp (rows qps apart,
 // one a (query, head)) and q holds only the first vd dims (rows vd apart). Needs hd % 16 == 0, vd % 32 == 0, vd <= 512, nh % 32 == 0.
@@ -3621,15 +3622,16 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
                                                               float* part, int nh, int hd, int vd, int ns, int nsp, const float* qp, int qps, float qsc) {
     extern __shared__ float sm[];
     const float ninf = __int_as_float(0xff800000);
-    int t = blockIdx.x, h0 = blockIdx.y * 32, z = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, tq = l & 3, n = cnt[t];
-    int hs = hd + 8, mt = w & 1, nq = vd / 32;
+    const int hb = blockDim.x == 128 ? 16 : 32;
+    int t = blockIdx.x, h0 = blockIdx.y * hb, z = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, tq = l & 3, n = cnt[t];
+    int hs = hd + 8, mt = hb == 16 ? 0 : (w & 1), kw = hb == 16 ? w : (w >> 1), nq = vd / 32;
     u16* qs = (u16*)sm;
-    u16* ks = qs + 32 * hs;
-    float* ss = (float*)(ks + 32 * hs);  // [32][33]
-    u16* ps = (u16*)(ss + 32 * 33);      // [32][40]
-    float* al = (float*)(ps + 32 * 40);  // [32] rescale of the step, at the end the sums
-    float* mm = al + 32;                 // [32] the maxima at the end
-    for (int i = threadIdx.x; i < 32 * hd; i += 256) {
+    u16* ks = qs + hb * hs;
+    float* ss = (float*)(ks + 32 * hs);  // [hb][33]
+    u16* ps = (u16*)(ss + hb * 33);      // [hb][40]
+    float* al = (float*)(ps + hb * 40);  // [hb] rescale of the step, at the end the sums
+    float* mm = al + hb;                 // [hb] the maxima at the end
+    for (int i = threadIdx.x; i < hb * hd; i += blockDim.x) {
         int r = i / hd, d = i % hd;
         size_t th = (size_t)t * nh + h0 + r;
         qs[r * hs + d] = f2h((qp ? (d >= vd ? qp[th * qps + d - vd] : q[th * vd + d]) : q[th * hd + d]) * qsc);
@@ -3642,7 +3644,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
     float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int j0 = jb; j0 < je; j0 += 32) {
         __syncthreads();
-        for (int i = threadIdx.x; i < 32 * hw; i += 256) {
+        for (int i = threadIdx.x; i < 32 * hw; i += blockDim.x) {
             int r = i / hw, c = i % hw, j = j0 + r;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (j < je) v = ((const uint4*)(kc + (size_t)(sel ? sel[j] : j) * hd))[c];
@@ -3652,11 +3654,11 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
         {
             float c4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const u16* qa = qs + (mt * 16 + g) * hs + 2 * tq;
-            const u16* kb = ks + ((w >> 1) * 8 + g) * hs + 2 * tq;
+            const u16* kb = ks + (kw * 8 + g) * hs + 2 * tq;
             for (int k0 = 0; k0 < hd; k0 += 16)
                 mma16816(c4, *(const u32*)(qa + k0), *(const u32*)(qa + 8 * hs + k0), *(const u32*)(qa + k0 + 8), *(const u32*)(qa + 8 * hs + k0 + 8),
                          *(const u32*)(kb + k0), *(const u32*)(kb + k0 + 8));
-            int r0 = mt * 16 + g, cc = (w >> 1) * 8 + 2 * tq;
+            int r0 = mt * 16 + g, cc = kw * 8 + 2 * tq;
             ss[r0 * 33 + cc] = c4[0]; ss[r0 * 33 + cc + 1] = c4[1]; ss[(r0 + 8) * 33 + cc] = c4[2]; ss[(r0 + 8) * 33 + cc + 1] = c4[3];
         }
         __syncthreads();
@@ -3681,7 +3683,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
 #pragma unroll
         for (int k0 = 0; k0 < 32; k0 += 16) {
             u32 a0 = *(const u32*)(pa + k0), a1 = *(const u32*)(pa + 8 * 40 + k0), a2 = *(const u32*)(pa + k0 + 8), a3 = *(const u32*)(pa + 8 * 40 + k0 + 8);
-            const u16* v0 = ks + (k0 + 2 * tq) * hs + (w >> 1) * (vd / 4) + g;
+            const u16* v0 = ks + (k0 + 2 * tq) * hs + kw * (vd / 4) + g;
 #pragma unroll
             for (int j = 0; j < 16; j++) if (j < nq) {
                 const u16* v = v0 + 8 * j;
@@ -3692,7 +3694,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
     __syncthreads();
     if (l == 0) for (int i = 0; i < 4; i++) { mm[4 * w + i] = rm[i]; al[4 * w + i] = rl[i]; }
     __syncthreads();
-    int r0 = mt * 16 + g, cb = (w >> 1) * (vd / 4) + 2 * tq;
+    int r0 = mt * 16 + g, cb = kw * (vd / 4) + 2 * tq;
     size_t lo = (size_t)t * nh + h0 + r0, hi = lo + 8;
     if (nsp == 1) {
         float il = 1.0f / al[r0], ih = 1.0f / al[r0 + 8];
@@ -3711,7 +3713,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
         int c = cb + 8 * j;
         plo[c] = acc[j][0]; plo[c + 1] = acc[j][1]; phi[c] = acc[j][2]; phi[c + 1] = acc[j][3];
     }
-    if (threadIdx.x < 32) {
+    if (threadIdx.x < hb) {
         float* o = part + (((size_t)t * nh + h0 + threadIdx.x) * nsp + z) * (vd + 2);
         o[0] = mm[threadIdx.x]; o[1] = al[threadIdx.x];
     }

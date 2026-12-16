@@ -1728,6 +1728,11 @@ impl Backend for Gpu {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
+    fn ds_rope(&self, x: u64, xs: usize, y: u64, ys: usize, rows: usize, nh: usize, hd: usize, ow: usize, n_rot: usize, cs: u64, inverse: bool, scale: f32, sink: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nh > 0 && rows % nh == 0 && n_rot <= hd && n_rot % 2 == 0 && hd <= xs && ow <= ys && (sink == 0 || sink + nh <= ow), "ds_rope: bad shape");
+        launch!(self, "ds_rope", Self::grid(rows * ow), x, xs as i32, y, ys as i32, rows as i32, nh as i32, hd as i32, ow as i32, n_rot as i32, cs, inverse as i32, scale, sink as i32);
+        Ok(())
+    }
 
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         launch!(self, "swiglu_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), g, u, n as i32, xq);

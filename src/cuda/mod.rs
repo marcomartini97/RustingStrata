@@ -2313,7 +2313,7 @@ impl Backend for Gpu {
         Ok(())
     }
     fn ds_rope(&self, x: u64, xs: usize, y: u64, ys: usize, rows: usize, nh: usize, hd: usize, ow: usize, n_rot: usize, cs: u64, inverse: bool, scale: f32, sink: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(n_rot <= hd && n_rot % 2 == 0 && hd <= xs && ow <= ys && (sink == 0 || sink + nh <= ow), "ds_rope: bad shape");
+        anyhow::ensure!(nh > 0 && rows % nh == 0 && n_rot <= hd && n_rot % 2 == 0 && hd <= xs && ow <= ys && (sink == 0 || sink + nh <= ow), "ds_rope: bad shape");
         launch!(self, "ds_rope", Self::grid(rows * ow), x, xs as i32, y, ys as i32, rows as i32, nh as i32, hd as i32, ow as i32, n_rot as i32, cs, inverse as i32, scale, sink as i32);
         Ok(())
     }
@@ -2582,11 +2582,15 @@ impl Backend for Gpu {
     }
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        // A 576-wide DeepSeek row needs a smaller Q tile on cards with
+        // 64 KiB shared memory. Keep the 32-key K tile in both variants.
+        let tc_mem = |hb| 2 * (hb + 32) * (hd + 8) + 4 * hb * (33 + 20 + 2);
+        let tc_heads = if tc_mem(32) <= self.max_smem as usize { 32 } else { 16 };
+        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0
+            && tc_mem(tc_heads) <= self.max_smem as usize && std::env::var_os("STRATA_MLA_SIMT").is_none();
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
-        let hb = if tc { 32 } else { 4 };
-        let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
+        let hb = if tc { tc_heads } else { 4 };
+        let smem = if tc { tc_mem(hb) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
         // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
         let blocks = nt * nh / hb;
@@ -2596,7 +2600,7 @@ impl Backend for Gpu {
         let need = nt * nh * nsp * (vd + 2) * 4;
         if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
         let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
-        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 8 * hb as u32 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
         } else {

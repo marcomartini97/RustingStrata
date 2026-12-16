@@ -433,8 +433,8 @@ impl<'a> DsModel<'a> {
             self.cache[il].raw.push(kv);
         }
         if l.index.is_some() { self.index(il, p0, ratio, x, &qr, angles); }
-        // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
-        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, cs(0)) { return y; }
+        // Keep the expanded queries and heads on the attention GPU.
+        if !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, angles) { return y; }
         let l = &self.layers[il];
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
         for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
@@ -515,10 +515,9 @@ impl<'a> DsModel<'a> {
         Some(y)
     }
 
-    /// `attention`'s wq_b, GPU attention, de-rope, wo_a and wo_b for one decode token at `p0` in one round trip
-    /// (`ds_attn_on`), its keys already in the caches. None where that does not apply.
+    /// wq_b through wo_b, tiled on the GPU. The keys are already in the caches.
     fn attn_chain(&mut self, il: usize, p0: usize, qr: &[f32], cs: &[f32]) -> Option<Vec<f32>> {
-        let (idx, ..) = self.key_lists(il, p0, 1)?;
+        let (idx, _, cnt) = self.key_lists(il, p0, qr.len() / self.cfg.q_lora)?;
         let (d, nh, hd) = (self.card[il], self.cfg.n_head, self.cfg.head_dim);
         let l = &self.layers[il];
         let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
@@ -526,7 +525,7 @@ impl<'a> DsModel<'a> {
         let n = g.rows.len() / g.w;
         // Only the device call can grow KV and evict an in-flight expert.
         let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
-        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        let y = super::mat::ds_attn_chunk_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, &cnt, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
         g.sent = n;
         Some(y)
     }
