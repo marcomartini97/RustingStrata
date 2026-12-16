@@ -621,7 +621,12 @@ fn turbo_cache(path: &std::path::Path) {
     let mut m = model();
     if mat::dev_info().is_some() {
         assert_eq!((m.kv_format(), m.kv_row_bytes()), ("turbo4", 66));
+        mat::take_ds_traffic();
         let gpu = step(&mut m);
+        let traffic = mat::take_ds_traffic();
+        assert_eq!(traffic.hits + traffic.misses, (PROMPT.len() * m.cfg.n_layer * m.cfg.n_used * 3) as u64);
+        assert!(traffic.bytes > 0 && traffic.bytes >= traffic.upload_bytes);
+        assert_eq!(mat::take_ds_traffic().bytes, 0);
         let err = rel_l2(&gpu, &packed);
         eprintln!("Turbo4 GPU vs CPU relative L2 {err:.3e}");
         assert!(err < 0.05);

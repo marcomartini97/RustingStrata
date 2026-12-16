@@ -33,6 +33,37 @@ pub(super) fn key_words(w: usize, vd: usize, turbo4: bool) -> usize {
     if turbo4 { (vd / 128 * 33).max(w - vd) } else { w }
 }
 
+/// Traffic of the selected routed matrices. Count each logical lookup
+/// once, independent of profiling, retries and the number of GPU streams.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpertTraffic {
+    pub hits: u64,
+    pub misses: u64,
+    pub swaps: u64,
+    pub bytes: u64,
+    pub cpu_bytes: u64,
+    pub upload_bytes: u64,
+}
+
+impl std::ops::AddAssign for ExpertTraffic {
+    fn add_assign(&mut self, rhs: Self) {
+        self.hits += rhs.hits;
+        self.misses += rhs.misses;
+        self.swaps += rhs.swaps;
+        self.bytes += rhs.bytes;
+        self.cpu_bytes += rhs.cpu_bytes;
+        self.upload_bytes += rhs.upload_bytes;
+    }
+}
+
+pub fn take_ds_traffic() -> ExpertTraffic {
+    dev::get().map(|d| std::mem::take(&mut d.lock().unwrap().traffic)).unwrap_or_default()
+}
+
+pub fn device_ids() -> Vec<usize> {
+    dev::get().map(|d| d.lock().unwrap().parts.iter().map(|p| p.device).collect()).unwrap_or_default()
+}
+
 /// Optional GPU offload of the non-expert matvecs (STRATA_DS_GPU=1). Weights stay resident in VRAM; the activation is
 /// copied up and the result down per call, so everything else in the forward stays the CPU reference code.
 /// STRATA_DS_BACKEND (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and STRATA_DS_DEVICES (such as 0,1) pick the GPUs; with several,
@@ -62,7 +93,7 @@ pub(crate) mod dev {
     pub(crate) struct Part {
         index: usize,
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
-        pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
+        pub(crate) budget: usize, room: usize, pub(super) device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
         scr: Mutex<Buf>,
@@ -124,6 +155,7 @@ pub(crate) mod dev {
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
         deepseek: bool,
+        pub(super) traffic: ExpertTraffic,
         /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).

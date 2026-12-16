@@ -23,6 +23,7 @@ impl Dev {
             let mut card = None;
             let mut need = 0;
             for m in &mut *mats {
+                self.traffic.bytes += m.data.len() as u64;
                 self.now += 1;
                 self.lookups += 1;
                 let key = m.data.as_ptr() as usize;
@@ -52,6 +53,7 @@ impl Dev {
                         if m.gpu.is_some() { continue; }
                         let Some(id) = self.upload_on(d, m.data, m.ty, m.rows, m.cols, m.scale) else { break };
                         let key = m.data.as_ptr() as usize;
+                        self.traffic.upload_bytes += m.data.len() as u64;
                         self.parts[d].fills += 1;
                         self.ex.insert(key, self.exs.len());
                         self.exs.push((id, key, self.now, 1.0));
@@ -65,6 +67,8 @@ impl Dev {
         if old / 4096 != self.lookups / 4096 {
             for e in &mut self.exs { e.3 *= 0.5; }
         }
+        self.traffic.hits += hits;
+        self.traffic.misses += self.lookups - old - hits;
         EX_LOOKUPS[0].fetch_add(hits, Relaxed);
         EX_LOOKUPS[1].fetch_add(self.lookups - old - hits, Relaxed);
 
@@ -79,7 +83,7 @@ impl Dev {
             if cpu > 0 {
                 cpu -= 1;
                 *card = None;
-                for m in mats { m.gpu = None; }
+                for m in mats { self.traffic.cpu_bytes += m.data.len() as u64; m.gpu = None; }
                 continue;
             }
             // Fully cold experts have no placement constraint. Spread their
@@ -90,6 +94,7 @@ impl Dev {
             }
             let d = card.unwrap();
             for m in mats.iter_mut().filter(|m| m.gpu.is_none()) {
+                self.traffic.upload_bytes += m.data.len() as u64;
                 m.gpu = Some(STAGED);
                 if !evict || self.parts[d].budget == 0 { continue; }
                 let victim = self.exs.iter().enumerate()
@@ -109,6 +114,7 @@ impl Dev {
                 self.parts[d].ts[(id & (1 << SHIFT) - 1) as usize].scale = m.scale;
                 let key = m.data.as_ptr() as usize;
                 self.parts[d].fills += 1;
+                self.traffic.swaps += 1;
                 self.ex.remove(&old);
                 self.ex.insert(key, slot);
                 self.exs[slot] = (id, key, self.now, 1.0);

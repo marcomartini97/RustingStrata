@@ -4075,6 +4075,30 @@ fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: 
     n
 }
 
+/// A benchmark times actual model steps. The first logit came from
+/// prefill, so even tg=1 must perform one decode before stopping.
+fn bench_decode_steps(mut step: impl FnMut(u32) -> Vec<f32>, mut logits: Vec<f32>, eos: &[u32], tg: usize) -> usize {
+    for i in 0..tg {
+        let next = ops::argmax(&logits) as u32;
+        if eos.contains(&next) { return i; }
+        logits = step(next);
+    }
+    tg
+}
+
+#[test]
+fn benchmark_times_one_step_per_counted_token() {
+    for tg in [0, 1, 2, 4] {
+        let mut calls = vec![];
+        let n = bench_decode_steps(|t| {
+            calls.push(t);
+            if t == 0 { vec![1.0, 2.0, 0.0] } else { vec![0.0, 1.0, 2.0] }
+        }, vec![1.0, 0.0, 0.0], &[2], tg);
+        assert_eq!(n, tg.min(2));
+        assert_eq!(calls, &[0, 1][..n]);
+    }
+}
+
 /// `strata bench` for DeepSeek-V4.1 layer-major prefill and autoregressive decode.
 fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::ds_defaults();
@@ -4082,7 +4106,10 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = rusting_strata::deepseek::forward::DsModel::new(g)?;
     m.chunk = engine.ds_chunk();
+    use rusting_strata::deepseek::mat::{self, ExpertTraffic};
     let eos = tok.eos_ids();
+    let mut total = ExpertTraffic::default();
+    let mut steps = 0u64;
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
     // which is load time, not prefill speed.
@@ -4090,25 +4117,48 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
+        let mut traffic = ExpertTraffic::default();
+        let mut count = 0u64;
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
+            mat::take_ds_traffic(); // discard warm-up and prefill
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = bench_decode_steps(|token| m.step(token), logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
+            traffic += mat::take_ds_traffic();
+            count += k as u64;
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
         println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
-        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+        let bytes_per_token = traffic.bytes.checked_div(count).unwrap_or(0) as usize;
+        d.sort_by(f64::total_cmp);
+        let decode_median = d.get(d.len() / 2).copied().unwrap_or_default();
+        if bytes_per_token > 0 {
+            let per = |bytes: u64| bytes as f64 / count as f64 / 1048576.0;
+            say!("routed experts: {count} decode steps, {:.1} MiB/step, {:.1} on CPU, {:.1} uploaded, {:.1}% matrix hits",
+                per(traffic.bytes), per(traffic.cpu_bytes), per(traffic.upload_bytes),
+                100.0 * traffic.hits as f64 / (traffic.hits + traffic.misses).max(1) as f64);
+        }
+        total += traffic;
+        steps += count;
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token, decode_median });
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let info = mat::dev_info();
+    let expert = info.map(|(_, resident, _)| ExpertStats {
+        hits: total.hits as usize, misses: total.misses as usize, swaps: total.swaps as usize,
+        resident, total: 3 * m.cfg.n_layer * m.cfg.n_expert,
+        bytes_per_token: total.bytes.checked_div(steps).unwrap_or(0) as usize,
+        cached: true, all_fast: total.misses == 0,
+    });
+    let backend = info.map_or("cpu", |i| i.0);
+    let devices = mat::device_ids();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: &devices,
         model,
         ctx: engine.ctx,
         chunk: m.chunk_limit(0),
