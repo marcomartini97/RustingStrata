@@ -178,7 +178,10 @@ impl Gguf {
     }
 
     /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
-    pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
+    pub fn open_with_ple(path: &Path, mut moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
+        // Decided once for the whole model, before any shard is read: a shard that fits on its own does not mean the
+        // model does, and anonymous memory can only be swapped out, where the page cache would simply be reclaimed.
+        if moe.arena { moe.arena = Self::model_fits_arena(path); }
         let mut g = Self::open_one(path, 0, true, moe)?;
         let mut ple = ple;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -415,6 +418,19 @@ impl Gguf {
 
     /// The first shard of a model, opened for its metadata and tensor list only: the file is not read into the page
     /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
+    /// Whether every shard of a split model (`path` its first shard, `*-00001-of-NNNNN.gguf`) fits in anonymous memory
+    /// together (`arena_wanted`), less a file holding only the n-gram table, which is read a few rows at a time and
+    /// stays mapped. A single file is checked when it opens. True when the files cannot be read: opening them reports it.
+    fn model_fits_arena(path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return true };
+        let Some((stem, n)) = name.strip_suffix(".gguf").and_then(|s| s.rsplit_once("-of-"))
+            .and_then(|(a, n)| Some((a.strip_suffix("-00001")?, n.parse::<usize>().ok()?))).filter(|&(_, n)| n > 1) else { return true };
+        let bytes: u64 = (1..=n).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{n:05}.gguf")))
+            .filter_map(|p| Self::head(&p).ok().filter(|h| !Self::is_ple_only(&h.tensors))
+                .and_then(|_| std::fs::metadata(&p).ok()).map(|m| m.len())).sum();
+        arena_fits(bytes as usize, "the model")
+    }
+
     pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
     /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
@@ -1034,14 +1050,23 @@ pub fn convert_safetensors_dflash_to_gguf(
 
 /// Whether the file fits in anonymous memory with 6 GiB to spare. Anonymous memory can be pinned for the GPU, which then reads some missed
 /// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
-fn arena_wanted(len: usize) -> bool {
+fn arena_wanted(len: usize) -> bool { arena_fits(len, "this file") }
+
+/// Whether `len` bytes (`what`) fit in available RAM with `ARENA_SPARE` left over; says so when they do not.
+fn arena_fits(len: usize, what: &str) -> bool {
     let free = crate::memory::available_ram().unwrap_or(0) as usize;
-    if free < len + (6 << 30) {
-        crate::say!("arena: {} MB do not fit in the {} MB of free RAM with 6 GB to spare: the file stays mapped", len >> 20, free >> 20);
-        return false;
+    let fits = arena_fits_in(len, free);
+    if !fits {
+        crate::say!("arena: {what} ({} MB) does not fit in the {} MB of free RAM with {} GB to spare: the files stay mapped",
+            len >> 20, free >> 20, ARENA_SPARE >> 30);
     }
-    true
+    fits
 }
+
+/// RAM the arena leaves to the page cache, the engine's own buffers and the other programs.
+const ARENA_SPARE: usize = 6 << 30;
+
+fn arena_fits_in(len: usize, free: usize) -> bool { len.checked_add(ARENA_SPARE).is_some_and(|n| n <= free) }
 
 /// Free RAM headroom kept when `STRATA_PRELOAD_PLE=1` warms a separate PLE shard into the evictable page cache.
 const PLE_PRELOAD_MARGIN: u64 = 4 << 30;
@@ -1197,6 +1222,17 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The arena takes a model only with `ARENA_SPARE` of RAM left beside it (whole model, not one shard).
+    #[test]
+    fn arena_leaves_its_spare() {
+        let g = 1usize << 30;
+        assert!(arena_fits_in(10 * g, 16 * g));
+        assert!(!arena_fits_in(10 * g + 1, 16 * g));
+        // DeepSeek-V4.1-Flash-1214 IQ2_XXS: 139 GB besides the n-gram table, 56 GB available.
+        assert!(!arena_fits_in(139 * g, 56 * g));
+        assert!(!arena_fits_in(usize::MAX, usize::MAX));
+    }
 
     #[test]
     fn minicpm5_rejects_incompatible_gate_router_and_bias_at_load() {
