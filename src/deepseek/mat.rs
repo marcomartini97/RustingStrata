@@ -386,6 +386,13 @@ pub(crate) mod dev {
         if scr.len() < n { *scr = p.be.alloc(n).ok()?; }
         Some((scr.clone(), offs))
     }
+    /// A width not divisible by 64 cannot use the tiled CUDA/HIP GEMM.
+    /// Batch it through GEMVN instead of falling back to one host trip per row.
+    fn project(be: &dyn Backend, m: &GpuTensor, n: usize, src: u64, xs: usize, dst: u64, ys: usize) -> anyhow::Result<()> {
+        if n == 1 { be.gemv(m, src, dst) }
+        else if n <= 4 || (m.cols % 64 != 0 && matches!(be.name(), "cuda" | "hip")) { be.gemvn(m, src, xs, dst, ys, n) }
+        else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
+    }
     impl Dev {
         fn reclaim(&mut self) {
             let n = self.freed.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -845,18 +852,14 @@ pub(crate) mod dev {
             // Reuse the scratch pair when the chunk fits; otherwise allocate a GEMM-sized pair for this call.
             let y = if n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 {
                 p.be.put(&flat, &p.x, 0).ok()?;
-                if n <= 4 {
-                    p.be.gemvn(w, p.x.addr(), m.cols, p.y.addr(), m.rows, n).ok()?;
-                } else {
-                    p.be.gemm_dense(w, n, p.x.addr(), m.cols, p.y.addr(), m.rows, 0).ok()?;
-                }
+                project(&*p.be, w, n, p.x.addr(), m.cols, p.y.addr(), m.rows).ok()?;
                 trip();
                 p.be.get(&p.y, 0, n * m.rows).ok()?
             } else {
                 let xb = p.be.zeros::<f32>(n * m.cols).ok()?;
                 let yb = p.be.zeros::<f32>(n * m.rows).ok()?;
                 p.be.put(&flat, &xb, 0).ok()?;
-                p.be.gemm_dense(w, n, xb.addr(), m.cols, yb.addr(), m.rows, 0).ok()?;
+                project(&*p.be, w, n, xb.addr(), m.cols, yb.addr(), m.rows).ok()?;
                 trip();
                 p.be.get(&yb, 0, n * m.rows).ok()?
             };
@@ -1148,12 +1151,8 @@ pub(crate) mod dev {
             for start in (0..nt).step_by(tile) {
                 let n = tile.min(nt - start);
                 let a = |i: usize, stride: usize| b.addr() + (o[i] + 4 * start * stride) as u64;
-                let project = |m: &GpuTensor, src, xs, dst, ys| {
-                    if n == 1 { be.gemv(m, src, dst) }
-                    else if n <= 4 || m.cols % 64 != 0 { be.gemvn(m, src, xs, dst, ys, n) }
-                    else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
-                };
-                project(&ts[0], a(0, wq_b.cols), wq_b.cols, x, nh * hd).ok()?;
+                let run = |m: &GpuTensor, src, xs, dst, ys| project(&**be, m, n, src, xs, dst, ys);
+                run(&ts[0], a(0, wq_b.cols), wq_b.cols, x, nh * hd).ok()?;
                 be.ds_rope(x, hd, y, w, n * nh, nh, hd, w, n_rot, a(3, n_rot), false, scale, vd).ok()?;
                 let nmax = *cnt[start..start + n].iter().max()? as usize;
                 be.mla_attn(y, kaddr, a(1, ns), a(2, 1), x, n, nh, w, vd, ns, nmax, 0, 0, 1.0).ok()?;
@@ -1161,9 +1160,9 @@ pub(crate) mod dev {
                 // Each group reads its slice of heads and writes its slice of
                 // the row consumed by wo_b. No host or device transpose.
                 for g in 0..og {
-                    project(&ts[1 + g], y + (4 * g * gsz) as u64, nh * hd, x + (4 * g * r) as u64, og * r).ok()?;
+                    run(&ts[1 + g], y + (4 * g * gsz) as u64, nh * hd, x + (4 * g * r) as u64, og * r).ok()?;
                 }
-                project(&ts[1 + og], x, og * r, a(4, wo_b.rows), wo_b.rows).ok()?;
+                run(&ts[1 + og], x, og * r, a(4, wo_b.rows), wo_b.rows).ok()?;
             }
             trip();
             be.get(&b, o[4] / 4, nt * wo_b.rows).ok()
@@ -1363,19 +1362,30 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[2] / 4, nt * nk).ok()
         }
-        /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
-        /// One upload and one readback for all jobs. None when the batch does not fit the scratch buffers.
-        /// ponytail: None too when the weights are on different GPUs; batch per GPU if a multi-GPU prompt waits here.
+        /// One upload and readback for several matrices on consecutive inputs.
         pub fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Option<Vec<f32>> {
+            let mut at = 0;
+            let jobs = jobs.iter().map(|&(m, n)| {
+                let start = at;
+                at += n * m.cols;
+                (m, n, start)
+            }).collect::<Vec<_>>();
+            if at != x.len() { return None; }
+            self.rows_at(&jobs, x)
+        }
+
+        /// Like rows_many with explicit input offsets. Several matrices may
+        /// read the same normalized activations from a single upload.
+        pub fn rows_at(&self, jobs: &[(Mat, usize, usize)], x: &[f32]) -> Option<Vec<f32>> {
             let d = self.part_of(&jobs.first()?.0)?;
-            if jobs.iter().any(|j| self.part_of(&j.0) != Some(d)) { return None; }
             let p = &self.parts[d];
-            let (nx, ny): (usize, usize) = jobs.iter().fold((0, 0), |a, (m, n)| (a.0 + n * m.cols, a.1 + n * m.rows));
-            if nx != x.len() || nx > p.x.len() / 4 || ny > p.y.len() / 4 { return None; }
+            if jobs.iter().any(|(m, n, offset)| self.part_of(m) != Some(d) || offset + n * m.cols > x.len()) { return None; }
+            let ny = jobs.iter().map(|(m, n, _)| n * m.rows).sum::<usize>();
+            if x.len() > p.x.len() / 4 || ny > p.y.len() / 4 { return None; }
             p.be.put(x, &p.x, 0).ok()?;
             let mut owned = vec![];
-            let (mut xo, mut yo) = (0, 0);
-            for (m, n) in jobs {
+            let mut yo = 0;
+            for &(m, n, xo) in jobs {
                 let w = match m.gpu? {
                     STAGED => {
                         let b = p.be.alloc(m.data.len()).ok()?;
@@ -1386,12 +1396,7 @@ pub(crate) mod dev {
                     t => self.tensor(t),
                 };
                 let (xa, ya) = (p.x.addr() + 4 * xo as u64, p.y.addr() + 4 * yo as u64);
-                if *n <= 4 {
-                    p.be.gemvn(w, xa, m.cols, ya, m.rows, *n).ok()?;
-                } else {
-                    p.be.gemm_dense(w, *n, xa, m.cols, ya, m.rows, 0).ok()?;
-                }
-                xo += n * m.cols;
+                project(&*p.be, w, n, xa, m.cols, ya, m.rows).ok()?;
                 yo += n * m.rows;
             }
             trip();

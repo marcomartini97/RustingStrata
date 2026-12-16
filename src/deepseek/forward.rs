@@ -346,30 +346,52 @@ impl<'a> DsModel<'a> {
         }
     }
 
-    /// The hyper-connection coefficients of each stream set in `xs`, and the matrices `extra` on the rows `nrms`
-    /// ([matrix][token][rows], as `rows`). The rows do not depend on the coefficients, so a decode step runs both in
-    /// one GPU round trip.
+    /// The mix reads the four streams, while the projections all read the
+    /// same normalized collapse. Pack both inputs once and batch the jobs.
     fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> (Vec<Hc>, Vec<Vec<f32>>) {
-        let (mixes, ys) = if xs.len() == 1 {
-            // Fixed input stride per projection. Normalize directly into
-            // the upload buffer so no copy of the four streams is needed.
-            let w = xs[0].len();
-            let mut x = vec![0.0; w * (1 + extra.len())];
-            rms_norm(&xs[0], self.cfg.eps, &mut x[..w]);
-            for row in x[w..].chunks_exact_mut(w) {
-                row[..nrms[0].len()].copy_from_slice(&nrms[0]);
+        use super::mat::dev;
+        use rayon::prelude::*;
+        let (nt, sw, n) = (xs.len(), h.f.cols, self.cfg.n_embd);
+        let mats = std::iter::once(h.f).chain(extra.iter().copied()).collect::<Vec<_>>();
+        let mut ys = mats.iter().map(|m| Vec::with_capacity(nt * m.rows)).collect::<Vec<_>>();
+        let gpu = mats.iter().all(|m| m.gpu.is_some()).then(dev::get).flatten();
+        let stride = (sw + n).max(mats.iter().map(|m| m.rows).sum());
+        let cap = (dev::SCRATCH / stride).max(1);
+        let tile = if nt > cap && cap >= 32 { cap / 32 * 32 } else { nt.min(cap) };
+        let mut x = Vec::with_capacity(tile * (sw + n));
+        for (streams, normalized) in xs.chunks(tile).zip(nrms.chunks(tile)) {
+            let count = streams.len();
+            x.clear();
+            x.resize(count * sw, 0.0);
+            let eps = self.cfg.eps;
+            if count * sw >= 65536 {
+                x.par_chunks_exact_mut(sw).zip(streams).for_each(|(o, stream)| rms_norm(stream, eps, o));
+            } else {
+                for (o, stream) in x.chunks_exact_mut(sw).zip(streams) { rms_norm(stream, eps, o); }
             }
-            let ms: Vec<Mat<'a>> = std::iter::once(h.f).chain(extra.iter().copied()).collect();
-            let y = matvec_many(&ms, &x, w);
-            let mut at = 0;
-            let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
-            (ys.remove(0), ys)
-        } else {
-            let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
-            let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
-            (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
-        };
-        (mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys)
+            if let Some(dev) = gpu {
+                for row in normalized { x.extend_from_slice(row); }
+                let jobs = mats.iter().enumerate().map(|(i, &m)| (m, count, if i == 0 { 0 } else { sw * count })).collect::<Vec<_>>();
+                let projected = dev.lock().unwrap().rows_at(&jobs, &x);
+                if let Some(y) = projected {
+                    let mut at = 0;
+                    for (dst, m) in ys.iter_mut().zip(&mats) {
+                        dst.extend_from_slice(&y[at..at + count * m.rows]);
+                        at += count * m.rows;
+                    }
+                    continue;
+                }
+            }
+            ys[0].extend(matvec_rows(&h.f, &x[..sw * count].chunks_exact(sw).collect::<Vec<_>>()));
+            let shared = normalized.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            for (dst, m) in ys[1..].iter_mut().zip(extra) { dst.extend(matvec_rows(m, &shared)); }
+        }
+        let mixes = ys.remove(0);
+        let (eps, iters) = (self.cfg.hc_eps, self.cfg.hc_iters);
+        let coefficients = |m: &[f32]| hc_coeffs(m, &h.scale, &h.base, eps, iters);
+        let mix = if nt >= 32 { mixes.par_chunks_exact(24).map(coefficients).collect() }
+            else { mixes.chunks_exact(24).map(coefficients).collect() };
+        (mix, ys)
     }
 
     /// The matrices that read attention's normed row: wq_a, wkv and the compressor's kv and gate.
