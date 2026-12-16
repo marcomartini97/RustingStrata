@@ -366,6 +366,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
     sparse_attention(&dir.join("sparse.gguf"));
     compressed_scores();
+    turbo_cache(&dir.join("turbo.gguf"));
     many_experts(&dir.join("experts.gguf"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -581,6 +582,105 @@ fn resume_matches_fresh(m: &mut DsModel, tol: f32) {
     // Another prompt: nothing to resume from.
     assert_eq!(m.resume(&[1, 2]), (0, None));
     assert!(m.toks.is_empty());
+}
+
+/// A short window plus sparse selection exercises ring wrap, compressed
+/// rows, per-device sharing and mark/restore using actual packed KV bytes.
+fn turbo_cache(path: &std::path::Path) {
+    build(path, false, Layout::Bench);
+    let g = Gguf::open(path).unwrap();
+    let model = || {
+        let mut m = DsModel::new(&g).unwrap();
+        m.cfg.window = 4;
+        m.cfg.idx_top_k = 3;
+        m.cfg.cand_block = 2;
+        m.cfg.cand_top_blocks = 3;
+        m.chunk = Some(5);
+        m
+    };
+    let step = |model: &mut DsModel| PROMPT.iter().map(|&t| model.step(t)).collect::<Vec<_>>();
+    mat::dev_free();
+    let plain = step(&mut model());
+    set("STRATA_KV_K", Some("turbo4"));
+    set("STRATA_KV_V", Some("turbo4"));
+    let mut cpu = model();
+    assert_eq!((cpu.kv_format(), cpu.kv_row_bytes()), ("turbo4", 66));
+    let packed = step(&mut cpu);
+    let delta = rel_l2(&packed, &plain);
+    eprintln!("Turbo4 vs f32 relative L2 {delta:.3e}");
+    // Routing in a random MoE is discontinuous. Check that the packed path
+    // actually changed logits, then test its numerical accuracy directly.
+    assert!(delta.is_finite() && delta > 1e-4);
+    drop(cpu);
+    mat::dev_free();
+    for (name, gpu) in common::backends() {
+        if matches!(name, "cuda" | "hip") { turbo_gather(&*gpu); }
+    }
+    set("STRATA_DS_GPU", Some("1"));
+    set("STRATA_DS_DEVICES", Some("0,0"));
+    let mut m = model();
+    if mat::dev_info().is_some() {
+        assert_eq!((m.kv_format(), m.kv_row_bytes()), ("turbo4", 66));
+        let gpu = step(&mut m);
+        let err = rel_l2(&gpu, &packed);
+        eprintln!("Turbo4 GPU vs CPU relative L2 {err:.3e}");
+        assert!(err < 0.05);
+        m.reset();
+        let other = m.prefill(&PROMPT);
+        assert!(rel_l2(&[other], &packed[15..]) < 0.05);
+        resume_matches_fresh(&mut m, 0.05);
+    }
+    drop(m);
+    mat::dev_free();
+    for k in ["STRATA_KV_K", "STRATA_KV_V", "STRATA_DS_GPU", "STRATA_DS_DEVICES"] { set(k, None); }
+}
+
+/// Compare all coordinates of a reordered tile against the independent
+/// scalar TurboQuant decoder, including sink padding and zero groups.
+fn turbo_gather(g: &dyn rusting_strata::backend::Backend) {
+    use rusting_strata::kv_turbo::{dequantize4, rotate_inverse};
+    use half::f16;
+    for (vd, nh) in [(128, 4), (128, 64), (256, 64), (512, 64)] {
+        let stride = (vd / 128 * 33usize).max(nh);
+        let mut packed = vec![0_u16; 9 * stride];
+        let ids = [6u32, 1, 8, 3, 5, 0];
+        let mut want = vec![0.0; (vd + nh) * ids.len()];
+        for h in 0..nh {
+            let v = f16::from_f32(h as f32 * -0.75);
+            packed[6 * stride + h] = v.to_bits();
+            want[vd + h] = v.to_f32();
+        }
+        let mut seed = 41_u32;
+        for (i, &id) in ids.iter().enumerate().skip(1) {
+            let row = &mut packed[id as usize * stride..][..stride];
+            for group in 0..vd / 128 {
+                let mut codes = [0_u8; 64];
+                for b in &mut codes {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = (seed >> 24) as u8;
+                }
+                let scale = f16::from_f32((group + 1) as f32 * id as f32 / 4.0);
+                for (j, b) in codes.chunks_exact(2).enumerate() {
+                    row[group * 32 + j] = u16::from_le_bytes([b[0], b[1]]);
+                }
+                row[vd / 4 + group] = scale.to_bits();
+                let mut values = dequantize4(&codes, scale.to_f32());
+                rotate_inverse(&mut values);
+                want[i * (vd + nh) + group * 128..][..128].copy_from_slice(&values);
+            }
+        }
+        let src = g.alloc(packed.len() * 2).unwrap();
+        let indices = g.alloc(ids.len() * 4).unwrap();
+        let dst = g.alloc(want.len() * 2).unwrap();
+        g.put(&packed, &src, 0).unwrap();
+        g.put(&ids, &indices, 0).unwrap();
+        g.ds_turbo4_gather(src.addr(), indices.addr(), dst.addr(), ids.len(), vd, nh).unwrap();
+        let actual = g.get::<u16>(&dst, 0, want.len()).unwrap();
+        for (j, (&a, &b)) in actual.iter().zip(&want).enumerate() {
+            let x = f16::from_bits(a).to_f32();
+            assert!((x - b).abs() <= 0.0005 * b.abs() + 1e-6, "vd={vd} coord={j}: {x} vs {b}");
+        }
+    }
 }
 
 /// The real head layout. Ragged 64-query tiles where nt > nk must still

@@ -1,13 +1,66 @@
-//! Per-device f16 attention cache. The prefix contains a sink per layer
+//! Per-device f16 or Turbo4 attention cache. The prefix contains a sink per layer
 //! and a rolling raw window per local layer. Only compressed keys append.
 use super::*;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::ops::Range;
 
+/// DeepSeek shares keys and values. Rotate and quantize each 128-wide
+/// group once, before copying it to any reader. The same bytes back the
+/// CPU path, prompt checkpoints and the GPU cache.
+#[derive(Clone)]
+pub(super) enum Key {
+    Plain(Vec<f32>),
+    Turbo4(Box<[u16]>),
+}
+
+impl Key {
+    pub fn new(mut values: Vec<f32>, turbo4: bool) -> Self {
+        if !turbo4 { return Self::Plain(values); }
+        use crate::kv_turbo::{quantize4, rotate_forward};
+        let hd = values.len();
+        debug_assert_eq!(hd % 128, 0);
+        let mut row = vec![0u16; hd / 4 + hd / 128];
+        let (codes, norms) = row.split_at_mut(hd / 4);
+        for ((group, dst), scale) in values.chunks_exact_mut(128).zip(codes.chunks_exact_mut(32)).zip(norms) {
+            let group: &mut [f32; 128] = group.try_into().unwrap();
+            let norm = group.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm == 0.0 { continue; }
+            rotate_forward(group);
+            let (q, corrected) = quantize4(group, norm);
+            for (p, bytes) in dst.iter_mut().zip(q.chunks_exact(2)) {
+                *p = u16::from_le_bytes([bytes[0], bytes[1]]);
+            }
+            *scale = half::f16::from_f32(corrected).to_bits();
+        }
+        Self::Turbo4(row.into_boxed_slice())
+    }
+
+    pub fn unpack(&self) -> std::borrow::Cow<'_, [f32]> {
+        use crate::kv_turbo::{dequantize4, rotate_inverse};
+        let row = match self {
+            Self::Plain(values) => return std::borrow::Cow::Borrowed(values),
+            Self::Turbo4(row) => row,
+        };
+        let groups = row.len() / 33;
+        let (codes, norms) = row.split_at(32 * groups);
+        let mut out = Vec::with_capacity(groups * 128);
+        for (src, &scale) in codes.chunks_exact(32).zip(norms) {
+            let mut q = [0; 64];
+            for (bytes, &p) in q.chunks_exact_mut(2).zip(src) { bytes.copy_from_slice(&p.to_le_bytes()); }
+            let mut group = dequantize4(&q, half::f16::from_bits(scale).to_f32());
+            rotate_inverse(&mut group);
+            out.extend(group);
+        }
+        std::borrow::Cow::Owned(out)
+    }
+}
+
 pub(super) struct Gkv {
     rows: Vec<u16>,
     pub w: usize,
     pub vd: usize,
+    pub turbo4: bool,
+    stride: usize,
     sent: usize,
     ring: usize,
     base: Vec<usize>,
@@ -17,9 +70,9 @@ pub(super) struct Gkv {
 }
 
 impl Gkv {
-    pub fn new(reads: Vec<bool>, vd: usize, w: usize) -> Self {
+    pub fn new(reads: Vec<bool>, vd: usize, w: usize, turbo4: bool) -> Self {
         Self {
-            rows: vec![], w, vd, sent: 0, ring: 0, base: vec![0; reads.len()],
+            rows: vec![], w, vd, turbo4, stride: super::super::mat::key_words(w, vd, turbo4), sent: 0, ring: 0, base: vec![0; reads.len()],
             comp: vec![vec![]; reads.len()], reads,
         }
     }
@@ -34,18 +87,22 @@ impl Gkv {
     /// The boxed Gkv has a stable address for this slot's lifetime.
     fn key(&self) -> usize { self as *const Gkv as usize }
 
-    fn set(&mut self, row: usize, values: &[f32]) {
-        self.rows[row * self.w..][..values.len()].reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(values);
+    fn set(&mut self, row: usize, values: &Key) {
+        let dst = &mut self.rows[row * self.stride..][..self.stride];
+        match values {
+            Key::Plain(row) => dst[..row.len()].reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(row),
+            Key::Turbo4(row) => dst[..row.len()].copy_from_slice(row),
+        }
     }
 
-    pub fn append(&mut self, il: usize, values: &[f32]) {
-        let row = self.rows.len() / self.w;
-        self.rows.resize(self.rows.len() + self.w, 0);
+    pub fn append(&mut self, il: usize, values: &Key) {
+        let row = self.rows.len() / self.stride;
+        self.rows.resize(self.rows.len() + self.stride, 0);
         self.set(row, values);
         self.comp[il].push(row as u32);
     }
 
-    pub fn raw(&mut self, il: usize, pos: usize, values: &[f32]) {
+    pub fn raw(&mut self, il: usize, pos: usize, values: &Key) {
         self.set(self.base[il] + pos % self.ring, values);
     }
 
@@ -63,11 +120,11 @@ impl Gkv {
 
     pub fn view(&self, il: usize, start: usize, nt: usize) -> super::super::mat::KeyRows<'_> {
         super::super::mat::KeyRows {
-            key: self.key(), sent: self.sent, data: &self.rows, overwritten: self.ranges(il, start, nt),
+            key: self.key(), sent: self.sent, data: &self.rows, turbo4: self.turbo4, overwritten: self.ranges(il, start, nt),
         }
     }
 
-    pub fn uploaded(&mut self) { self.sent = self.rows.len() / self.w; }
+    pub fn uploaded(&mut self) { self.sent = self.rows.len() / self.stride; }
     pub fn invalidate(&mut self) { self.sent = 0; }
 
     /// A larger chunk needs more simultaneous raw keys. Grow only at a
@@ -83,11 +140,13 @@ impl Gkv {
                 next += self.ring;
             }
         }
-        self.rows.resize(next * self.w, 0);
+        self.rows.resize(next * self.stride, 0);
         for (il, l) in layers.iter().enumerate() {
             // Sink logits live in the padded dimensions. The corresponding
             // values are zero, so this row only changes the denominator.
-            self.rows[il * self.w + self.vd..(il + 1) * self.w]
+            // The gather kernel expands a packed sink into the padding.
+            let offset = il * self.stride + if self.turbo4 { 0 } else { self.vd };
+            self.rows[offset..offset + l.sinks.len()]
                 .reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(&l.sinks);
             let c = &cache[il];
             if card[il] == device {
@@ -108,7 +167,7 @@ pub(super) struct Snap {
 }
 
 struct SnapLayer {
-    raw: std::collections::VecDeque<Vec<f32>>,
+    raw: std::collections::VecDeque<Key>,
     comp: usize,
     pend_v: Vec<f32>,
     pend_s: Vec<f32>,
@@ -203,7 +262,7 @@ impl Drop for DsModel<'_> {
 
 #[test]
 fn raw_wrap_preserves_causal_windows_without_growing_history() {
-    let mut g = Gkv::new(vec![true], 4, 8);
+    let mut g = Gkv::new(vec![true], 4, 8, false);
     let window = 3;
     g.ring = window + 4;
     g.base[0] = 1;
@@ -211,8 +270,8 @@ fn raw_wrap_preserves_causal_windows_without_growing_history() {
     let mut p0 = 0;
     for nt in [2, 4, 4, 1, 3, 1, 1, 2, 4] {
         for p in p0..p0 + nt {
-            g.raw(0, p, &[p as f32; 4]);
-            if p % 2 == 1 { g.append(0, &[-(p as f32); 4]); }
+            g.raw(0, p, &Key::Plain(vec![p as f32; 4]));
+            if p % 2 == 1 { g.append(0, &Key::Plain(vec![-(p as f32); 4])); }
         }
         let dirty = g.view(0, p0, nt).overwritten;
         assert_eq!(dirty.iter().map(Range::len).sum::<usize>(), nt);
@@ -228,4 +287,24 @@ fn raw_wrap_preserves_causal_windows_without_growing_history() {
     for (i, &id) in g.comp[0].iter().enumerate() {
         assert_eq!(half::f16::from_bits(g.rows[id as usize * g.w]).to_f32(), -((2 * i + 1) as f32));
     }
+}
+
+#[test]
+fn turbo4_preserves_group_norms_and_zero_groups() {
+    let v = (0..512).map(|i| if i < 128 { 0.0 } else { (i as f32 * 0.13).sin() * (i / 128) as f32 }).collect::<Vec<_>>();
+    let row = Key::new(v.clone(), true);
+    let Key::Turbo4(ref packed) = row else { unreachable!() };
+    assert_eq!(packed.len() * 2, 264);
+    let decoded = row.unpack();
+    assert!(decoded[..128].iter().all(|&x| x == 0.0));
+    let norm = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>().sqrt();
+    for (x, y) in v[128..].chunks_exact(128).zip(decoded[128..].chunks_exact(128)) {
+        assert!((norm(y) / norm(x) - 1.0).abs() < 0.001);
+        let err = x.iter().zip(y).map(|(&a, &b)| (a - b).powi(2)).sum::<f32>().sqrt();
+        assert!(err < 0.15 * norm(x));
+    }
+    let mut gpu = Gkv::new(vec![true], 512, 576, true);
+    gpu.append(0, &row);
+    assert_eq!(&gpu.rows[..], &packed[..]);
+    assert_eq!(gpu.rows.len() * 2, 264);
 }

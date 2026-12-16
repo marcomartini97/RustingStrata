@@ -55,8 +55,8 @@ struct Layer<'a> {
 
 #[derive(Default)]
 struct Cache {
-    raw: std::collections::VecDeque<Vec<f32>>,
-    comp: Vec<Vec<f32>>,
+    raw: std::collections::VecDeque<kv::Key>,
+    comp: Vec<kv::Key>,
     pend_v: Vec<f32>,
     pend_s: Vec<f32>,
     index: index::Index,
@@ -122,6 +122,7 @@ pub const IMAGE: u32 = u32::MAX;
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
     pub chunk: Option<usize>,
+    turbo4: bool,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
@@ -152,6 +153,12 @@ fn act(gate: f32, up: f32, limit: f32) -> f32 {
 impl<'a> DsModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = DsConfig::from_gguf(g)?;
+        let mode = crate::cuda::kv_mode();
+        let turbo4 = mode == 4;
+        anyhow::ensure!(!turbo4 || cfg.head_dim % 128 == 0, "DeepSeek Turbo4 requires head_dim divisible by 128");
+        if !matches!(mode, 0 | 4) {
+            crate::say!("DeepSeek has a shared key/value row. Only f16 and turbo4 are supported, using the default cache.");
+        }
         let rope_for = |k: AttnKind| match k {
             AttnKind::Window => Rope::new(cfg.rope_base, 1.0, 0.0, cfg.n_rot, 0, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
             _ => Rope::new(cfg.compress_rope_base, 1.0 / cfg.yarn_factor, 1.0, cfg.n_rot, cfg.yarn_orig_ctx as u32, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
@@ -203,11 +210,11 @@ impl<'a> DsModel<'a> {
         let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
         let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
-            .map(|d| Box::new(Gkv::new(readers(&card, &cfg.kv_src, d), vd, vd + cfg.n_head))).collect();
+            .map(|d| Box::new(Gkv::new(readers(&card, &cfg.kv_src, d), vd, vd + cfg.n_head, turbo4))).collect();
         let m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-            chunk: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
+            chunk: None, turbo4, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
@@ -216,6 +223,9 @@ impl<'a> DsModel<'a> {
             (l.gexps.data.as_ptr() as usize, l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len(), local)
         }).collect();
         super::mat::plan_deepseek(&groups);
+        if turbo4 {
+            crate::say!("DeepSeek KV: turbo4, {} bytes per shared key/value row", m.kv_row_bytes());
+        }
         Ok(m)
     }
 
@@ -224,13 +234,24 @@ impl<'a> DsModel<'a> {
     pub fn new_slot(&self) -> Self {
         let n = self.cfg.n_layer;
         Self {
-            cfg: self.cfg.clone(), chunk: self.chunk, tok_embd: self.tok_embd,
+            cfg: self.cfg.clone(), chunk: self.chunk, turbo4: self.turbo4, tok_embd: self.tok_embd,
             out_norm: self.out_norm.clone(), out_w: self.out_w, engram_tab: self.engram_tab,
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
             trace: self.trace, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
-            gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w))).collect(),
+            gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
+    }
+
+    /// Actual attention cache format, independent of the requested device.
+    pub fn kv_format(&self) -> &'static str {
+        if self.turbo4 { "turbo4" } else if self.gkv.is_empty() { "f32" } else { "f16" }
+    }
+
+    pub fn kv_row_bytes(&self) -> usize {
+        if self.gkv.is_empty() && !self.turbo4 { return 4 * self.cfg.head_dim; }
+        let vd = self.cfg.head_dim.next_multiple_of(64);
+        2 * super::mat::key_words(vd + self.cfg.n_head, vd, self.turbo4)
     }
 
     /// The GPU of each layer's attention (its key rows live there).
@@ -395,12 +416,14 @@ impl<'a> DsModel<'a> {
                     } else {
                         l.rope.apply(&mut row, g * ratio, false);
                     }
+                    let row = kv::Key::new(row, self.turbo4);
                     for g in &mut self.gkv {
                         if g.reads[il] { g.append(il, &row); }
                     }
                     self.cache[il].comp.push(row);
                 }
             }
+            let kv = kv::Key::new(kv, self.turbo4);
             if let Some(g) = self.gkv.get_mut(self.card[il]) { g.raw(il, p0 + t, &kv); }
             self.cache[il].raw.push_back(kv);
         }
@@ -428,24 +451,46 @@ impl<'a> DsModel<'a> {
                 o.copy_from_slice(&y[i * (y.len() / (nt * nh))..][..hd]);
                 l.rope.apply_row(o, cs(i / nh), true);
             });
-        } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
-            let (t, h) = (i / nh, i % nh);
-            let pos = p0 + t;
-            let range = raw_range(p0, pos, cfg.window);
-            let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
-            let ids = selection.and_then(|ix| ix.selected(t));
-            let n = ids.map_or(ncomp, <[u32]>::len);
-            let keys = raw.range(range).chain((0..n).map(|j| &comp[ids.map_or(j, |v| v[j] as usize)]));
-            let qh = &q[i * hd..(i + 1) * hd];
-            let mut sc: Vec<f32> = keys.clone().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
-            let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
-            let mut z = (l.sinks[h] - mx).exp();
-            for s in sc.iter_mut() { *s = (*s - mx).exp(); z += *s; }
-            for (s, k) in sc.iter().zip(keys) {
-                for j in 0..hd { o[j] += s / z * k[j]; }
+        } else {
+            // Unpack a row once for all heads and queries. After sparse selection
+            // there is no need to expand the entire compressed history.
+            let raw = raw.iter().map(kv::Key::unpack).collect::<Vec<_>>();
+            let mut unpacked = std::collections::HashMap::new();
+            if self.turbo4 && ratio != 0 {
+                for t in 0..nt {
+                    let mut add = |j: usize| { unpacked.entry(j).or_insert_with(|| comp[j].unpack()); };
+                    if let Some(ids) = selection.and_then(|ix| ix.selected(t)) {
+                        for &j in ids { add(j as usize); }
+                    } else {
+                        for j in 0..(p0 + t + 1) / ratio { add(j); }
+                    }
+                }
             }
-            l.rope.apply_row(o, cs(t), true);
-        }); }
+            out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
+                let (t, h) = (i / nh, i % nh);
+                let pos = p0 + t;
+                let range = raw_range(p0, pos, cfg.window);
+                let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
+                let ids = selection.and_then(|ix| ix.selected(t));
+                let n = ids.map_or(ncomp, <[u32]>::len);
+                let keys = raw[range].iter().map(|k| k.as_ref()).chain((0..n).map(|j| {
+                    let j = ids.map_or(j, |v| v[j] as usize);
+                    match &comp[j] {
+                        kv::Key::Plain(key) => key.as_slice(),
+                        kv::Key::Turbo4(_) => unpacked[&j].as_ref(),
+                    }
+                }));
+                let qh = &q[i * hd..(i + 1) * hd];
+                let mut sc: Vec<f32> = keys.clone().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+                let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
+                let mut z = (l.sinks[h] - mx).exp();
+                for s in sc.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                for (s, k) in sc.iter().zip(keys) {
+                    for j in 0..hd { o[j] += s / z * k[j]; }
+                }
+                l.rope.apply_row(o, cs(t), true);
+            });
+        }
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
         let gsz = nh * hd / og;

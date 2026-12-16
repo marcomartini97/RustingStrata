@@ -500,6 +500,11 @@ pub trait Backend: Send {
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
+    /// Expand the distinct packed MLA rows used by this layer into a temporary f16 tile.
+    /// The first index denotes the sink vector. Each later index selects one Turbo4 row.
+    fn ds_turbo4_gather(&self, _cache: u64, _ids: u64, _out: u64, _n: usize, _vd: usize, _nh: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: DeepSeek Turbo4 gather not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (one `n_rot` row per token; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).

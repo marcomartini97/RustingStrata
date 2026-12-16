@@ -5118,6 +5118,30 @@ template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, i
     }
 }
 #endif
+// DeepSeek has *one* shared vector for the key and value, plus a separate
+// sink logit per head. Unpack only the union of the selected rows, once
+// for all heads and queries. One warp reconstructs one 128-wide WHT group.
+extern "C" __global__ void ds_turbo4_gather(const u16* cache, const u32* ids, u16* out, int n, int vd, int nh) {
+#if K_MODE == 4 && V_MODE == 4
+    int i = blockIdx.x * blockDim.x + threadIdx.x, cols = vd / 4;
+    int r = i / cols, c = i % cols;
+    if (r >= n) return;
+    const u16* row = cache + (size_t)ids[r] * max(cols + vd / 128, nh);
+    u16* dst = out + (size_t)r * (vd + nh);
+    // Only the sink has nonzero padding and its actual key/value is zero.
+    for (int h = c; h < nh; h += cols) dst[vd + h] = r ? 0 : row[h];
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (r) {
+        u32 q = row[c];
+        float norm = h2f(row[cols + (c >> 5)]);
+        v = make_float4(TQ_C4[q & 15] * norm, TQ_C4[(q >> 4) & 15] * norm,
+                        TQ_C4[(q >> 8) & 15] * norm, TQ_C4[q >> 12] * norm);
+        tq_wht4(v, c & 31, true);
+    }
+    dst[4 * c] = f2h(v.x); dst[4 * c + 1] = f2h(v.y);
+    dst[4 * c + 2] = f2h(v.z); dst[4 * c + 3] = f2h(v.w);
+#endif
+}
 #if !STRATA_HIP
 __device__ __forceinline__ float warp_min(float v) {
     for (int o = 16; o > 0; o >>= 1) v = fminf(v, __shfl_xor_sync(0xffffffff, v, o));

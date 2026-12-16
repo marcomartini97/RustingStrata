@@ -4,19 +4,33 @@ use crate::quant::{GgmlType, dequant_row};
 use rayon::prelude::*;
 use std::sync::{LazyLock, Mutex};
 
-/// A cached, append-only set of f16 key rows. A sliding window may
+/// A cached, append-only set of f16 or Turbo4 key rows. A sliding window may
 /// overwrite up to two contiguous runs in the already uploaded prefix.
 pub(crate) struct KeyRows<'a> {
     pub key: usize,
     pub sent: usize,
     pub data: &'a [u16],
+    pub turbo4: bool,
     pub overwritten: [std::ops::Range<usize>; 2],
 }
 
 impl<'a> KeyRows<'a> {
     fn append(key: usize, sent: usize, data: &'a [u16]) -> Self {
-        Self { key, sent, data, overwritten: [0..0, 0..0] }
+        Self { key, sent, data, turbo4: false, overwritten: [0..0, 0..0] }
     }
+
+    fn logical_len(&self, w: usize, vd: usize) -> Option<usize> {
+        if w < vd || (self.turbo4 && !vd.is_multiple_of(128)) { return None; }
+        let stride = key_words(w, vd, self.turbo4);
+        if stride == 0 || !self.data.len().is_multiple_of(stride) { return None; }
+        (self.data.len() / stride).checked_mul(w)
+    }
+}
+
+/// Stored u16 words per latent vector. Turbo4 needs 32 words of codes and
+/// one corrected norm per group. A separate sink row holds one f16 per head.
+pub(super) fn key_words(w: usize, vd: usize, turbo4: bool) -> usize {
+    if turbo4 { (vd / 128 * 33).max(w - vd) } else { w }
 }
 
 /// Optional GPU offload of the non-expert matvecs (STRATA_DS_GPU=1). Weights stay resident in VRAM; the activation is
@@ -27,6 +41,7 @@ pub(crate) mod dev {
     mod dispatch;
     pub(crate) use dispatch::run_cards;
     mod experts;
+    mod packed;
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -1123,13 +1138,11 @@ pub(crate) mod dev {
         }
         /// `mla_attn` on GPU `d`, its key rows kept there.
         pub fn mla_attn_on(&mut self, d: usize, keys: KeyRows<'_>, q: &[f32], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-            let kaddr = self.key_rows(d, keys, hd)?;
-            let be = &self.parts[d].be;
             let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));
-            let (b, o) = sections(&self.parts[d], &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
+            let (b, o, kaddr) = self.attn_buffers(d, keys, hd, vd, idx, cnt,
+                [4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
+            let be = &self.parts[d].be;
             be.put(q, &b, 0).ok()?;
-            if !idx.is_empty() { be.put(idx, &b, o[1] / 4).ok()?; }
-            be.put(cnt, &b, o[2] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
             be.mla_attn(a(0), kaddr, if idx.is_empty() { 0 } else { a(1) }, a(2), a(3), nt, nh, hd, vd, sel.map_or(0, |s| s.1), *cnt.iter().max()? as usize, 0, 0, 1.0).ok()?;
             trip();
@@ -1145,7 +1158,8 @@ pub(crate) mod dev {
             let (nt, og, hd) = (cnt.len(), wo_a.len(), wq_b.rows / nh);
             let (ns, n_rot) = (idx.len() / nt, cs.len() / nt);
             let (gsz, r) = (nh * hd / og, wo_a.first()?.rows);
-            let kaddr = self.key_rows(d, keys, w)?;
+            let (b, o, kaddr) = self.attn_buffers(d, keys, w, vd, idx, cnt,
+                [4 * qr.len(), 4 * idx.len(), 4 * nt, 4 * cs.len(), 4 * nt * wo_b.rows])?;
             let p = &self.parts[d];
             let (_owned, ts) = self.tensors(p, &[&[*wq_b], wo_a, &[*wo_b]])?;
             let be = &p.be;
@@ -1153,10 +1167,7 @@ pub(crate) mod dev {
             let cap = (p.x.len() / (4 * (nh * vd).max(og * r))).min(p.y.len() / (4 * nh * w));
             if cap == 0 { return None; }
             let tile = if nt > cap && cap >= 32 { cap / 32 * 32 } else { cap };
-            let (b, o) = sections(p, &[4 * qr.len(), 4 * idx.len(), 4 * nt, 4 * cs.len(), 4 * nt * wo_b.rows])?;
             be.put(qr, &b, 0).ok()?;
-            be.put(idx, &b, o[1] / 4).ok()?;
-            be.put(cnt, &b, o[2] / 4).ok()?;
             if !cs.is_empty() { be.put(cs, &b, o[3] / 4).ok()?; }
             for start in (0..nt).step_by(tile) {
                 let n = tile.min(nt - start);
@@ -1228,9 +1239,6 @@ pub(crate) mod dev {
         /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
         fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
             self.sync_rows(d, key, new, data, rb, &[])
-        }
-        fn key_rows(&mut self, d: usize, keys: KeyRows<'_>, w: usize) -> Option<u64> {
-            self.sync_rows(d, keys.key, keys.sent, bytes_of(keys.data), 2 * w, &keys.overwritten)
         }
         fn sync_rows(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize, dirty: &[std::ops::Range<usize>]) -> Option<u64> {
             let n = data.len() / rb;
@@ -1758,7 +1766,7 @@ pub(crate) fn ds_attn_chunk_on(d: usize, keys: KeyRows<'_>, idx: &[u32], cnt: &[
     let nt = cnt.len();
     if nt == 0 || cs.len() % nt != 0 || qr.len() % nt != 0 || idx.len() % nt != 0 ||
         cnt.iter().any(|&v| v < 1 || v as usize > idx.len() / nt) ||
-        !chain_ok(nh, hd, w, vd, cs.len() / nt, qr.len() / nt, sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), keys.data.len(), idx) { return None; }
+        !chain_ok(nh, hd, w, vd, cs.len() / nt, qr.len() / nt, sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), keys.logical_len(w, vd)?, idx) { return None; }
     dev::get()?.lock().unwrap().ds_attn_on(d, keys, idx, cnt, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale)
 }
 /// Whether the shapes of `ds_attn_on` are ones its kernels index safely: (rows, cols) of wq_b, each wo_a group and
