@@ -895,46 +895,59 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
     }
 }
 
-/// Counts a newly mapped model file and, when `read` is set and the files fit in RAM (`fits_ram`), warms it into
-/// the page cache in the background without starving foreground NVMe reads (Linux uses bounded synchronous `read_at`
-/// instead of `N_cpu` async `MADV_WILLNEED` threads; other platforms fall back to `will_need`).
-pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<PreloadHandle> {
+/// Register mappings before deciding whether to read them. In particular,
+/// none of a split model's shards may start warming a partial working set.
+pub(crate) fn register_mapping(len: usize) {
+    #[cfg(target_os = "linux")]
+    let _ = initial_preload_affinity();
+    #[cfg(test)]
+    THREAD_PRELOAD.with(|c| {
+        let (total, reads, starts) = c.get();
+        c.set((total + 1, reads, starts));
+    });
+    MAPPED.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Schedule a read of an already counted mapping. The complete model's
+/// non-table footprint is now visible to `fits_ram` on all platforms.
+pub(crate) fn warm_file(b: &[u8], path: &std::path::Path) -> Option<PreloadHandle> {
     #[cfg(target_os = "linux")]
     {
-        // Snapshot the unpinned affinity mask before `--pin` later restricts the main thread to Core 0.
-        let _ = initial_preload_affinity();
         #[cfg(test)]
         THREAD_PRELOAD.with(|c| {
             let (total, reads, starts) = c.get();
-            c.set((total + 1, reads + usize::from(read), starts));
+            c.set((total, reads + 1, starts));
         });
-        MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if read && fits_ram() {
-            return spawn_file_preload(path.to_path_buf(), b.len(), None);
-        }
-        None
+        spawn_file_preload(path.to_path_buf(), b.len(), None)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-        preload(b, read);
+        warm_mapping(b);
         None
     }
 }
 
-/// Counts a newly mapped model file; with `read`, when the files fit in RAM (`fits_ram`), a background thread starts
-/// reading it into the page cache, so experts that run on the CPU do not wait for the drive on their first use
-/// (issue #49).
+/// Register and optionally warm a single standalone model file.
+pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<PreloadHandle> {
+    register_mapping(b.len());
+    if read { warm_file(b, path) } else { None }
+}
+
 pub fn preload(b: &[u8], read: bool) {
+    register_mapping(b.len());
+    if read { warm_mapping(b); }
+}
+
+fn warm_mapping(b: &[u8]) {
     #[cfg(test)]
     THREAD_PRELOAD.with(|c| {
         let (total, reads, starts) = c.get();
-        c.set((total + 1, reads + usize::from(read), starts));
+        c.set((total, reads + 1, starts));
     });
-    MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let (p, n) = (b.as_ptr() as usize, b.len());
     // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
-    if read && fits_ram() {
+    if fits_ram() {
         #[cfg(test)]
         THREAD_PRELOAD.with(|c| {
             let (total, reads, starts) = c.get();

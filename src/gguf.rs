@@ -222,17 +222,26 @@ impl Gguf {
                     crate::say!("n-gram table: {PLE_TENSOR} from {}", p.display());
                 }
                 g.files.append(&mut s.files);
-                {
-                    let mut dst = g.preloads.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut src = s.preloads.lock().unwrap_or_else(|e| e.into_inner());
-                    dst.handles.append(&mut src.handles);
-                    dst.deferred_files.append(&mut src.deferred_files);
-                }
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
         }
         g.add_ple(path, ple)?;
         let defer = cfg!(target_os = "linux") && moe.defer_preload;
+        // A 129 GiB set of weights can start with a 36 GiB shard. Starting
+        // a background read when each file is opened evicts the experts
+        // needed by the first prompt before we discover the model is too big.
+        // Count all shards first, after any --ple replacement.
+        let st = g.preloads.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (m, _) in &g.files {
+            if !m.2 || !matches!(m.0, Bytes::File(_)) || crate::weights::net_fs(&m.1) { continue; }
+            if defer {
+                if crate::weights::fits_ram() {
+                    st.deferred_files.push((m.1.clone(), m.0.len(), crate::weights::PreloadPermit::acquire()));
+                }
+            } else if let Some(h) = crate::weights::warm_file(&m.0, &m.1) {
+                st.handles.push(h);
+            }
+        }
         if let Some(t) = g.tensors.get(PLE_TENSOR) {
             let (m, _) = &g.files[t.file];
             if !m.2 && matches!(m.0, Bytes::File(_)) {
@@ -253,9 +262,9 @@ impl Gguf {
             if crate::weights::fits_ram() { g.mlock_experts(); }
             else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
         }
-        // The reads are queued by `weights::preload_file`, one call per file. Said here because nothing else shows it:
+        // The reads are queued by `weights::warm_file`, one call per file. Said here because nothing else shows it:
         // the pages are not mapped into the process, so its resident size does not grow. Files already copied into
-        // anonymous memory (`--arena`) are skipped because `preload_file` did not queue page-cache reads for them.
+        // anonymous memory (`--arena`) are skipped because `warm_file` did not queue page-cache reads for them.
         #[cfg(target_os = "linux")]
         {
             let file_preload_bytes: usize = g.files.iter()
@@ -416,8 +425,6 @@ impl Gguf {
         Self::head(path).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
     }
 
-    /// The first shard of a model, opened for its metadata and tensor list only: the file is not read into the page
-    /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
     /// Whether every shard of a split model (`path` its first shard, `*-00001-of-NNNNN.gguf`) fits in anonymous memory
     /// together (`arena_wanted`), less a file holding only the n-gram table, which is read a few rows at a time and
     /// stays mapped. A single file is checked when it opens. True when the files cannot be read: opening them reports it.
@@ -431,6 +438,7 @@ impl Gguf {
         arena_fits(bytes as usize, "the model")
     }
 
+    /// Open only the first header and tensor list, without starting any background reads.
     pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
     /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
@@ -486,20 +494,8 @@ impl Gguf {
         if read { crate::weights::ram_budget(); }
         let ple_only = Self::is_ple_only(&tensors);
         let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
-        let mut preload_state = PreloadState::default();
         if !ple_only {
-            // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without
-            // spawning background file-preload threads that would race `read_anon`'s `pread` + `POSIX_FADV_DONTNEED`.
-            let want_read = read && !use_arena && !crate::weights::net_fs(path);
-            if cfg!(target_os = "linux") && want_read && moe.defer_preload {
-                // Count mapped bytes now so `fits_ram()` stays accurate; defer NVMe I/O until GPU upload finishes.
-                crate::weights::preload_file(&mmap.0, path, false);
-                if crate::weights::fits_ram() {
-                    preload_state.deferred_files.push((path.to_path_buf(), mmap.0.len(), crate::weights::PreloadPermit::acquire()));
-                }
-            } else if let Some(h) = crate::weights::preload_file(&mmap.0, path, want_read) {
-                preload_state.handles.push(h);
-            }
+            crate::weights::register_mapping(mmap.0.len());
             mmap.2 = true;
         }
         #[cfg(target_os = "linux")]
@@ -508,7 +504,7 @@ impl Gguf {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
             crate::weights::anon(&mmap.0);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::default() })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -1421,32 +1417,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn write_split(path: &Path, tensor: &str, split_no: u16) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        push_gguf_str(&mut b, "split.count");
+        b.extend(2u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        push_gguf_str(&mut b, "split.no");
+        b.extend(2u32.to_le_bytes());
+        b.extend(split_no.to_le_bytes());
+        push_gguf_str(&mut b, tensor);
+        b.extend(1u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(GGML_TYPE_F32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + 16, 0);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    #[test]
+    fn split_preload_waits_for_all_weight_shards() {
+        let _env = PleEnvGuard::set(None);
+        let d = std::env::temp_dir().join(format!("strata-{}-split-preload", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("m-00001-of-00002.gguf");
+        let p2 = d.join("m-00002-of-00002.gguf");
+        write_split(&p, "blk.0.attn_norm.weight", 0);
+        std::fs::write(&p2, b"truncated").unwrap();
+        let (_, reads, starts) = crate::weights::thread_preload_counts();
+        assert!(Gguf::open_with_ple(&p, MoeOptions::default(), None).is_err());
+        let (_, r, n) = crate::weights::thread_preload_counts();
+        assert_eq!((r, n), (reads, starts), "a partial model must never queue a read");
+
+        write_split(&p2, "blk.1.attn_norm.weight", 1);
+        let g = Gguf::open_with_ple(&p, MoeOptions::default(), None).unwrap();
+        let (_, r, n) = crate::weights::thread_preload_counts();
+        assert_eq!(r, reads + 2);
+        if crate::weights::fits_ram() { assert_eq!(n, starts + 2); }
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// When `--ple` replaces an existing PLE-only sibling shard, the sibling is never retained in `files` and only the
     /// weight shard is preloaded/counted toward mapped RAM.
     #[test]
     fn ple_sibling_override_does_not_map_or_preload_sibling() {
         let _env = PleEnvGuard::set(None);
-        fn write_split(path: &Path, tensor: &str, split_no: u16) {
-            let mut b = Vec::new();
-            b.extend(b"GGUF");
-            b.extend(3u32.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(2u64.to_le_bytes());
-            push_gguf_str(&mut b, "split.count");
-            b.extend(2u32.to_le_bytes());
-            b.extend(2u16.to_le_bytes());
-            push_gguf_str(&mut b, "split.no");
-            b.extend(2u32.to_le_bytes());
-            b.extend(split_no.to_le_bytes());
-            push_gguf_str(&mut b, tensor);
-            b.extend(1u32.to_le_bytes());
-            b.extend(4u64.to_le_bytes());
-            b.extend(GGML_TYPE_F32.to_le_bytes());
-            b.extend(0u64.to_le_bytes());
-            b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
-            b.resize(b.len() + 16, 0);
-            std::fs::write(path, &b).unwrap();
-        }
         let d = std::env::temp_dir().join(format!("strata-{}-ple-sibling-files", std::process::id()));
         let ssd = d.join("ssd");
         std::fs::create_dir_all(&ssd).unwrap();
