@@ -39,6 +39,14 @@ impl Part {
         Some((b, ptrs))
     }
     pub(crate) fn swiglu_experts(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
+        self.swiglu_short(gs, us, downs, x, nt, lim, None)
+    }
+
+    /// The GEMVN kernels handle up to four prompt rows without rounding a
+    /// small final batch to a full GEMM tile. With routing, return only the
+    /// weighted sum of the experts selected for each token.
+    fn swiglu_short(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32,
+                    combine: Option<(usize, &[Vec<(usize, usize, f32)>])>) -> Option<Vec<f32>> {
         if gs.is_empty() || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
         if gs.iter().chain(us).chain(downs).any(|m| m.gpu != Some(STAGED) && m.gpu.map(gpu_of) != Some(self.index)) { return None; }
         let (p, ne, nf, nl) = (self, gs.len(), downs[0].cols, downs[0].rows);
@@ -59,8 +67,26 @@ impl Part {
         if nt > 1 || self.gemv_many(&refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
             for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
         }
-        trip();
-        let y = p.be.get(&p.y, 2 * gu, ne * nt * nl).ok()?;
+        let y = if let Some((k, pairs)) = combine {
+            let at_out = nt * nl;
+            if at_out + 2 * nt * k > p.x.len() / 4 { return None; }
+            let mut routing = vec![0u32; 2 * nt * k];
+            for (e, rows) in pairs.iter().enumerate() {
+                for &(t, slot, weight) in rows {
+                    routing[t * k + slot] = weight.to_bits();
+                    routing[nt * k + t * k + slot] = (e * nt + t) as u32;
+                }
+            }
+            p.be.put(&routing, &p.x, at_out).ok()?;
+            p.be.memset(&Buf::new(p.x.addr(), 4 * at_out, ())).ok()?;
+            let weights = p.x.addr() + (4 * at_out) as u64;
+            p.be.moe_combine_seq(p.x.addr(), at(2 * gu), weights, weights + (4 * nt * k) as u64, k, 0, 0, nl, nt).ok()?;
+            trip();
+            p.be.get(&p.x, 0, at_out).ok()?
+        } else {
+            trip();
+            p.be.get(&p.y, 2 * gu, ne * nt * nl).ok()?
+        };
         drop(owned);
         Some(y)
     }
@@ -92,6 +118,9 @@ impl Part {
         let sides = [gates, ups, downs];
         let shape = |m: &Mat| (m.rows, m.cols);
         if gates.iter().chain(ups).any(|m| shape(m) != (nf, nl)) || downs.iter().any(|m| shape(m) != (nl, nf)) { return None; }
+        if nt <= 4 {
+            return self.swiglu_short(gates, ups, downs, x, nt, lim, Some((k, pairs)));
+        }
         // Experts with a staged matrix stream through three VRAM slots (on CUDA, where the copies overlap the
         // GEMMs): the resident experts first, then groups that fit a slot. Elsewhere `weights` copies them all.
         let staged = |i: usize| sides.iter().map(|s| if s[i].gpu == Some(STAGED) { s[i].data.len().next_multiple_of(256) } else { 0 }).sum::<usize>();

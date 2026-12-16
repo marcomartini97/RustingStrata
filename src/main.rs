@@ -4056,7 +4056,7 @@ fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: 
     n
 }
 
-/// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).
+/// `strata bench` for DeepSeek-V4.1 layer-major prefill and autoregressive decode.
 fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::ds_defaults();
     engine.ds_threads();
@@ -4092,7 +4092,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         device: if backend == "cpu" { &[] } else { &engine.device },
         model,
         ctx: engine.ctx,
-        chunk: 1,
+        chunk: m.chunk_limit(0),
         kv: &engine.kv,
         mtp: 0,
         tg,

@@ -536,25 +536,29 @@ impl<'a> DsModel<'a> {
     /// Feed one token at the next position; returns logits.
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
-    /// Keep the last token separate for logits. Bound automatic chunks by
-    /// the size of the padded attention indices as compressed history grows.
-    pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, mut head)) = toks.split_last() else { return vec![] };
+    /// Effective prefill limit, including environment overrides and automatic
+    /// sizing. The sparse index limits lists independently of context length.
+    pub fn chunk_limit(&self, pos: usize) -> usize {
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let size = |key| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok());
-        let fixed = self.chunk.or_else(|| size("STRATA_DS_CHUNK")).or(dump.then_some(1));
+        if let Some(n) = self.chunk.or_else(|| size("STRATA_DS_CHUNK")).or(dump.then_some(1)) { return n.max(1); }
         let max = size("STRATA_CHUNK_MAX").unwrap_or(512).max(1);
         let min = size("STRATA_CHUNK_MIN").unwrap_or(16).clamp(1, max);
-        while !head.is_empty() {
-            let chunk = fixed.unwrap_or_else(|| auto_chunk(self.toks.len(), self.cfg.window, self.cfg.idx_top_k, min, max));
-            let (batch, rest) = head.split_at(chunk.max(1).min(head.len()));
-            self.forward(batch, false);
+        auto_chunk(pos, self.cfg.window, self.cfg.idx_top_k, min, max)
+    }
+
+    /// The final hidden row is already available in the last prompt batch.
+    /// Project just that row instead of visiting all layers again in decode.
+    pub fn prefill(&mut self, mut toks: &[u32]) -> Vec<f32> {
+        while !toks.is_empty() {
+            let chunk = self.chunk_limit(self.toks.len());
+            let (batch, rest) = toks.split_at(chunk.min(toks.len()));
+            let logits = self.forward(batch, rest.is_empty());
             crate::term::prefilled(batch.len());
-            head = rest;
+            if rest.is_empty() { return logits; }
+            toks = rest;
         }
-        let logits = self.step(last);
-        crate::term::prefilled(1);
-        logits
+        vec![]
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
