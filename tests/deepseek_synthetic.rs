@@ -48,7 +48,7 @@ const N_VOCAB: usize = 64;
 pub const N_EXPERT: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Layout { Small, Sparse, Bench, Wide }
+enum Layout { Small, Sparse, Bench, Wide, Experts }
 
 fn metadata(layout: Layout) -> (Vec<u8>, u64) {
     let mut kv = Vec::new();
@@ -70,9 +70,11 @@ fn metadata(layout: Layout) -> (Vec<u8>, u64) {
         }
     }
     n += 5;
+    let experts = layout == Layout::Experts;
+    let small = experts || layout == Layout::Small;
     let wide = layout == Layout::Wide;
     let bench = wide || layout == Layout::Bench;
-    if layout == Layout::Small {
+    if small {
         add!(kv_u32, "block_count", 2);
         add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
         add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
@@ -91,34 +93,34 @@ fn metadata(layout: Layout) -> (Vec<u8>, u64) {
     add!(kv_u32, "context_length", if bench { 65536 } else { 256 });
     add!(kv_u32, "embedding_length", N_EMBD as u32);
     add!(kv_u32, "attention.head_count", if wide { 64 } else { 4 });
-    add!(kv_u32, "attention.key_length", if wide { 512 } else if bench { 128 } else { 32 });
+    add!(kv_u32, "attention.key_length", if wide { 512 } else if bench { 128 } else if experts { 64 } else { 32 });
     add!(kv_u32, "rope.dimension_count", if wide { 64 } else { 16 });
-    add!(kv_u32, "attention.q_lora_rank", 32);
+    add!(kv_u32, "attention.q_lora_rank", if experts { 64 } else { 32 });
     add!(kv_u32, "attention.output_group_count", if wide { 8 } else { 2 });
-    add!(kv_u32, "attention.output_lora_rank", if wide { 64 } else { 16 });
+    add!(kv_u32, "attention.output_lora_rank", if wide { 64 } else if experts { 32 } else { 16 });
     add!(kv_f32, "attention.layer_norm_rms_epsilon", 1e-6);
     add!(kv_u32, "attention.sliding_window", if bench { 128 } else { 4 });
     add!(kv_u32, "hyper_connection.count", 4);
     add!(kv_f32, "hyper_connection.epsilon", 1e-6);
     add!(kv_u32, "hyper_connection.sinkhorn_iterations", 20);
-    add!(kv_u32, "expert_count", N_EXPERT as u32);
-    add!(kv_u32, "expert_used_count", 2);
+    add!(kv_u32, "expert_count", if experts { 64 } else { N_EXPERT as u32 });
+    add!(kv_u32, "expert_used_count", if experts { 6 } else { 2 });
     add!(kv_u32, "expert_feed_forward_length", N_FF as u32);
     add!(kv_u32, "expert_shared_count", 1);
     add!(kv_u32, "expert_gating_func", 3);
     add!(kv_u32, "expert_weights_norm", 1);
     add!(kv_f32, "expert_weights_scale", 1.5);
-    add!(kv_f32_arr, "swiglu_clamp_exp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if layout == Layout::Small { 2 } else { 5 }]);
-    add!(kv_f32_arr, "swiglu_clamp_shexp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if layout == Layout::Small { 2 } else { 5 }]);
+    add!(kv_f32_arr, "swiglu_clamp_exp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if small { 2 } else { 5 }]);
+    add!(kv_f32_arr, "swiglu_clamp_shexp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if small { 2 } else { 5 }]);
     add!(kv_f32, "rope.freq_base", 10000.0);
     add!(kv_f32, "attention.compress_rope_freq_base", 160000.0);
     add!(kv_f32, "rope.scaling.factor", 4.0);
     add!(kv_u32, "rope.scaling.original_context_length", 64);
     add!(kv_f32, "rope.scaling.yarn_beta_fast", 32.0);
     add!(kv_f32, "rope.scaling.yarn_beta_slow", 1.0);
-    add!(kv_u32, "attention.indexer.head_count", if layout == Layout::Small { 2 } else { 32 });
-    add!(kv_u32, "attention.indexer.key_length", if layout == Layout::Small { 16 } else { 128 });
-    add!(kv_u32, "attention.indexer.top_k", match layout { Layout::Small => 8, Layout::Sparse => 3, Layout::Bench | Layout::Wide => 512 });
+    add!(kv_u32, "attention.indexer.head_count", if small { 2 } else { 32 });
+    add!(kv_u32, "attention.indexer.key_length", if small { 16 } else { 128 });
+    add!(kv_u32, "attention.indexer.top_k", match layout { Layout::Small => 8, Layout::Sparse => 3, Layout::Bench | Layout::Wide | Layout::Experts => 512 });
     // Engram on layer 0: 3-grams, 2 heads per n-gram, 4 hashed columns of 8 floats.
     add!(kv_u32_arr, "ple.layers", &[0]);
     add!(kv_u32, "ple.ngram_size", 3);
@@ -194,8 +196,12 @@ fn build(path: &std::path::Path, q8: bool, layout: Layout) {
 fn write_sparse_fixture() {
     let path = std::path::PathBuf::from(std::env::var_os("STRATA_DS_FIXTURE").unwrap());
     assert!(!path.exists());
-    let wide = std::env::var_os("STRATA_DS_WIDE").is_some();
-    build(&path, false, if wide { Layout::Wide } else { Layout::Bench });
+    let layout = match std::env::var("STRATA_DS_LAYOUT").as_deref() {
+        Ok("wide") => Layout::Wide,
+        Ok("experts") => Layout::Experts,
+        _ => Layout::Bench,
+    };
+    build(&path, layout == Layout::Experts, layout);
 }
 
 const PROMPT: [u32; 16] = [3, 17, 42, 5, 9, 60, 1, 33, 12, 12, 48, 7, 25, 63, 2, 19];
@@ -333,6 +339,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
     sparse_attention(&dir.join("sparse.gguf"));
     compressed_scores();
+    many_experts(&dir.join("experts.gguf"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -597,4 +604,43 @@ fn index_selection(g: &dyn rusting_strata::backend::Backend) {
         g.idx_pick(s.addr(), b.addr(), 0, out.addr(), nt, keep * width, p0, ratio, top, width, keep).unwrap();
         assert_eq!(g.get::<u32>(&out, 0, nt * top).unwrap(), expected);
     }
+}
+
+/// 64 experts with three matrices each. A prompt can touch more than
+/// 96 matrices before a single one is consumed by a kernel.
+fn many_experts(path: &std::path::Path) {
+    build(path, true, Layout::Experts);
+    let g = Gguf::open(path).unwrap();
+    let mut seed = 41_u32;
+    let input = (0..129).map(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 26
+    }).collect::<Vec<_>>();
+    mat::dev_free();
+    set("STRATA_DS_GPU", Some("1"));
+    let plain = sizes(&g).0;
+    let mut expected = Vec::new();
+    for (count, devices, share) in [(128, "0", "0"), (16, "0", "0"), (16, "0,0", "0"), (16, "0,0", "0.5")] {
+        set("STRATA_DS_DEVICES", Some(devices));
+        set("STRATA_DS_CPU_SHARE", Some(share));
+        set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
+        let mut m = DsModel::new(&g).unwrap();
+        if mat::dev_info().is_none() { break; }
+        m.chunk = Some(128);
+        for pass in 0..2 {
+            m.reset();
+            let logits = m.prefill(&input);
+            assert!(logits.iter().all(|v| v.is_finite()));
+            if expected.is_empty() { expected.push(logits.clone()); }
+            let err = rel_l2(&[logits], &expected);
+            eprintln!("64 experts, budget {count}, devices={devices}, CPU={share}, pass={pass}: rel L2 {err:.2e}");
+            // The hybrid path uses Q8_K activations for CPU misses. When
+            // all experts run on GPUs only reduction order can differ.
+            assert!(err < if share == "0" { 1e-4 } else { 0.04 }, "a prompt's in-flight expert matrices were overwritten");
+        }
+        drop(m);
+        mat::dev_free();
+    }
+    mat::dev_free();
+    for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_CPU_SHARE"] { set(k, None); }
 }

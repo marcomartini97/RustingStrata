@@ -24,6 +24,7 @@ impl<'a> KeyRows<'a> {
 /// STRATA_DS_BACKEND (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and STRATA_DS_DEVICES (such as 0,1) pick the GPUs; with several,
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
+    mod dispatch;
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -807,8 +808,12 @@ pub(crate) mod dev {
         /// once for all the tokens. The down outputs [expert][token][rows].
         pub fn swiglu_experts(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
             let d = self.part_of(gs.first()?)?;
-            if lim <= 0.0 || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
-            if gs.iter().chain(us).chain(downs).any(|m| self.part_of(m) != Some(d)) { return None; }
+            self.swiglu_experts_on(d, gs, us, downs, x, nt, lim)
+        }
+
+        pub(crate) fn swiglu_experts_on(&self, d: usize, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
+            if gs.is_empty() || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
+            if gs.iter().chain(us).chain(downs).any(|m| m.gpu != Some(STAGED) && self.part_of(m) != Some(d)) { return None; }
             let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
             if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
             p.be.put(x, &p.x, 0).ok()?;
@@ -822,7 +827,8 @@ pub(crate) mod dev {
                     mv(&ts[ne + i], p.x.addr(), cols, at(gu + i * nt * nf), nf).ok()?;
                 }
             }
-            p.be.swiglu_clamp(at(0), at(gu), gu, lim).ok()?;
+            if lim > 1e-6 { p.be.swiglu_clamp(at(0), at(gu), gu, lim).ok()?; }
+            else { p.be.swiglu(at(0), at(gu), gu).ok()?; }
             if nt > 1 || self.gemv_many(p, &refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
                 for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
             }
@@ -949,16 +955,22 @@ pub(crate) mod dev {
         /// sum of these experts' outputs. `lim` > 0 clamps as `ops::swiglu_clamp` (an extra launch). None when a matrix
         /// is on another GPU or the chunk does not fit.
         pub fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            use crate::backend::GEMM_BM;
             let d = self.part_of(gates.first()?)?;
-            if gates.iter().chain(ups).chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            self.swiglu_chunk_on(d, gates, ups, downs, pairs, x, k, lim)
+        }
+
+        pub(crate) fn swiglu_chunk_on(&self, d: usize, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            use crate::backend::GEMM_BM;
+            if gates.is_empty() || [ups.len(), downs.len(), pairs.len()].iter().any(|&n| n != gates.len()) { return None; }
+            if gates.iter().chain(ups).chain(downs).any(|m| (m.gpu != Some(STAGED) && self.part_of(m) != Some(d)) || m.scale != 1.0) { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             // GEMM tiles [weights, first pair | pairs << 32] of the gates, the ups, the downs.
             let (mut tiles, mut xrow) = (vec![], vec![]);
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
-            let mut shape = [(GgmlType::F32, 0, 0); 3];
             let sides = [gates, ups, downs];
+            let shape = |m: &Mat| (m.rows, m.cols);
+            if gates.iter().chain(ups).any(|m| shape(m) != (nf, nl)) || downs.iter().any(|m| shape(m) != (nl, nf)) { return None; }
             // Experts with a staged matrix stream through three VRAM slots (on CUDA, where the copies overlap the
             // GEMMs): the resident experts first, then groups that fit a slot. Elsewhere `weights` copies them all.
             let staged = |i: usize| sides.iter().map(|s| if s[i].gpu == Some(STAGED) { s[i].data.len().next_multiple_of(256) } else { 0 }).sum::<usize>();
@@ -1001,12 +1013,10 @@ pub(crate) mod dev {
             };
             // per expert in `order`: its first tile and its first pair
             let (mut tile_at, mut pair_at) = (vec![0usize; gates.len() + 1], vec![0usize; gates.len() + 1]);
-            for (side, mats) in sides.iter().enumerate() {
+            for side in 0..3 {
                 let mut m0 = 0;
                 for (o, &i) in order.iter().enumerate() {
-                    let (m, ps) = (&mats[i], &pairs[i]);
-                    if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
-                    shape[side] = (m.ty, m.rows, m.cols);
+                    let ps = &pairs[i];
                     if side == 0 { (tile_at[o], pair_at[o]) = (tiles.len() / 2, m0); }
                     for at in (0..ps.len()).step_by(GEMM_BM) {
                         tiles.extend([at_of[3 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
@@ -1038,19 +1048,27 @@ pub(crate) mod dev {
             p.be.put(&xrow, &p.y, ints).ok()?;
             p.be.put(&wts, &p.y, ints + np).ok()?;
             p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
-            let [(gt, gr, gc), (ut, ur, uc), (dt, dr, dc)] = shape;
-            // The experts order[a..b]: their tiles are contiguous on each side, their pairs too.
-            let run = |a: usize, b: usize| -> Option<()> {
-                let (t0, nn, p0, pn) = (tile_at[a], tile_at[b] - tile_at[a], pair_at[a], pair_at[b] - pair_at[a]);
-                if nn == 0 { return Some(()); }
-                p.be.gemm(gt, gr, gc, ia(4 * t0), nn, xd.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
-                if clamp {
-                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, xd.addr(), uc, nt, ia(ints), ya(upr), nf, 0).ok()?;
-                    p.be.swiglu_clamp(ya(act + p0 * nf), ya(upr + p0 * nf), pn * nf, lim).ok()?;
-                } else {
-                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, xd.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
+            // Shared experts often use a higher-precision quant than routed
+            // experts. Batch each run of equal formats and combine them all
+            // on the card, in the original per-token selection order.
+            let types = |o: usize| sides.map(|side| side[order[o]].ty);
+            let run = |mut a: usize, b: usize| -> Option<()> {
+                while a < b {
+                    let [gt, ut, dt] = types(a);
+                    let end = (a + 1..b).find(|&o| types(o) != [gt, ut, dt]).unwrap_or(b);
+                    let (t0, nn, p0, pn) = (tile_at[a], tile_at[end] - tile_at[a], pair_at[a], pair_at[end] - pair_at[a]);
+                    a = end;
+                    if nn == 0 { continue; }
+                    p.be.gemm(gt, nf, nl, ia(4 * t0), nn, xd.addr(), nl, nt, ia(ints), ya(act), nf, 0).ok()?;
+                    if clamp {
+                        p.be.gemm(ut, nf, nl, ia(4 * (n_tiles + t0)), nn, xd.addr(), nl, nt, ia(ints), ya(upr), nf, 0).ok()?;
+                        p.be.swiglu_clamp(ya(act + p0 * nf), ya(upr + p0 * nf), pn * nf, lim).ok()?;
+                    } else {
+                        p.be.gemm(ut, nf, nl, ia(4 * (n_tiles + t0)), nn, xd.addr(), nl, nt, ia(ints), ya(act), nf, 1).ok()?;
+                    }
+                    p.be.gemm(dt, nl, nf, ia(4 * (2 * n_tiles + t0)), nn, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
                 }
-                p.be.gemm(dt, dr, dc, ia(4 * (2 * n_tiles + t0)), nn, ya(act), nf, np, 0, ya(down), nl, 0).ok()
+                Some(())
             };
             match &slots {
                 None => run(0, gates.len())?,

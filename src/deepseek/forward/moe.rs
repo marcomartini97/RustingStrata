@@ -1,0 +1,207 @@
+//! Routed and shared feed-forward work for DeepSeek-V4.1.
+use super::*;
+use super::super::mat::dev;
+use std::collections::BTreeMap;
+
+impl<'a> DsModel<'a> {
+    /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
+    pub(super) fn ffn(&self, il: usize, cur: &[f32], logits: &[f32]) -> Vec<f32> {
+        let t0 = std::time::Instant::now();
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        self.tr("ffn_moe_logits", il as i32, &logits);
+        let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+        // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
+        if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
+            let pos = self.toks.len().saturating_sub(1);
+            if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32"))) {
+                if (pos + 1) * 24 <= b.len() {
+                    let ids: Vec<usize> = (0..6).map(|k| u32::from_le_bytes(b[(pos * 6 + k) * 4..][..4].try_into().unwrap()) as usize).collect();
+                    let p = |i: usize| { let l = logits[i]; (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt() };
+                    let sum: f32 = ids.iter().map(|&i| p(i)).sum();
+                    sel = ids.into_iter().map(|i| (i, p(i) / (sum + 1e-20) * cfg.weights_scale)).collect();
+                }
+            }
+        }
+        let ids: Vec<f32> = sel.iter().map(|s| s.0 as f32).collect();
+        self.tr("ffn_moe_topk", il as i32, &ids);
+        let n = cfg.n_embd;
+        let mut out = vec![0f32; n];
+        if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+            for &(e, _) in &sel {
+                for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, cfg.n_expert); }
+            }
+        }
+        let t1 = std::time::Instant::now();
+        let lim = cfg.clamp_exp[il];
+        let (mats, cards, n_miss) = self.dispatch(il, sel.iter().map(|s| s.0), false);
+        let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
+        let mut on_cpu = Vec::new();
+        for (([g, u, d], card), &(_, weight)) in mats.into_iter().zip(cards).zip(&sel) {
+            let item = (g, u, d, weight);
+            if let Some(device) = card { on_gpu.entry(device).or_default().push(item); }
+            else { on_cpu.push(item); }
+        }
+        let shared = self.shared_card(il).filter(|_| !self.trace);
+        if let Some(device) = shared {
+            on_gpu.entry(device).or_default().push((l.gsh, l.ush, l.dsh, 1.0));
+        }
+        let gpu_side = || {
+            let t = std::time::Instant::now();
+            let mut mix = vec![0f32; n];
+            for (&device, group) in &on_gpu {
+                let col = |i: usize| group.iter().map(|x| [x.0, x.1, x.2][i]).collect::<Vec<_>>();
+                let dy = dev::get().and_then(|d| d.lock().unwrap()
+                    .swiglu_experts_on(device, &col(0), &col(1), &col(2), cur, 1, lim));
+                if let Some(dy) = dy {
+                    for (x, row) in group.iter().zip(dy.chunks_exact(n)) {
+                        for (m, &v) in mix.iter_mut().zip(row) { *m += x.3 * v; }
+                    }
+                } else {
+                    let rows = crate::hy4::forward::run_experts(group, cur, lim, n);
+                    for (m, v) in mix.iter_mut().zip(rows) { *m += v; }
+                }
+            }
+            (mix, t.elapsed().as_secs_f32())
+        };
+        let cpu_side = || {
+            let t = std::time::Instant::now();
+            (crate::hy4::forward::run_experts(&on_cpu, cur, lim, n), t.elapsed().as_secs_f32())
+        };
+        let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { rayon::join(gpu_side, cpu_side) };
+        if n_miss > 0 { self.balance(false, tg, tc); }
+        for j in 0..n { out[j] += a[j] + b[j]; }
+        PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if shared.is_some() { return out; }
+        self.tr("ffn_moe_out", il as i32, &out);
+        let ts = std::time::Instant::now();
+        let fs = cfg.n_ff_exp * cfg.n_shared;
+        let (mut g, mut u, mut d) = (vec![0f32; fs], vec![0f32; fs], vec![0f32; n]);
+        l.gsh.matvec(cur, &mut g);
+        l.ush.matvec(cur, &mut u);
+        for j in 0..fs { g[j] = act(g[j], u[j], cfg.clamp_shexp[il]); }
+        l.dsh.matvec(&g, &mut d);
+        prof(4, ts);
+        self.tr("ffn_shexp", il as i32, &d);
+        for j in 0..n { out[j] += d[j]; }
+        out
+    }
+
+    fn shared_card(&self, il: usize) -> Option<usize> {
+        let l = &self.layers[il];
+        if self.cfg.n_shared != 1 || self.cfg.clamp_exp[il] != self.cfg.clamp_shexp[il] { return None; }
+        let d = dev::gpu_of(l.gsh.gpu?);
+        [l.gsh, l.ush, l.dsh].iter().all(|m| !m.host_only() && m.gpu.map(dev::gpu_of) == Some(d)).then_some(d)
+    }
+
+    fn dispatch(&self, il: usize, ids: impl Iterator<Item = usize>, prompt: bool) -> (Vec<[Mat<'a>; 3]>, Vec<Option<usize>>, usize) {
+        let l = &self.layers[il];
+        let mut mats = ids.map(|e| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, self.cfg.n_expert))).collect::<Vec<_>>();
+        let Some(gpu) = dev::get() else {
+            let n = mats.len();
+            return (mats, vec![None; n], 0);
+        };
+        let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
+        let (cards, missed) = gpu.lock().unwrap().ds_experts(&mut mats, self.card[il], share, prompt);
+        (mats, cards, missed)
+    }
+
+    // Prefill and decode have different CPU/GPU break-even points. A large
+    // prompt must not determine how the first few decode tokens are split.
+    fn balance(&self, prompt: bool, tg: f32, tc: f32) {
+        if self.fixed_share.is_none() && tg + tc > 0.0 {
+            let share = &self.cpu_share[prompt as usize];
+            share.set((share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0));
+        }
+    }
+
+    /// Group prompt activations by expert and resident experts by card.
+    /// Each card returns a weighted partial sum for the whole prompt.
+    pub(super) fn ffn_batch(&self, il: usize, curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        let (nt, ne, n, lim) = (curs.len(), cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il]);
+        let xs = curs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let shared = self.shared_card(il);
+        let k = cfg.n_used + usize::from(shared.is_some());
+        let mut by_e = vec![vec![]; ne + 1];
+        for (t, lg) in logits.chunks_exact(ne).enumerate() {
+            let sel = route(lg, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+            for (slot, (e, w)) in sel.into_iter().enumerate() { by_e[e].push((t, slot, w)); }
+        }
+        let ids = (0..ne).filter(|&e| !by_e[e].is_empty()).collect::<Vec<_>>();
+        if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+            ids.par_iter().for_each(|&e| {
+                for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, ne); }
+            });
+        }
+        let t1 = std::time::Instant::now();
+        let (mats, cards, n_miss) = self.dispatch(il, ids.iter().copied(), true);
+        let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
+        let mut on_cpu = Vec::new();
+        for ((e, m), card) in ids.into_iter().zip(mats).zip(cards) {
+            if let Some(device) = card { on_gpu.entry(device).or_default().push((e, m)); }
+            else { on_cpu.push((e, m)); }
+        }
+        if let Some(device) = shared {
+            on_gpu.entry(device).or_default().push((ne, [l.gsh, l.ush, l.dsh]));
+            by_e[ne] = (0..nt).map(|t| (t, k - 1, 1.0)).collect();
+        }
+        let expert = |(e, [g, u, d]): &(usize, [Mat; 3])| {
+            let rows = by_e[*e].iter().map(|&(t, _, _)| xs[t]).collect::<Vec<_>>();
+            (*e, swiglu_rows(g, u, d, &rows, lim))
+        };
+        let gpu = || {
+            let t = std::time::Instant::now();
+            let mut out = Vec::new();
+            let mut sum: Option<Vec<f32>> = None;
+            let x = if on_gpu.is_empty() { vec![] } else { xs.concat() };
+            for (&device, group) in &on_gpu {
+                let col = |i: usize| group.iter().map(|g| g.1[i]).collect::<Vec<_>>();
+                let pairs = group.iter().map(|(e, _)| by_e[*e].clone()).collect::<Vec<_>>();
+                let dy = dev::get().and_then(|d| d.lock().unwrap()
+                    .swiglu_chunk_on(device, &col(0), &col(1), &col(2), &pairs, &x, k, lim));
+                if let Some(dy) = dy {
+                    if let Some(s) = &mut sum { for (o, v) in s.iter_mut().zip(dy) { *o += v; } }
+                    else { sum = Some(dy); }
+                } else {
+                    out.extend(group.iter().map(expert));
+                }
+            }
+            (out, sum, t.elapsed().as_secs_f32())
+        };
+        let cpu = || {
+            let t = std::time::Instant::now();
+            let out = on_cpu.par_iter().map(expert).collect::<Vec<_>>();
+            (out, t.elapsed().as_secs_f32())
+        };
+        let ((a, gsum, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu(), cpu()) } else { rayon::join(gpu, cpu) };
+        if n_miss > 0 { self.balance(true, tg, tc); }
+        let mut out = gsum.unwrap_or_else(|| vec![0f32; nt * n]);
+        if !a.is_empty() || !b.is_empty() {
+            // Sum host contributions in the router's order, independent of
+            // the iteration order of experts and Rayon workers.
+            let mut ds = vec![(&[][..], 0.0f32); nt * k];
+            for (e, dy) in a.iter().chain(&b) {
+                for (&(t, slot, w), d) in by_e[*e].iter().zip(dy.chunks_exact(n)) { ds[t * k + slot] = (d, w); }
+            }
+            out.par_chunks_exact_mut(n).zip(ds.par_chunks_exact(k)).for_each(|(o, pairs)| {
+                for &(row, weight) in pairs {
+                    for (v, &x) in o.iter_mut().zip(row) { *v += weight * x; }
+                }
+            });
+        }
+        prof(1, t1);
+        PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if shared.is_none() {
+            let ts = std::time::Instant::now();
+            let d = swiglu_rows(&l.gsh, &l.ush, &l.dsh, &xs, cfg.clamp_shexp[il]);
+            for (o, v) in out.iter_mut().zip(d) { *o += v; }
+            prof(4, ts);
+        }
+        out
+    }
+}
