@@ -1330,14 +1330,20 @@ pub(crate) mod dev {
         /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
         /// on the card under `key` as in `rows_on_card`): [t][key].
         pub fn idx_score(&mut self, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
-            let kaddr = self.rows_on_card(key, new, bytes_of(ik), 4 * hd)?;
-            let be = &self.parts[0].be;
+            let p0 = (ik.len() / hd).saturating_sub(w.len() / nh);
+            self.idx_score_on(0, key, new, ik, q, w, nh, hd, p0, 1)
+        }
+        /// One tile of sparse queries over compressed keys on their source GPU.
+        pub fn idx_score_on(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize, p0: usize, ratio: usize) -> Option<Vec<f32>> {
+            if hd != 128 { return None; }
+            let kaddr = self.rows_on(d, key, new, bytes_of(ik), 4 * hd)?;
+            let be = &self.parts[d].be;
             let (nt, nk) = (w.len() / nh, ik.len() / hd);
-            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 4 * w.len(), 4 * nt * nk])?;
+            let (b, o) = sections(&self.parts[d], &[4 * q.len(), 4 * w.len(), 4 * nt * nk])?;
             be.put(q, &b, 0).ok()?;
             be.put(w, &b, o[1] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
-            be.idx_score(a(0), a(1), kaddr, a(2), nt, nk, nh, hd).ok()?;
+            be.idx_score_range(a(0), a(1), kaddr, a(2), nt, nk, nh, hd, p0, ratio).ok()?;
             trip();
             be.get(&b, o[2] / 4, nt * nk).ok()
         }

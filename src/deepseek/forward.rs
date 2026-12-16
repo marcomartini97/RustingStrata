@@ -1,6 +1,6 @@
-//! Slow single-token CPU reference forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
-//! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
-//! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
+//! DeepSeek-V4.1 layer-major prefill and decode, with shared compressed
+//! keys and per-query sparse selections for CSA and HCA.
+mod index;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
 use super::{AttnKind, DsConfig};
@@ -18,6 +18,8 @@ struct CompW<'a> {
     kv: Mat<'a>,
     gate: Option<Mat<'a>>,
     norm: Vec<f32>,
+    index_k: Mat<'a>,
+    index_norm: Vec<f32>,
 }
 
 struct Layer<'a> {
@@ -42,6 +44,7 @@ struct Layer<'a> {
     ush: Mat<'a>,
     dsh: Mat<'a>,
     comp: Option<CompW<'a>>,
+    index: Option<index::Query<'a>>,
     engram: Option<(Mat<'a>, Vec<f32>)>,
     rope: Rope,
 }
@@ -52,6 +55,7 @@ struct Cache {
     comp: Vec<Vec<f32>>,
     pend_v: Vec<f32>,
     pend_s: Vec<f32>,
+    index: index::Index,
 }
 
 impl Cache {
@@ -102,17 +106,17 @@ fn readers(card: &[usize], sources: &[i32], device: usize) -> Vec<bool> {
     reads
 }
 
-fn auto_chunk(pos: usize, window: usize, min: usize, max: usize) -> usize {
-    // At most one compressed row per token, plus the window and sink.
-    let width = pos.saturating_add(max).saturating_add(window).saturating_add(1);
+fn auto_chunk(pos: usize, window: usize, top_k: usize, min: usize, max: usize) -> usize {
+    // Selection caps each attention list even at maximum context.
+    let width = pos.saturating_add(max).min(top_k).saturating_add(window).saturating_add(1);
     ((64 << 20) / size_of::<u32>() / width).clamp(min, max)
 }
 
 #[test]
 fn prefill_scales_with_history() {
-    assert_eq!(auto_chunk(0, 128, 16, 512), 512);
-    assert!(auto_chunk(131072, 128, 16, 512) < 128);
-    assert_eq!(auto_chunk(1048576, 128, 16, 512), 16);
+    assert_eq!(auto_chunk(0, 128, 512, 16, 512), 512);
+    assert_eq!(auto_chunk(131072, 128, 512, 16, 512), 512);
+    assert_eq!(auto_chunk(1048576, 128, 1048576, 16, 512), 16);
 }
 
 fn retain_window<T>(rows: &mut Vec<T>, window: usize) {
@@ -193,7 +197,12 @@ impl<'a> DsModel<'a> {
                     kv: m("attn_compressor_kv.weight")?,
                     gate: if cfg.attn[il] == AttnKind::Csa { Some(m("attn_compressor_gate.weight")?) } else { None },
                     norm: v("attn_compressor_norm.weight")?,
+                    index_k: m("indexer.attn_k.weight")?,
+                    index_norm: v("indexer.k_norm.weight")?,
                 })
+            } else { None };
+            let index = if cfg.topk_src[il] == il as i32 {
+                Some(index::Query { q: m("indexer.attn_q_b.weight")?, weights: m("indexer.proj.weight")? })
             } else { None };
             let engram = if cfg.engram_index(il).is_some() { Some((m("engram_kv.weight")?, v("engram_gate.weight")?)) } else { None };
             layers.push(Layer {
@@ -202,7 +211,7 @@ impl<'a> DsModel<'a> {
                 hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, ffn_norm: v("ffn_norm.weight")?, gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
                 gexps: m("ffn_gate_exps.weight")?, uexps: m("ffn_up_exps.weight")?, dexps: m("ffn_down_exps.weight")?,
                 gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
-                comp, engram, rope: rope_for(cfg.attn[il]),
+                comp, index, engram, rope: rope_for(cfg.attn[il]),
             });
         }
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load_host(g, "per_layer_token_embd.weight")?) } else { None };
@@ -373,9 +382,10 @@ impl<'a> DsModel<'a> {
 
     /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
     /// their outputs, token after token.
-    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>, angles: &[f32]) -> Vec<f32> {
+    fn attention(&mut self, il: usize, p0: usize, x: &[Vec<f32>], ys: Vec<Vec<f32>>, angles: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let cfg = &self.cfg;
+        let nt = x.len();
         let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
         let l = &self.layers[il];
         let rot = cfg.n_rot;
@@ -406,6 +416,7 @@ impl<'a> DsModel<'a> {
                     let mut row = vec![0f32; hd];
                     rms_norm_w(comp, &cw.norm, self.cfg.eps, &mut row);
                     if nt == 1 { self.tr("comp_latent", il as i32, &row); }
+                    self.cache[il].index.pending.extend_from_slice(&row);
                     // A pair split across batches starts before this angle table.
                     if let Some(t0) = (g * ratio).checked_sub(p0) {
                         l.rope.apply_row(&mut row, cs(t0), false);
@@ -421,6 +432,7 @@ impl<'a> DsModel<'a> {
             if let Some(g) = self.gkv.get_mut(self.card[il]) { let r = g.push(&kv); g.raw[il].push(r); }
             self.cache[il].raw.push(kv);
         }
+        if l.index.is_some() { self.index(il, p0, ratio, x, &qr, angles); }
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
         if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, cs(0)) { return y; }
         let l = &self.layers[il];
@@ -434,6 +446,7 @@ impl<'a> DsModel<'a> {
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let (raw, comp) = (&self.cache[il].raw, &self.cache[src].comp);
+        let selection = usize::try_from(cfg.topk_src[il]).ok().map(|i| &self.cache[i].index);
         let scale = 1.0 / (hd as f32).sqrt();
         // Token t sees the raw rows of its window and the compressed rows complete by its position (src <= il, so
         // the source layer has already run this chunk). Every (token, head) is independent: spread over the cores.
@@ -448,7 +461,9 @@ impl<'a> DsModel<'a> {
             let pos = p0 + t;
             let range = raw_range(p0, pos, cfg.window);
             let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
-            let keys = raw[range].iter().chain(&comp[..ncomp]);
+            let ids = selection.and_then(|ix| ix.selected(t));
+            let n = ids.map_or(ncomp, <[u32]>::len);
+            let keys = raw[range].iter().chain((0..n).map(|j| &comp[ids.map_or(j, |v| v[j] as usize)]));
             let qh = &q[i * hd..(i + 1) * hd];
             let mut sc: Vec<f32> = keys.clone().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
@@ -523,23 +538,26 @@ impl<'a> DsModel<'a> {
         let g = self.gkv.get(self.card[il])?;
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
-        // Both counts are monotonic. Write directly into the padded upload
-        // buffer instead of materialising a second copy of every key list.
+        let selection = usize::try_from(cfg.topk_src[il]).ok().map(|i| &self.cache[i].index);
+        // A sparse selection can have fewer than top_k eligible positions
+        // in a partial block. The unpruned causal prefix gives an upper bound.
         let counts = |pos| {
             let range = raw_range(p0, pos, cfg.window);
             let nc = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(g.comp[src].len()) };
             (range, nc)
         };
         let (last, nc) = counts(p0 + nt.checked_sub(1)?);
-        let ns = 1 + last.len() + nc;
+        let ns = 1 + last.len() + nc.min(cfg.idx_top_k);
         let mut idx = Vec::with_capacity(nt.checked_mul(ns)?);
         let mut cnt = Vec::with_capacity(nt);
         for t in 0..nt {
             let (range, nc) = counts(p0 + t);
-            cnt.push((1 + range.len() + nc) as i32);
+            let ids = selection.and_then(|ix| ix.selected(t));
+            cnt.push((1 + range.len() + ids.map_or(nc, <[u32]>::len)) as i32);
             idx.push(g.sink[il]);
             idx.extend_from_slice(&g.raw[il][range]);
-            idx.extend_from_slice(&g.comp[src][..nc]);
+            if let Some(ids) = ids { idx.extend(ids.iter().map(|&i| g.comp[src][i as usize])); }
+            else { idx.extend_from_slice(&g.comp[src][..nc]); }
             idx.resize((t + 1) * ns, 0);
         }
         Some((idx, ns, cnt))
@@ -767,7 +785,7 @@ impl<'a> DsModel<'a> {
         let max = size("STRATA_CHUNK_MAX").unwrap_or(512).max(1);
         let min = size("STRATA_CHUNK_MIN").unwrap_or(16).clamp(1, max);
         while !head.is_empty() {
-            let chunk = fixed.unwrap_or_else(|| auto_chunk(self.toks.len(), self.cfg.window, min, max));
+            let chunk = fixed.unwrap_or_else(|| auto_chunk(self.toks.len(), self.cfg.window, self.cfg.idx_top_k, min, max));
             let (batch, rest) = head.split_at(chunk.max(1).min(head.len()));
             self.forward(batch, false);
             crate::term::prefilled(batch.len());
@@ -829,7 +847,7 @@ impl<'a> DsModel<'a> {
             let ta = std::time::Instant::now();
             let kind = usize::from(self.cfg.attn[il] != AttnKind::Window);
             let cs = angles[kind].get_or_insert_with(|| self.layers[il].rope.table(p0, nt));
-            let att = self.attention(il, p0, nt, ys, cs);
+            let att = self.attention(il, p0, &nrms, ys, cs);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();

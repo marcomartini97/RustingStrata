@@ -2039,15 +2039,15 @@ impl Backend for Gpu {
     /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
     /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
     /// which keys a query selects where scores are close (docs/HIP.md).
-    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
+    fn idx_score_range(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize, p0: usize, ratio: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128 && ratio > 0, "idx_score: head dim {hd} not supported");
         // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
         if nt <= 4 && nh % 8 == 0 && nh <= 64 {
             launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
         } else {
             // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
             let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };
-            launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+            launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32, p0 as i32, ratio as i32);
         }
         Ok(())
     }

@@ -181,6 +181,13 @@ impl DsConfig {
         ensure!(c.clamp_exp.len() >= n_layer && c.clamp_shexp.len() >= n_layer, "swiglu clamp arrays too short");
         ensure!(c.n_head > 0 && c.o_groups > 0 && c.n_head % c.o_groups == 0 && c.idx_top_k > 0, "bad attention dimensions");
         ensure!(c.head_dim > 0 && c.n_rot <= c.head_dim && c.n_rot % 2 == 0, "rope dims must be even and at most the head width");
+        ensure!(c.idx_n_head > 0 && c.idx_head_dim > 0 && c.idx_head_dim >= c.n_rot, "bad sparse index dimensions");
+        if let Ok(src) = usize::try_from(c.cand_src) {
+            ensure!(idx_set.contains(&src) && c.cand_block > 0 && c.cand_top_blocks > 0,
+                "candidate blocks require a valid index source, block size and count");
+            ensure!(idx_set.iter().all(|&il| il <= src || c.attn[il] == c.attn[src]),
+                "candidate consumers must use the source's compression ratio");
+        }
         Ok(c)
     }
 

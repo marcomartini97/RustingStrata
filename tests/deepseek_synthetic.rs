@@ -47,7 +47,10 @@ const N_FF: usize = 256;
 const N_VOCAB: usize = 64;
 pub const N_EXPERT: usize = 8;
 
-fn metadata() -> (Vec<u8>, u64) {
+#[derive(Clone, Copy, PartialEq)]
+enum Layout { Small, Sparse, Bench }
+
+fn metadata(layout: Layout) -> (Vec<u8>, u64) {
     let mut kv = Vec::new();
     let mut n = 0u64;
     macro_rules! add { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, &format!("deepseek41.{}", $k), $v); n += 1; }; }
@@ -67,20 +70,33 @@ fn metadata() -> (Vec<u8>, u64) {
         }
     }
     n += 5;
-    add!(kv_u32, "block_count", 2);
-    add!(kv_u32, "context_length", 256);
-    add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
-    add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
-    add!(kv_u32_arr, "attention.indexer.source_layers", &[1]);
+    let bench = layout == Layout::Bench;
+    if layout == Layout::Small {
+        add!(kv_u32, "block_count", 2);
+        add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
+        add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
+        add!(kv_u32_arr, "attention.indexer.source_layers", &[1]);
+    } else {
+        // Layer 2 reuses both selections and KV, layer 4 only KV. Layer 3
+        // selects candidate blocks for layer 4 and its own top-k independently.
+        add!(kv_u32, "block_count", 5);
+        add!(kv_u32_arr, "attention.compress_ratios", &[0, 2, 2, 1, 1]);
+        add!(kv_u32_arr, "attention.kv_source_layers", &[1, 3]);
+        add!(kv_u32_arr, "attention.indexer.source_layers", &[1, 3, 4]);
+        add!(kv_u32, "attention.indexer.candidate_source_layer", 3);
+        add!(kv_u32, "attention.indexer.candidate_block_size", if bench { 8 } else { 2 });
+        add!(kv_u32, "attention.indexer.candidate_top_k_blocks", if bench { 128 } else { 3 });
+    }
+    add!(kv_u32, "context_length", if bench { 65536 } else { 256 });
     add!(kv_u32, "embedding_length", N_EMBD as u32);
     add!(kv_u32, "attention.head_count", 4);
-    add!(kv_u32, "attention.key_length", 32);
+    add!(kv_u32, "attention.key_length", if bench { 128 } else { 32 });
     add!(kv_u32, "rope.dimension_count", 16);
     add!(kv_u32, "attention.q_lora_rank", 32);
     add!(kv_u32, "attention.output_group_count", 2);
     add!(kv_u32, "attention.output_lora_rank", 16);
     add!(kv_f32, "attention.layer_norm_rms_epsilon", 1e-6);
-    add!(kv_u32, "attention.sliding_window", 4);
+    add!(kv_u32, "attention.sliding_window", if bench { 128 } else { 4 });
     add!(kv_u32, "hyper_connection.count", 4);
     add!(kv_f32, "hyper_connection.epsilon", 1e-6);
     add!(kv_u32, "hyper_connection.sinkhorn_iterations", 20);
@@ -91,17 +107,17 @@ fn metadata() -> (Vec<u8>, u64) {
     add!(kv_u32, "expert_gating_func", 3);
     add!(kv_u32, "expert_weights_norm", 1);
     add!(kv_f32, "expert_weights_scale", 1.5);
-    add!(kv_f32_arr, "swiglu_clamp_exp", &[10.0, 0.0]);
-    add!(kv_f32_arr, "swiglu_clamp_shexp", &[10.0, 0.0]);
+    add!(kv_f32_arr, "swiglu_clamp_exp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if layout == Layout::Small { 2 } else { 5 }]);
+    add!(kv_f32_arr, "swiglu_clamp_shexp", &[10.0, 0.0, 10.0, 0.0, 10.0][..if layout == Layout::Small { 2 } else { 5 }]);
     add!(kv_f32, "rope.freq_base", 10000.0);
     add!(kv_f32, "attention.compress_rope_freq_base", 160000.0);
     add!(kv_f32, "rope.scaling.factor", 4.0);
     add!(kv_u32, "rope.scaling.original_context_length", 64);
     add!(kv_f32, "rope.scaling.yarn_beta_fast", 32.0);
     add!(kv_f32, "rope.scaling.yarn_beta_slow", 1.0);
-    add!(kv_u32, "attention.indexer.head_count", 2);
-    add!(kv_u32, "attention.indexer.key_length", 16);
-    add!(kv_u32, "attention.indexer.top_k", 8);
+    add!(kv_u32, "attention.indexer.head_count", if bench { 32 } else { 2 });
+    add!(kv_u32, "attention.indexer.key_length", if bench { 128 } else { 16 });
+    add!(kv_u32, "attention.indexer.top_k", match layout { Layout::Small => 8, Layout::Sparse => 3, Layout::Bench => 512 });
     // Engram on layer 0: 3-grams, 2 heads per n-gram, 4 hashed columns of 8 floats.
     add!(kv_u32_arr, "ple.layers", &[0]);
     add!(kv_u32, "ple.ngram_size", 3);
@@ -116,8 +132,8 @@ fn metadata() -> (Vec<u8>, u64) {
 }
 
 /// Write the GGUF: every tensor F32 except the routed experts, which are Q8_0 when `q8`.
-fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
-    let (kv, n_kv) = metadata();
+fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, layout: Layout) {
+    let (kv, n_kv) = metadata(layout);
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3u32.to_le_bytes());
@@ -162,13 +178,22 @@ fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
 
 /// The model's file: the metadata alone fixes the tensor table (`DsConfig::expected_tensors`), so a first file with
 /// only `token_embd` (and the Engram table) gives the config that lists the rest.
-pub fn build(path: &std::path::Path, q8: bool) {
+fn build(path: &std::path::Path, q8: bool, layout: Layout) {
     // The Engram table too: a file with Engram metadata and no table does not open.
-    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false);
+    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false, layout);
     let cfg = DsConfig::from_gguf(&Gguf::open(path).unwrap()).unwrap();
-    write(path, &cfg.expected_tensors(), q8);
+    write(path, &cfg.expected_tensors(), q8, layout);
     let g = Gguf::open(path).unwrap();
     DsConfig::from_gguf(&g).unwrap().validate(&g).unwrap();
+}
+
+/// Generate a reproducible attention benchmark without downloading model weights.
+#[test]
+#[ignore = "set STRATA_DS_FIXTURE to a new GGUF path"]
+fn write_sparse_fixture() {
+    let path = std::path::PathBuf::from(std::env::var_os("STRATA_DS_FIXTURE").unwrap());
+    assert!(!path.exists());
+    build(&path, false, Layout::Bench);
 }
 
 const PROMPT: [u32; 16] = [3, 17, 42, 5, 9, 60, 1, 33, 12, 12, 48, 7, 25, 63, 2, 19];
@@ -216,7 +241,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
     std::fs::create_dir_all(&dir).unwrap();
     for q8 in [false, true] {
         let path = dir.join(format!("tiny_ds_{}.gguf", if q8 { "q8" } else { "f32" }));
-        build(&path, q8);
+        build(&path, q8, Layout::Small);
         let g = Gguf::open(&path).unwrap();
         mat::dev_free();
         set("STRATA_DS_GPU", None);
@@ -303,6 +328,9 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         set("STRATA_DS_GPU", None);
         set("STRATA_DS_GPU_EXPERTS", None);
     }
+    let _gpu = common::gpu_lock();
+    sparse_attention(&dir.join("sparse.gguf"));
+    compressed_scores();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -357,4 +385,96 @@ fn parallel_http(model: &std::path::Path, room: &str) {
         assert_eq!(request("/health", String::new())["slots"], 2);
         assert!(overlap, "both requests must be in flight at once");
     });
+}
+
+fn sparse_attention(path: &std::path::Path) {
+    build(path, false, Layout::Sparse);
+    let g = Gguf::open(path).unwrap();
+    let mut m = DsModel::new(&g).unwrap();
+    let step = |model: &mut DsModel| PROMPT.iter().map(|&t| model.step(t)).collect::<Vec<_>>();
+    let cpu = step(&mut m);
+    let mut dense = m.new_slot();
+    dense.cfg.idx_top_k = usize::MAX;
+    dense.cfg.cand_src = -1;
+    let all = step(&mut dense);
+    assert_eq!(&cpu[..3], &all[..3]);
+    assert!(worst(&cpu[3..], &all[3..]) > 1e-3);
+    let mut unfiltered = m.new_slot();
+    unfiltered.cfg.cand_src = -1;
+    let ungated = step(&mut unfiltered);
+    assert_eq!(&cpu[..6], &ungated[..6]);
+    assert!(worst(&cpu[6..], &ungated[6..]) > 1e-3);
+    for chunk in [2, 3, 5, 16] {
+        m.reset();
+        m.chunk = Some(chunk);
+        let y = m.prefill(&PROMPT);
+        assert!(worst(&cpu[15..], &[y]) < 1e-4, "chunk {chunk}");
+    }
+    drop((m, dense, unfiltered));
+    mat::dev_free();
+    set("STRATA_DS_GPU", Some("1"));
+    set("STRATA_DS_DEVICES", Some("0,0"));
+    // Place the source and a reader on different devices.
+    let bytes = g.tensors.iter().filter(|(n, t)| (n.starts_with("blk.0.") || n.starts_with("blk.1.")) &&
+        !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum::<usize>();
+    set("STRATA_DS_ROOM_GB", Some(&format!("{}", (bytes + 4096) as f64 / 1e9)));
+    let mut m = DsModel::new(&g).unwrap();
+    if mat::dev_info().is_some() {
+        assert_eq!(m.attn_cards(), [0, 0, 1, 1, 1]);
+        let gpu = step(&mut m);
+        let err = worst(&cpu, &gpu);
+        eprintln!("sparse two-device step: max |gpu - cpu| = {err:.2e}");
+        assert!(err < 1e-2);
+        let mut slot = m.new_slot();
+        m.reset();
+        m.chunk = Some(5);
+        slot.chunk = Some(7);
+        let (a, b) = std::thread::scope(|s| {
+            let other = s.spawn(|| slot.prefill(&PROMPT[..12]));
+            (m.prefill(&PROMPT), other.join().unwrap())
+        });
+        assert!(worst(&cpu[15..], &[a]) < 1e-2);
+        assert!(worst(&cpu[11..], &[b]) < 1e-2);
+    }
+    drop(m);
+    mat::dev_free();
+    for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_ROOM_GB"] { set(k, None); }
+}
+
+/// The real head layout. Ragged 64-query tiles where nt > nk must still
+/// score every complete pair, including the first tile of a prompt.
+fn compressed_scores() {
+    for (name, gpu) in common::backends() {
+        if !matches!(name, "cuda" | "hip") { continue; }
+        let g = &*gpu;
+        let (nh, hd) = (32, 128);
+        let mut seed = 41_u32;
+        let mut data = |n| (0..n).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 16777216.0 - 0.5
+        }).collect::<Vec<_>>();
+        for (start, nt, ratio) in [(7, 147, 2), (89, 69, 1), (385, 1, 2)] {
+            let nk = (start + nt) / ratio;
+            let (q, w, k) = (data(nt * nh * hd), data(nt * nh), data(nk * hd));
+            let (gq, gw, gk, out) = (g.alloc(4*q.len()).unwrap(), g.alloc(4*w.len()).unwrap(),
+                g.alloc(4*k.len()).unwrap(), g.alloc(4*nt*nk).unwrap());
+            g.put(&q, &gq, 0).unwrap();
+            g.put(&w, &gw, 0).unwrap();
+            g.put(&k, &gk, 0).unwrap();
+            g.put(&vec![f32::NAN; nt * nk], &out, 0).unwrap();
+            g.idx_score_range(gq.addr(), gw.addr(), gk.addr(), out.addr(), nt, nk, nh, hd, start, ratio).unwrap();
+            let got = g.get::<f32>(&out, 0, nt * nk).unwrap();
+            for t in 0..nt {
+                for j in 0..(start + t + 1) / ratio {
+                    let want: f32 = (0..nh).map(|h| {
+                        let query = &q[(t * nh + h) * hd..][..hd];
+                        let key = &k[j * hd..][..hd];
+                        rusting_strata::weights::dot(query, key).max(0.0) * w[t * nh + h]
+                    }).sum();
+                    let tol = if name == "hip" { 0.01 } else { 2e-5 };
+                    assert!((got[t * nk + j] - want).abs() < tol, "{name} nt={nt} t={t} j={j}");
+                }
+            }
+        }
+    }
 }

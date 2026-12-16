@@ -3833,14 +3833,14 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_wmma(const float* q, 
 // (64 keys, 64 queries), thread = 4 keys x 4 queries. The key tile stays in shared memory as [dim][key]; each head's
 // queries come in 4 slices of 32 dims as [dim][query], so a thread reads its 4 keys and its 4 queries as one float4
 // each. Every score sums its dims in order with fmaf, then its heads in order: the same arithmetic as one thread a
-// score. The queries are the last nt positions of the nk keys; a tile of keys after every query of the block is not
+// score. A key represents ratio tokens. A tile of keys after every query of the block is not
 // written (the caller reads each query's scores only up to its own position). Rows of 68 in shared memory keep the
 // transposing stores off one bank.
-extern "C" __global__ void idx_score(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh) {
+extern "C" __global__ void idx_score(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh, int p0, int ratio) {
     __shared__ __align__(16) float ks[128 * 68];
     __shared__ __align__(16) float qs[32 * 68];
     int j0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, kx = (tid & 15) * 4, qy = (tid >> 4) * 4;
-    if (j0 > nk - nt + t0 + 63) return;
+    if ((j0 + 1) * ratio > p0 + t0 + 64) return;
     for (int i = tid; i < 64 * 128; i += 256) {
         int r = i >> 7, d = i & 127;
         ks[d * 68 + r] = j0 + r < nk ? k[(size_t)(j0 + r) * 128 + d] : 0.0f;
@@ -3883,14 +3883,14 @@ extern "C" __global__ void idx_score(const float* q, const float* w, const float
 // Per head, wave w computes the 16 x 16 score tiles of queries 16 (w >> 1) .. +16 and keys 32 (w & 1) .. +32 over the
 // 128 dims (f16 products, f32 sums) and adds max(score, 0) * weight to its sums, heads in order. The products are
 // rounded to f16 where `idx_score` multiplies in f32, so near-equal scores can change order. Needs nh <= 64.
-extern "C" __global__ void __launch_bounds__(256) idx_score_wmma(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh) {
+extern "C" __global__ void __launch_bounds__(256) idx_score_wmma(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh, int p0, int ratio) {
 #if GEMM_WMMA
     __shared__ __align__(16) u16 ks[64 * 136];
     __shared__ __align__(16) u16 qs[64 * 136];
     __shared__ float ws[64 * 64];
     const int j0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, wv = tid >> 5, l = tid & 31, l16 = l & 15;
     const int w0 = STRATA_WMMA_K0(l), qt = wv >> 1, kt0 = 2 * (wv & 1);
-    if (j0 > nk - nt + t0 + 63) return;
+    if ((j0 + 1) * ratio > p0 + t0 + 64) return;
     for (int i = tid; i < 64 * 32; i += 256) {
         int r = i >> 5, c = (i & 31) * 4;
         float4 v = j0 + r < nk ? *(const float4*)(k + (size_t)(j0 + r) * 128 + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
