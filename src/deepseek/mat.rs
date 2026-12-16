@@ -25,6 +25,8 @@ impl<'a> KeyRows<'a> {
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
     mod dispatch;
+    pub(crate) use dispatch::run_cards;
+    mod experts;
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -43,6 +45,7 @@ pub(crate) mod dev {
     type FreeTs = std::collections::BTreeSet<usize>;
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
     pub(crate) struct Part {
+        index: usize,
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
@@ -91,6 +94,7 @@ pub(crate) mod dev {
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
+        gpu_pool: Option<rayon::ThreadPool>,
         pub ex: std::collections::HashMap<usize, usize>,
         pub exs: Vec<(u32, usize, u64, f32)>,
         uploaded: std::collections::HashMap<(usize, usize), u32>,
@@ -392,7 +396,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
+            Some(Part { index: i, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
         Some(Dev { parts, ..Default::default() })
     }
@@ -743,24 +747,10 @@ pub(crate) mod dev {
         }
         /// `weights` as tensors for the GEMV: a view of each matrix (the staged ones live in the buffer returned first).
         pub(crate) fn tensors(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
-            let (b, ptrs) = self.weights(p, sides)?;
-            let ts = sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect();
-            Some((b, ts))
+            p.tensors(sides, false)
         }
-        /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
-        /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
-        /// allocation a matrix costs Vulkan over a millisecond each.
         pub(crate) fn weights(&self, p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<u64>)> {
-            let pad = |m: &Mat| m.data.len().next_multiple_of(64);
-            let all = || sides.iter().flat_map(|s| s.iter());
-            let n: usize = all().filter(|m| m.gpu == Some(STAGED)).map(pad).sum();
-            let b = if n == 0 { Buf::new(0, 0, ()) } else { p.be.alloc(n).ok()? };
-            let mut off = 0;
-            let ptrs = all().map(|m| Some(match m.gpu? {
-                STAGED => { p.be.htod(m.data, &b, off).ok()?; off += pad(m); b.addr() + (off - pad(m)) as u64 }
-                t => self.tensor(t).ptr,
-            })).collect::<Option<Vec<_>>>()?;
-            Some((b, ptrs))
+            p.weights(sides, false)
         }
         /// Inkling's routed experts of one token in one round trip: `gus[i]` x (n gates, then n ups), the activation
         /// on the device (`Backend::situ`, the gate and up rows of expert i times `gs[i]`), then `downs[i]` of that.
@@ -808,50 +798,9 @@ pub(crate) mod dev {
         /// once for all the tokens. The down outputs [expert][token][rows].
         pub fn swiglu_experts(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
             let d = self.part_of(gs.first()?)?;
-            self.swiglu_experts_on(d, gs, us, downs, x, nt, lim)
+            self.parts[d].swiglu_experts(gs, us, downs, x, nt, lim)
         }
 
-        pub(crate) fn swiglu_experts_on(&self, d: usize, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
-            if gs.is_empty() || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
-            if gs.iter().chain(us).chain(downs).any(|m| m.gpu != Some(STAGED) && self.part_of(m) != Some(d)) { return None; }
-            let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
-            if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
-            p.be.put(x, &p.x, 0).ok()?;
-            let ((owned, ts), at) = (self.tensors(p, &[gs, us, downs])?, |i: usize| p.y.addr() + (4 * i) as u64);
-            let mv = |w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(w, x, y) } else { p.be.gemvn(w, x, xs, y, ys, nt) };
-            let (cols, gu) = (gs[0].cols, ne * nt * nf);
-            let refs: Vec<&GpuTensor> = ts.iter().collect();
-            if nt > 1 || self.gemv_many(p, &refs[..2 * ne], p.x.addr(), 0, 2 * ne, at(0)).is_none() {
-                for i in 0..ne {
-                    mv(&ts[i], p.x.addr(), cols, at(i * nt * nf), nf).ok()?;
-                    mv(&ts[ne + i], p.x.addr(), cols, at(gu + i * nt * nf), nf).ok()?;
-                }
-            }
-            if lim > 1e-6 { p.be.swiglu_clamp(at(0), at(gu), gu, lim).ok()?; }
-            else { p.be.swiglu(at(0), at(gu), gu).ok()?; }
-            if nt > 1 || self.gemv_many(p, &refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
-                for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
-            }
-            trip();
-            let y = p.be.get(&p.y, 2 * gu, ne * nt * nl).ok()?;
-            drop(owned);
-            Some(y)
-        }
-        /// `Backend::moe_gemv` over matrices of one shape wherever they sit: y + j * rows = W_j x[j / xg] (rows `xs`
-        /// apart) for each W_j of `ws`, in one launch in place of one a matrix. The ids go to the last `IDS` words of
-        /// `p.y`. None (the caller runs its loop) off CUDA, on mixed shapes, scaled weights or offsets past i32.
-        /// ponytail: CUDA only; the Vulkan moe_gemv's id * stride may not be 64-bit, check before enabling it there.
-        fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
-            let w0 = ws.first()?;
-            if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
-            let base = ws.iter().map(|w| w.ptr).min()?;
-            let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
-            let g = ws.iter().fold(0, |g, w| gcd(g, w.ptr - base)).max(1);
-            let ids = ws.iter().map(|w| i32::try_from((w.ptr - base) / g).ok()).collect::<Option<Vec<_>>>()?;
-            let at = p.y.len() / 4 - IDS;
-            p.be.put(&ids, &p.y, at).ok()?;
-            p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g as usize, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
-        }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
         fn part_of(&self, m: &Mat) -> Option<usize> {
@@ -956,144 +905,9 @@ pub(crate) mod dev {
         /// is on another GPU or the chunk does not fit.
         pub fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
             let d = self.part_of(gates.first()?)?;
-            self.swiglu_chunk_on(d, gates, ups, downs, pairs, x, k, lim)
+            self.parts[d].swiglu_chunk(gates, ups, downs, pairs, x, k, lim)
         }
 
-        pub(crate) fn swiglu_chunk_on(&self, d: usize, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            use crate::backend::GEMM_BM;
-            if gates.is_empty() || [ups.len(), downs.len(), pairs.len()].iter().any(|&n| n != gates.len()) { return None; }
-            if gates.iter().chain(ups).chain(downs).any(|m| (m.gpu != Some(STAGED) && self.part_of(m) != Some(d)) || m.scale != 1.0) { return None; }
-            let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
-            let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
-            // GEMM tiles [weights, first pair | pairs << 32] of the gates, the ups, the downs.
-            let (mut tiles, mut xrow) = (vec![], vec![]);
-            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
-            let sides = [gates, ups, downs];
-            let shape = |m: &Mat| (m.rows, m.cols);
-            if gates.iter().chain(ups).any(|m| shape(m) != (nf, nl)) || downs.iter().any(|m| shape(m) != (nl, nf)) { return None; }
-            // Experts with a staged matrix stream through three VRAM slots (on CUDA, where the copies overlap the
-            // GEMMs): the resident experts first, then groups that fit a slot. Elsewhere `weights` copies them all.
-            let staged = |i: usize| sides.iter().map(|s| if s[i].gpu == Some(STAGED) { s[i].data.len().next_multiple_of(256) } else { 0 }).sum::<usize>();
-            let stream = p.be.beside_overlaps() && (0..gates.len()).any(|i| staged(i) > 0) && (0..gates.len()).all(|i| staged(i) <= SLOT);
-            let slots = if stream {
-                let mut b = p.slots.lock().unwrap();
-                if b.len() < 3 * SLOT { *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ())); }
-                (b.len() >= 3 * SLOT).then(|| b.clone())
-            } else { None };
-            let mut order: Vec<usize> = (0..gates.len()).collect();
-            // groups: (first, end) in `order`; copies: per group (host bytes, offset in the group's slot)
-            let (mut groups, mut copies): (Vec<(usize, usize)>, Vec<Vec<(&[u8], usize)>>) = (vec![], vec![]);
-            let mut at_of = vec![0u64; 3 * gates.len()];
-            let owned = match &slots {
-                Some(sb) => {
-                    order.sort_by_key(|&i| staged(i) > 0);
-                    let mut fill = SLOT;
-                    for (o, &i) in order.iter().enumerate() {
-                        for (side, mats) in sides.iter().enumerate() {
-                            if mats[i].gpu != Some(STAGED) { at_of[3 * i + side] = self.tensor(mats[i].gpu?).ptr; }
-                        }
-                        if staged(i) == 0 { continue; }
-                        if fill + staged(i) > SLOT { groups.push((o, o)); copies.push(vec![]); fill = 0; }
-                        let g = groups.len() - 1;
-                        groups[g].1 = o + 1;
-                        for (side, mats) in sides.iter().enumerate() {
-                            if mats[i].gpu != Some(STAGED) { continue; }
-                            at_of[3 * i + side] = sb.addr() + ((g % 3) * SLOT + fill) as u64;
-                            copies[g].push((mats[i].data, (g % 3) * SLOT + fill));
-                            fill += mats[i].data.len().next_multiple_of(256);
-                        }
-                    }
-                    Buf::new(0, 0, ())
-                }
-                None => {
-                    let (owned, ptrs) = self.weights(p, &sides)?;
-                    for (j, a) in ptrs.into_iter().enumerate() { at_of[3 * (j % gates.len()) + j / gates.len()] = a; }
-                    owned
-                }
-            };
-            // per expert in `order`: its first tile and its first pair
-            let (mut tile_at, mut pair_at) = (vec![0usize; gates.len() + 1], vec![0usize; gates.len() + 1]);
-            for side in 0..3 {
-                let mut m0 = 0;
-                for (o, &i) in order.iter().enumerate() {
-                    let ps = &pairs[i];
-                    if side == 0 { (tile_at[o], pair_at[o]) = (tiles.len() / 2, m0); }
-                    for at in (0..ps.len()).step_by(GEMM_BM) {
-                        tiles.extend([at_of[3 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
-                    }
-                    m0 += ps.len();
-                }
-                if side == 0 { (tile_at[gates.len()], pair_at[gates.len()]) = (tiles.len() / 2, m0); }
-            }
-            for &i in &order {
-                for &(t, j, w) in &pairs[i] {
-                    (wts[t * k + j], inv[t * k + j]) = (w, xrow.len() as i32);
-                    xrow.push(t as i32);
-                }
-            }
-            let (n_tiles, ints) = (tiles.len() / 6, 2 * tiles.len());
-            if ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
-            // A chunk whose activations do not fit the scratch (more than about 1950 tokens of 2560) gets its own
-            // buffer for this call, as `rows` does, instead of each expert going through a round trip of its own.
-            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
-            let xd = xb.as_ref().unwrap_or(&p.x);
-            // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
-            // A clamp keeps the ups apart (after the down rows) for the `swiglu_clamp` launch.
-            let clamp = lim > 0.0;
-            let b = p.be.alloc(4 * (nt * nl + np * (nf + nl) + if clamp { np * nf } else { 0 })).ok()?;
-            let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
-            let (act, down, upr) = (nt * nl, nt * nl + np * nf, nt * nl + np * (nf + nl));
-            p.be.put(x, xd, 0).ok()?;
-            p.be.put(&tiles, &p.y, 0).ok()?;
-            p.be.put(&xrow, &p.y, ints).ok()?;
-            p.be.put(&wts, &p.y, ints + np).ok()?;
-            p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
-            // Shared experts often use a higher-precision quant than routed
-            // experts. Batch each run of equal formats and combine them all
-            // on the card, in the original per-token selection order.
-            let types = |o: usize| sides.map(|side| side[order[o]].ty);
-            let run = |mut a: usize, b: usize| -> Option<()> {
-                while a < b {
-                    let [gt, ut, dt] = types(a);
-                    let end = (a + 1..b).find(|&o| types(o) != [gt, ut, dt]).unwrap_or(b);
-                    let (t0, nn, p0, pn) = (tile_at[a], tile_at[end] - tile_at[a], pair_at[a], pair_at[end] - pair_at[a]);
-                    a = end;
-                    if nn == 0 { continue; }
-                    p.be.gemm(gt, nf, nl, ia(4 * t0), nn, xd.addr(), nl, nt, ia(ints), ya(act), nf, 0).ok()?;
-                    if clamp {
-                        p.be.gemm(ut, nf, nl, ia(4 * (n_tiles + t0)), nn, xd.addr(), nl, nt, ia(ints), ya(upr), nf, 0).ok()?;
-                        p.be.swiglu_clamp(ya(act + p0 * nf), ya(upr + p0 * nf), pn * nf, lim).ok()?;
-                    } else {
-                        p.be.gemm(ut, nf, nl, ia(4 * (n_tiles + t0)), nn, xd.addr(), nl, nt, ia(ints), ya(act), nf, 1).ok()?;
-                    }
-                    p.be.gemm(dt, nl, nf, ia(4 * (2 * n_tiles + t0)), nn, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
-                }
-                Some(())
-            };
-            match &slots {
-                None => run(0, gates.len())?,
-                Some(sb) => {
-                    // Step s: the GEMMs of group s - 2 (whose copies the stream waits for after step s - 1), then the
-                    // copies of group s into the slot of group s - 3 (its GEMMs queued before this step's copies).
-                    let ng = groups.len();
-                    for st in 0..ng + 2 {
-                        p.be.beside(&mut || {
-                            let e = || anyhow::anyhow!("swiglu_chunk");
-                            if st == 1 { run(0, groups[0].0).ok_or_else(e)?; }
-                            if st >= 2 { run(groups[st - 2].0, groups[st - 2].1).ok_or_else(e)?; }
-                            if st < ng { for &(d, off) in &copies[st] { p.be.htod(d, sb, off)?; } }
-                            Ok(())
-                        }).ok()?;
-                    }
-                    p.be.beside_join().ok()?;
-                }
-            }
-            p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
-            trip();
-            let y = p.be.get(&b, 0, nt * nl).ok()?;
-            drop(owned);
-            Some(y)
-        }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
@@ -1237,7 +1051,7 @@ pub(crate) mod dev {
             };
             // nt <= 4: every (token, head) in one launch; the absorbed query rows are kl apart (`mla_attn` with qp).
             let per_head = |ms: &[Mat]| -> Option<Vec<&GpuTensor>> { (0..nt * nh).map(|j| Some(self.tensor(ms[j % nh].gpu?))).collect() };
-            let many = |ms: &[Mat], x: u64, xs: usize, y: u64| nt <= 4 && per_head(ms).and_then(|ws| self.gemv_many(&self.parts[0], &ws, x, xs, 1, y)).is_some();
+            let many = |ms: &[Mat], x: u64, xs: usize, y: u64| nt <= 4 && per_head(ms).and_then(|ws| self.parts[0].gemv_many(&ws, x, xs, 1, y)).is_some();
             if !many(kb, a(0), kd, a(1)) {
                 for (h, m) in kb.iter().enumerate() { mm(m, a(0) + 4 * (h * kd) as u64, nh * kd, a(1) + 4 * (h * kl) as u64, nh * kl)?; }
             }

@@ -67,6 +67,7 @@ impl Dev {
         let evict = !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
         let lfu = evict && std::env::var_os("STRATA_DS_LFU").is_some();
         let mut cpu = (misses as f32 * share).round() as usize;
+        let mut next_stage = preferred;
         for (mats, card) in weights.iter_mut().zip(&mut cards) {
             if mats.iter().all(|m| m.gpu.is_some()) { continue; }
             if cpu > 0 {
@@ -74,6 +75,12 @@ impl Dev {
                 *card = None;
                 for m in mats { m.gpu = None; }
                 continue;
+            }
+            // Fully cold experts have no placement constraint. Spread their
+            // PCIe transfers and computation across the selected devices.
+            if self.parts.len() > 1 && mats.iter().all(|m| m.gpu.is_none()) {
+                *card = Some(next_stage);
+                next_stage = (next_stage + 1) % self.parts.len();
             }
             let d = card.unwrap();
             for m in mats.iter_mut().filter(|m| m.gpu.is_none()) {
@@ -103,4 +110,64 @@ impl Dev {
         }
         (cards, misses)
     }
+}
+
+/// Dispatch in device order and return in the same order, independent of
+/// completion order. One card takes the direct path. A separate pool avoids
+/// blocking behind CPU matmuls or work waiting for the device lock.
+pub(crate) fn run_cards<T: Sync>(
+    groups: &std::collections::BTreeMap<usize, T>,
+    run: impl Fn(&Part, &T) -> Option<Vec<f32>> + Sync,
+) -> Vec<Option<Vec<f32>>> {
+    if groups.is_empty() { return vec![]; }
+    let Some(dev) = get() else { return vec![None; groups.len()] };
+    let mut dev = dev.lock().unwrap();
+    let Dev { parts, gpu_pool, .. } = &mut *dev;
+    on_parts(parts, gpu_pool, groups, run)
+}
+
+fn on_parts<P: Send, T: Sync, R: Send>(
+    parts: &mut [P],
+    gpu_pool: &mut Option<rayon::ThreadPool>,
+    groups: &std::collections::BTreeMap<usize, T>,
+    run: impl Fn(&P, &T) -> R + Sync,
+) -> Vec<R> {
+    if let Some((&d, batch)) = groups.first_key_value() && groups.len() == 1 {
+        return vec![run(&parts[d], batch)];
+    }
+    if gpu_pool.is_none() {
+        *gpu_pool = rayon::ThreadPoolBuilder::new().num_threads(parts.len())
+            .thread_name(|i| format!("ds-gpu-{i}")).build().ok();
+    }
+    let jobs = parts.iter_mut().enumerate().filter_map(|(i, part)| groups.get(&i).map(|g| (part, g))).collect::<Vec<_>>();
+    debug_assert_eq!(jobs.len(), groups.len());
+    if let Some(pool) = gpu_pool {
+        let run = &run;
+        pool.install(|| jobs.into_par_iter().map(|(p, g)| run(p, g)).collect())
+    } else {
+        jobs.into_iter().map(|(p, g)| run(p, g)).collect()
+    }
+}
+
+#[test]
+fn split_devices_overlap_and_return_in_device_order() {
+    use std::{collections::BTreeMap, sync::Condvar, time::Duration};
+    // A worker cannot return until the other has entered. Avoid depending on
+    // wall-clock speed or the number of threads in the CPU matmul pool.
+    let mut parts = [10, 20, 30];
+    let mut pool = None;
+    let jobs = BTreeMap::from([(2, 1), (0, 7)]);
+    let entered = Mutex::new(0);
+    let cv = Condvar::new();
+    let out = on_parts(&mut parts, &mut pool, &jobs, |p, j| {
+        let mut n = entered.lock().unwrap();
+        *n += 1;
+        cv.notify_all();
+        let (n, _) = cv.wait_timeout_while(n, Duration::from_secs(3), |n| *n < 2).unwrap();
+        assert_eq!(*n, 2, "both cards should run at once");
+        p + j
+    });
+    assert_eq!(out, [17, 31]);
+    let one = BTreeMap::from([(1, 2)]);
+    assert_eq!(on_parts(&mut parts, &mut pool, &one, |p, j| p * j), [40]);
 }

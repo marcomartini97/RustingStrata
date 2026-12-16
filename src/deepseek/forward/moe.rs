@@ -49,10 +49,11 @@ impl<'a> DsModel<'a> {
         let gpu_side = || {
             let t = std::time::Instant::now();
             let mut mix = vec![0f32; n];
-            for (&device, group) in &on_gpu {
+            let results = dev::run_cards(&on_gpu, |card, group| {
                 let col = |i: usize| group.iter().map(|x| [x.0, x.1, x.2][i]).collect::<Vec<_>>();
-                let dy = dev::get().and_then(|d| d.lock().unwrap()
-                    .swiglu_experts_on(device, &col(0), &col(1), &col(2), cur, 1, lim));
+                card.swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim)
+            });
+            for (group, dy) in on_gpu.values().zip(results) {
                 if let Some(dy) = dy {
                     for (x, row) in group.iter().zip(dy.chunks_exact(n)) {
                         for (m, &v) in mix.iter_mut().zip(row) { *m += x.3 * v; }
@@ -159,11 +160,12 @@ impl<'a> DsModel<'a> {
             let mut out = Vec::new();
             let mut sum: Option<Vec<f32>> = None;
             let x = if on_gpu.is_empty() { vec![] } else { xs.concat() };
-            for (&device, group) in &on_gpu {
+            let results = dev::run_cards(&on_gpu, |card, group| {
                 let col = |i: usize| group.iter().map(|g| g.1[i]).collect::<Vec<_>>();
                 let pairs = group.iter().map(|(e, _)| by_e[*e].clone()).collect::<Vec<_>>();
-                let dy = dev::get().and_then(|d| d.lock().unwrap()
-                    .swiglu_chunk_on(device, &col(0), &col(1), &col(2), &pairs, &x, k, lim));
+                card.swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &x, k, lim)
+            });
+            for (group, dy) in on_gpu.values().zip(results) {
                 if let Some(dy) = dy {
                     if let Some(s) = &mut sum { for (o, v) in s.iter_mut().zip(dy) { *o += v; } }
                     else { sum = Some(dy); }
