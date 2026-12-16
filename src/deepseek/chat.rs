@@ -32,6 +32,44 @@ fn every_cuda_device_by_default() {
     assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
 }
 
+fn with_images(text: &str, count: usize) -> String {
+    if count == 0 { return text.into(); }
+    let mark = crate::chat::IMAGE_MARK;
+    if text.contains("<image>") { return text.replace("<image>", mark); }
+    format!("{}{text}", format!("{mark}\n\n").repeat(count))
+}
+
+/// Keep actual features separate from the token history. An image row is never a vocabulary lookup.
+fn prompt(supports_images: bool, width: usize, tok: &Tokenizer, text: &str, images: &[&str], path: Option<&std::path::Path>, ctx: usize)
+    -> anyhow::Result<(Vec<u32>, Vec<Vec<f32>>)>
+{
+    use crate::vision;
+    use anyhow::{Context, ensure};
+    if images.is_empty() { return Ok((tok.encode(text)?, vec![])); }
+    ensure!(supports_images, "DeepSeek image input needs the 1214 text weights with vision routing bias");
+    let mark = crate::chat::IMAGE_MARK;
+    ensure!(text.matches(mark).count() == images.len(), "image placeholder count differs from the number of images");
+    let p = vision::VisionProjector::open(path.context("DeepSeek images need a deepseek41v mmproj")?)?;
+    ensure!(p.cfg().kind == vision::ProjectorKind::DeepSeek41V, "expected a deepseek41v projector");
+    vision::validate_projection(p.cfg(), width)?;
+    let mut parts = text.split(mark);
+    let mut ids = tok.encode(parts.next().unwrap())?;
+    let mut features = Vec::new();
+    for (src, rest) in images.iter().zip(parts) {
+        ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for deepseek41");
+        let img = vision::load_image(src)?;
+        let (n, _) = p.count_tokens(img.width() as usize, img.height() as usize)?;
+        let tail = tok.encode(rest)?;
+        let total = ids.len() + n + tail.len();
+        ensure!(total <= ctx, "{}", crate::serve::too_long(total, ctx));
+        let (block, _, _) = vision::encode_image(&p, &img)?;
+        ids.extend(std::iter::repeat_n(super::forward::IMAGE, block.len()));
+        features.extend(block);
+        ids.extend(tail);
+    }
+    Ok((ids, features))
+}
+
 /// Decode bytes once. Only an incomplete UTF-8 suffix crosses a token
 /// boundary. Invalid sequences follow String::from_utf8_lossy.
 #[derive(Default)]
@@ -94,10 +132,10 @@ fn decode_partial_characters_and_invalid_bytes() {
 
 /// Greedy CLI output. Return the final token if it was printed at the
 /// generation limit but has not yet been consumed by the model.
-fn print_reply(m: &mut DsModel, tok: &Tokenizer, ids: &[u32], n: usize) -> anyhow::Result<Option<u32>> {
+fn print_reply(m: &mut DsModel, tok: &Tokenizer, ids: &[u32], features: &[Vec<f32>], n: usize) -> anyhow::Result<Option<u32>> {
     anyhow::ensure!(!ids.is_empty(), "cannot encode an empty prompt");
     let eos = tok.eos_ids();
-    let mut logits = m.prefill(ids);
+    let mut logits = m.prefill_images(ids, features)?;
     let mut pieces = Pieces::default();
     let mut pending = None;
     for i in 0..n {
@@ -117,15 +155,25 @@ fn print_reply(m: &mut DsModel, tok: &Tokenizer, ids: &[u32], n: usize) -> anyho
 
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize, chunk: Option<usize>) -> anyhow::Result<()> {
+    generate_images(g, prompt, n, &[], None, chunk)
+}
+
+pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj: Option<&std::path::Path>, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
-    print_reply(&mut m, &tok, &tok.encode(prompt)?, n)?;
+    let sources: Vec<_> = images.iter().map(String::as_str).collect();
+    let (ids, features) = prompt(m.supports_images(), m.cfg.n_embd, &tok, &with_images(text, images.len()), &sources, mmproj, ctx_limit(g))?;
+    print_reply(&mut m, &tok, &ids, &features, n)?;
     Ok(())
 }
 
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Option<usize>) -> anyhow::Result<()> {
+    chat_images(g, system, n, think, &[], None, chunk)
+}
+
+pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, images: &[String], mmproj: Option<&std::path::Path>, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
@@ -145,15 +193,16 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Opti
         // the end-of-sentence token and the next user turn (earlier think blocks stay in the cache).
         let text = if first {
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
-            msgs.push(Msg::new("user", line));
+            msgs.push(Msg::new("user", &with_images(line, images.len())));
             tpl.render(&msgs, &[], think, false, true)
         } else {
             format!("<｜end▁of▁sentence｜><｜User｜>{line}<｜Assistant｜>{}", if think { "<think>" } else { "</think>" })
         };
+        let sources: Vec<_> = if first { images.iter().map(String::as_str).collect() } else { vec![] };
+        let (mut ids, features) = prompt(m.supports_images(), m.cfg.n_embd, &tok, &text, &sources, mmproj, ctx_limit(g))?;
         first = false;
-        let mut ids = tok.encode(&text)?;
         if let Some(last) = pending.take() { ids.insert(0, last); }
-        pending = print_reply(&mut m, &tok, &ids, n)?;
+        pending = print_reply(&mut m, &tok, &ids, &features, n)?;
     }
     Ok(())
 }
@@ -197,12 +246,18 @@ fn pick_most_reuse_else_least_recent() {
 /// already holds the longest prefix of its prompt, so a conversation keeps its cache whichever worker answers it.
 pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>,
     count: usize, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>) -> anyhow::Result<Vec<Worker<'a>>> {
+    workers_images(g, tok, name, chunk, count, stats, None)
+}
+
+pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>,
+    count: usize, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>, mmproj: Option<std::path::PathBuf>) -> anyhow::Result<Vec<Worker<'a>>> {
     use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
     ds_defaults();
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let ctx = ctx_limit(g);
+    let (supports, width) = (m.supports_images(), m.cfg.n_embd);
     stats.lock().unwrap().slot_list = (0..count).map(|id| crate::serve::SlotSnapshot {
         id, n_ctx: ctx, is_processing: false, n_ctx_processed: 0, n_cache_tokens: 0,
         owner: 0, search_start: 0, n_evaluated_tokens: 0,
@@ -212,18 +267,21 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
     let pool = Arc::new(Mutex::new(slots.into_iter().map(|model| Some(Seq { model, owner: None, used: 0 })).collect::<Vec<_>>()));
     let clock = Arc::new(AtomicU64::new(0));
     Ok((0..count).map(|_| {
+        let mmproj = mmproj.clone();
         let (stats, pool, clock) = (stats.clone(), pool.clone(), clock.clone());
         Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
             use anyhow::Context;
-            let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true))
-                .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+            let text = Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true);
+            let images: Vec<_> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
+            let (ids, features) = prompt(supports, width, tok, &text, &images, mmproj.as_deref(), ctx)?;
+            anyhow::ensure!(!ids.is_empty(), "cannot encode prompt");
             let (id, mut seq) = {
                 let mut p = pool.lock().unwrap();
-                let idle: Vec<_> = p.iter().map(|s| s.as_ref().map(|s| (s.owner, s.model.reusable(&ids), s.used))).collect();
+                let idle: Vec<_> = p.iter().map(|s| s.as_ref().map(|s| (s.owner, if images.is_empty() { s.model.reusable(&ids) } else { 0 }, s.used))).collect();
                 let id = pick(&idle, q.owner).context("no idle DeepSeek sequence")?;
                 (id, p[id].take().unwrap())
             };
-            if seq.owner != Some(q.owner) { seq.model.reset(); seq.owner = Some(q.owner); }
+            if !images.is_empty() || seq.owner != Some(q.owner) { seq.model.reset(); seq.owner = Some(q.owner); }
             let mut model = seq.model;
             {
                 let mut st = stats.lock().unwrap();
@@ -233,8 +291,8 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
                 slot.n_cache_tokens = model.toks.len();
                 slot.n_ctx_processed = model.toks.len();
             }
-            let result = respond(&mut model, tok, name, ctx, c, q, &ids);
-            if result.is_err() { model.reset(); }
+            let result = respond(&mut model, tok, name, ctx, c, q, &ids, &features);
+            if result.is_err() || !images.is_empty() { model.reset(); }
             {
                 let mut st = stats.lock().unwrap();
                 let slot = &mut st.slot_list[id];
@@ -249,7 +307,7 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
 }
 
 fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
-    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, ids: &[u32]) -> anyhow::Result<crate::serve::Done> {
+    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, ids: &[u32], features: &[Vec<f32>]) -> anyhow::Result<crate::serve::Done> {
     use serde_json::json;
     let eos = tok.eos_ids();
     let mut lim = crate::grammar::Constraint::new(q, tok)?;
@@ -263,8 +321,8 @@ fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
     let mut logits = match ready {
         Some(l) => l,
         None => {
-            let l = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
-            m.mark(Some(&l));
+            let l = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], features))?;
+            if features.is_empty() { m.mark(Some(&l)); }
             l
         }
     };

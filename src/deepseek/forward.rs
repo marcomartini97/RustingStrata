@@ -40,6 +40,7 @@ struct Layer<'a> {
     ffn_norm: Vec<f32>,
     gate_inp: Mat<'a>,
     bias: Vec<f32>,
+    vision_bias: Option<Vec<f32>>,
     gexps: Mat<'a>,
     uexps: Mat<'a>,
     dexps: Mat<'a>,
@@ -115,6 +116,8 @@ fn raw_range(start: usize, pos: usize, window: usize) -> std::ops::Range<usize> 
     let base = start.saturating_sub(window);
     (pos + 1).saturating_sub(window) - base..pos + 1 - base
 }
+/// Image marker for prefill_images. Outside the vocabulary so an image also breaks the next text n-gram.
+pub const IMAGE: u32 = u32::MAX;
 
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
@@ -153,22 +156,17 @@ impl<'a> DsModel<'a> {
             AttnKind::Window => Rope::new(cfg.rope_base, 1.0, 0.0, cfg.n_rot, 0, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
             _ => Rope::new(cfg.compress_rope_base, 1.0 / cfg.yarn_factor, 1.0, cfg.n_rot, cfg.yarn_orig_ctx as u32, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
         };
-        // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
-        // 80% default below that so a smaller card keeps room to stage experts.
-        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
-        // Initialise the device budget before placing the first matrix. Lookup
-        // tables are read by row from the mmap, never by a device matmul.
-        if let Some(dev) = super::mat::dev::get() {
-            let plain: usize = g.tensors.iter().filter(|(name, t)| t.dims.len() == 2 &&
-                !name.contains("_exps") && (name.starts_with("blk.") || name.as_str() == "output.weight"))
-                .map(|(_, t)| g.bytes(t).len()).sum();
-            dev.lock().unwrap().split_plain(plain);
+        let mut sizes = vec![0; cfg.n_layer];
+        for (name, tensor) in &g.tensors {
+            if tensor.dims.len() != 2 || name.contains("_exps") { continue; }
+            if let Some(il) = name.strip_prefix("blk.").and_then(|s| s.split('.').next()?.parse::<usize>().ok()) {
+                if let Some(size) = sizes.get_mut(il) { *size += g.bytes(tensor).len(); }
+            }
         }
+        super::mat::dev::init(Some(&sizes));
         let mut layers = vec![];
-        for il in 0..cfg.n_layer {
-            // A layer's plain weights on one GPU: its attention then runs there.
-            let pre = format!("blk.{il}.");
-            super::mat::dev_pick(g.tensors.iter().filter(|(n, t)| n.starts_with(&pre) && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum());
+        for (il, size) in sizes.into_iter().enumerate() {
+            super::mat::dev_pick(size);
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             let hcw = |s: &str| -> Result<Hcw> { Ok(Hcw { f: m(&format!("hc_{s}_fn.weight"))?, base: v(&format!("hc_{s}_base.weight"))?, scale: v(&format!("hc_{s}_scale.weight"))? }) };
@@ -189,6 +187,8 @@ impl<'a> DsModel<'a> {
                 attn_norm: v("attn_norm.weight")?, sinks: v("attn_sinks.weight")?, q_a_norm: v("attn_q_a_norm.weight")?, kv_a_norm: v("attn_kv_a_norm.weight")?,
                 wq_a: m("attn_q_a.weight")?, wq_b: m("attn_q_b.weight")?, wkv: m("attn_kv.weight")?, wo_a: Mat::load_groups(g, &format!("blk.{il}.attn_output_a.weight"), cfg.o_groups)?, wo_b: m("attn_output_b.weight")?,
                 hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, ffn_norm: v("ffn_norm.weight")?, gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
+                vision_bias: g.tensors.contains_key(&format!("blk.{il}.exp_probs_b_vl.bias"))
+                    .then(|| v("exp_probs_b_vl.bias")).transpose()?,
                 gexps: m("ffn_gate_exps.weight")?, uexps: m("ffn_up_exps.weight")?, dexps: m("ffn_down_exps.weight")?,
                 gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
                 comp, index, engram, rope: rope_for(cfg.attn[il]),
@@ -211,6 +211,11 @@ impl<'a> DsModel<'a> {
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
+        let groups: Vec<_> = m.layers.iter().map(|l| {
+            let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
+            (l.gexps.data.as_ptr() as usize, l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len(), local)
+        }).collect();
+        super::mat::plan_deepseek(&groups);
         Ok(m)
     }
 
@@ -254,34 +259,25 @@ impl<'a> DsModel<'a> {
     }
 
     /// The hashed Engram table rows of the token at `pos` (layer slot `e`): the input of `engram_kv`.
-    fn engram_rows(&self, e: usize, pos: usize) -> Vec<f32> {
-        let en = self.cfg.engram.as_ref().unwrap();
-        let tab = self.engram_tab.unwrap();
+    fn engram_rows(en: &super::EngramConfig, tab: Mat, tokens: &[u32], e: usize, pos: usize, rows: &mut [f32]) {
         let (ng, nh) = (en.ngram, en.heads_per_ngram);
         let ncol = (ng - 1) * nh;
         let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
         let pad = en.token_map[en.pad_id] as u64;
-        let mut toks = vec![0u64; ng];
-        let mut c = cid(self.toks[pos]);
-        let mut blocked = c < 0;
-        toks[0] = if blocked { pad } else { c as u64 };
-        for s in 1..ng {
-            c = if pos < s { -1 } else { cid(self.toks[pos - s]) };
+        let mut blocked = false;
+        let mut rolling = 0u64;
+        for o in 0..ng {
+            let c = pos.checked_sub(o).map_or(-1, |i| cid(tokens[i]));
             blocked |= c < 0;
-            toks[s] = if blocked { pad } else { c as u64 };
-        }
-        let mult = &en.multipliers[e * ng..];
-        let mut rolling = toks[0].wrapping_mul(mult[0]);
-        let mut rows = vec![0f32; ncol * en.head_dim];
-        for o in 1..ng {
-            rolling ^= toks[o].wrapping_mul(mult[o]);
+            let token = if blocked { pad } else { c as u64 };
+            rolling ^= token.wrapping_mul(en.multipliers[e * ng + o]);
+            if o == 0 { continue; }
             for h in 0..nh {
                 let col = (o - 1) * nh + h;
                 let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
                 tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
             }
         }
-        rows
     }
 
     /// Add the gated Engram value `kv` (`engram_kv` of the token's rows) to the streams `x`.
@@ -536,8 +532,17 @@ impl<'a> DsModel<'a> {
         Some((idx, ns, cnt))
     }
 
+    pub(super) fn supports_images(&self) -> bool {
+        self.layers.iter().all(|l| l.vision_bias.as_ref().is_some_and(|b| b.len() == self.cfg.n_expert))
+    }
+
+    fn router_bias(&self, il: usize, token: u32) -> &[f32] {
+        let l = &self.layers[il];
+        if token == IMAGE { l.vision_bias.as_deref().unwrap() } else { &l.bias }
+    }
+
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true, &mut std::iter::empty()) }
 
     /// Effective prefill limit, including environment overrides and automatic
     /// sizing. The sparse index limits lists independently of context length.
@@ -550,13 +555,26 @@ impl<'a> DsModel<'a> {
         auto_chunk(pos, self.cfg.window, self.cfg.idx_top_k, min, max)
     }
 
+    pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        self.prefill_rows(toks, &[])
+    }
+
+    /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
+    pub fn prefill_images(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
+        anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
+        anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
+        anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
+        Ok(self.prefill_rows(toks, images))
+    }
+
     /// The final hidden row is already available in the last prompt batch.
     /// Project just that row instead of visiting all layers again in decode.
-    pub fn prefill(&mut self, mut toks: &[u32]) -> Vec<f32> {
+    fn prefill_rows(&mut self, mut toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+        let mut features = images.iter().map(Vec::as_slice);
         while !toks.is_empty() {
             let chunk = self.chunk_limit(self.toks.len());
             let (batch, rest) = toks.split_at(chunk.min(toks.len()));
-            let logits = self.forward(batch, rest.is_empty());
+            let logits = self.forward(batch, rest.is_empty(), &mut features);
             crate::term::prefilled(batch.len());
             if rest.is_empty() { return logits; }
             toks = rest;
@@ -565,17 +583,18 @@ impl<'a> DsModel<'a> {
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
-    fn forward(&mut self, toks: &[u32], want: bool) -> Vec<f32> {
+    fn forward<'b>(&mut self, toks: &[u32], want: bool, features: &mut dyn Iterator<Item = &'b [f32]>) -> Vec<f32> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
         self.prepare_kv(p0, nt);
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut x = vec![0.0; 4 * n];
-            self.tok_embd.row_into(t as usize, &mut x[..n]);
+            let mut x = vec![0f32; 4 * n];
+            if t == IMAGE { x[..n].copy_from_slice(features.next().unwrap()); }
+            else { self.tok_embd.row_into(t as usize, &mut x[..n]); }
             x.copy_within(..n, n);
-            x.copy_within(..2 * n, 2 * n);
+            x.copy_within(..2*n, 2*n);
             x
         }).collect();
         if nt == 1 { self.tr("hc_init", -1, &xs[0]); }
@@ -586,14 +605,20 @@ impl<'a> DsModel<'a> {
         // Window and compressed layers use two distinct RoPE parameter sets.
         let mut angles = [None, None];
         let mut scratch = vec![0.0; 4 * n];
+        let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
         for il in 0..self.cfg.n_layer {
             let eps = self.cfg.eps;
-            if let Some(e) = self.cfg.engram_index(il) {
+            if let Some(e) = self.cfg.engram_index(il).filter(|_| !text.is_empty()) {
                 let t = std::time::Instant::now();
-                let rs: Vec<Vec<f32>> = (0..nt).map(|i| self.engram_rows(e, p0 + i)).collect();
+                use rayon::prelude::*;
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
-                let kv = rows(&[kvw], &rs.iter().map(|r| r.as_slice()).collect::<Vec<_>>()).swap_remove(0);
-                for (x, kv) in xs.iter_mut().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, x); }
+                let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.toks);
+                let mut rs = vec![0.0; text.len() * kvw.cols];
+                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + text[i], r);
+                if text.len() == 1 { fill((0, &mut rs[..])); }
+                else { rs.par_chunks_mut(kvw.cols).enumerate().for_each(fill); }
+                let kv = rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>()).swap_remove(0);
+                for (&i, kv) in text.iter().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, &mut xs[i]); }
                 prof(6, t);
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
             }
@@ -626,7 +651,7 @@ impl<'a> DsModel<'a> {
             prof(5, th);
             let lg = lg.swap_remove(0);
             let lock = shared.then(|| self.expert_guard.lock().unwrap());
-            let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
+            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg) };
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
@@ -653,6 +678,9 @@ impl<'a> DsModel<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let g = |i: usize| PROF[i].swap(0, Relaxed) as f64 / 1e3;
+            if let Some(d) = super::mat::dev::get() {
+                d.lock().unwrap().profile_parts(if self.gkv.is_empty() { &[] } else { &self.card });
+            }
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
             eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
                 rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
@@ -731,5 +759,22 @@ fn compressor_pairs_reuse_storage_without_mixing_rows() {
             let expected: f32 = weights.iter().zip([v[j], x[j]]).map(|(w, y)| w / z * y).sum();
             assert_eq!(row[j].to_bits(), expected.to_bits());
         }
+    }
+}
+
+#[test]
+fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
+    let en = super::EngramConfig {
+        layers: vec![0], ngram: 3, heads_per_ngram: 1, head_dim: 1,
+        multipliers: vec![1, 2, 4], offsets: vec![0, 16], primes: vec![13, 13],
+        pad_id: 0, token_map: vec![0, 1, 2, -1],
+    };
+    let data: Vec<_> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let tab = Mat { data: &data, ty: crate::quant::GgmlType::F32, rows: 32, cols: 1, cpu: true, gpu: None, scale: 1. };
+    let mut out = [0.; 2];
+    let tokens = [1, 2, 1, 3, 2];
+    for (pos, expected) in [[1., 17.], [0., 16.], [5., 17.], [0., 16.], [2., 18.]].into_iter().enumerate() {
+        DsModel::engram_rows(&en, tab, &tokens, 0, pos, &mut out);
+        assert_eq!(out, expected);
     }
 }

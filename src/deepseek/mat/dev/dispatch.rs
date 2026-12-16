@@ -4,6 +4,10 @@ use super::*;
 use std::sync::atomic::Ordering::Relaxed;
 
 impl Dev {
+    pub(in crate::deepseek) fn preferred(&self, group: usize, fallback: usize) -> usize {
+        self.aff.get(&group).copied().unwrap_or(fallback)
+    }
+
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
@@ -28,6 +32,7 @@ impl Dev {
                     entry.3 += 1.0;
                     m.gpu = Some(entry.0);
                     card = Some(gpu_of(entry.0));
+                    self.parts[gpu_of(entry.0)].hits += 1;
                     hits += 1;
                 } else {
                     need += m.data.len();
@@ -47,6 +52,7 @@ impl Dev {
                         if m.gpu.is_some() { continue; }
                         let Some(id) = self.upload_on(d, m.data, m.ty, m.rows, m.cols, m.scale) else { break };
                         let key = m.data.as_ptr() as usize;
+                        self.parts[d].fills += 1;
                         self.ex.insert(key, self.exs.len());
                         self.exs.push((id, key, self.now, 1.0));
                         m.gpu = Some(id);
@@ -102,6 +108,7 @@ impl Dev {
                 crate::weights::cold(m.data);
                 self.parts[d].ts[(id & (1 << SHIFT) - 1) as usize].scale = m.scale;
                 let key = m.data.as_ptr() as usize;
+                self.parts[d].fills += 1;
                 self.ex.remove(&old);
                 self.ex.insert(key, slot);
                 self.exs[slot] = (id, key, self.now, 1.0);

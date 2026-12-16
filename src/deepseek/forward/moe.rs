@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 impl<'a> DsModel<'a> {
     /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
-    pub(super) fn ffn(&self, il: usize, cur: &[f32], logits: &[f32]) -> Vec<f32> {
+    pub(super) fn ffn(&self, il: usize, token: u32, cur: &[f32], logits: &[f32]) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         self.tr("ffn_moe_logits", il as i32, &logits);
-        let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+        let mut sel = route(logits, self.router_bias(il, token), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
         if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
             let pos = self.toks.len().saturating_sub(1);
@@ -104,7 +104,9 @@ impl<'a> DsModel<'a> {
             return (mats, vec![None; n], 0);
         };
         let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
-        let (cards, missed) = gpu.lock().unwrap().ds_experts(&mut mats, self.card[il], share, prompt);
+        let mut gpu = gpu.lock().unwrap();
+        let card = gpu.preferred(l.gexps.data.as_ptr() as usize, self.card[il]);
+        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt);
         (mats, cards, missed)
     }
 
@@ -119,7 +121,7 @@ impl<'a> DsModel<'a> {
 
     /// Group prompt activations by expert and resident experts by card.
     /// Each card returns a weighted partial sum for the whole prompt.
-    pub(super) fn ffn_batch(&self, il: usize, curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
+    pub(super) fn ffn_batch(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
@@ -130,7 +132,7 @@ impl<'a> DsModel<'a> {
         let k = cfg.n_used + usize::from(shared.is_some());
         let mut by_e = vec![vec![]; ne + 1];
         for (t, lg) in logits.chunks_exact(ne).enumerate() {
-            let sel = route(lg, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+            let sel = route(lg, self.router_bias(il, tokens[t]), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
             for (slot, (e, w)) in sel.into_iter().enumerate() { by_e[e].push((t, slot, w)); }
         }
         let ids = (0..ne).filter(|&e| !by_e[e].is_empty()).collect::<Vec<_>>();
