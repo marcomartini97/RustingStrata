@@ -50,8 +50,29 @@ struct Layer<'a> {
 struct Cache {
     raw: Vec<Vec<f32>>,
     comp: Vec<Vec<f32>>,
-    pend_v: Vec<Vec<f32>>,
-    pend_s: Vec<Vec<f32>>,
+    pend_v: Vec<f32>,
+    pend_s: Vec<f32>,
+}
+
+impl Cache {
+    /// CSA combines two rows. Keep only the first across chunk boundaries
+    /// and reuse its allocation for the result. HCA needs no pooling.
+    fn pool_pair(&mut self, values: &[f32], gates: &[f32]) -> Option<&[f32]> {
+        if self.pend_s.is_empty() {
+            self.pend_v.clear();
+            self.pend_v.extend_from_slice(values);
+            self.pend_s.extend_from_slice(gates);
+            return None;
+        }
+        for ((v, &x), (&a, &b)) in self.pend_v.iter_mut().zip(values).zip(self.pend_s.iter().zip(gates)) {
+            let max = a.max(b);
+            let (u, w) = ((a - max).exp(), (b - max).exp());
+            let sum = u + w;
+            *v = u / sum * *v + w / sum * x;
+        }
+        self.pend_s.clear();
+        Some(&self.pend_v)
+    }
 }
 
 /// Every layer's attention keys as f16 rows for `mla_attn` (GPU attention): a sink row a layer, then the raw and
@@ -320,18 +341,22 @@ impl<'a> DsModel<'a> {
     /// ([matrix][token][rows], as `rows`). The rows do not depend on the coefficients, so a decode step runs both in
     /// one GPU round trip.
     fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> (Vec<Hc>, Vec<Vec<f32>>) {
-        let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
         let (mixes, ys) = if xs.len() == 1 {
-            // Job i reads x[i * w..]: the normed streams, then a padded copy of the row for each extra matrix.
-            let w = xn[0].len();
-            let mut x = xn[0].clone();
-            for _ in extra { x.extend(&nrms[0]); x.resize(x.len() + w - nrms[0].len(), 0.0); }
+            // Fixed input stride per projection. Normalize directly into
+            // the upload buffer so no copy of the four streams is needed.
+            let w = xs[0].len();
+            let mut x = vec![0.0; w * (1 + extra.len())];
+            rms_norm(&xs[0], self.cfg.eps, &mut x[..w]);
+            for row in x[w..].chunks_exact_mut(w) {
+                row[..nrms[0].len()].copy_from_slice(&nrms[0]);
+            }
             let ms: Vec<Mat<'a>> = std::iter::once(h.f).chain(extra.iter().copied()).collect();
             let y = matvec_many(&ms, &x, w);
             let mut at = 0;
             let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
             (ys.remove(0), ys)
         } else {
+            let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
             let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
             (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
         };
@@ -348,48 +373,45 @@ impl<'a> DsModel<'a> {
 
     /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
     /// their outputs, token after token.
-    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>) -> Vec<f32> {
+    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>, angles: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
-        let first = self.first(il);
         let cfg = &self.cfg;
         let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
         let l = &self.layers[il];
-        // Each token's outputs of `first`, concatenated as one `matvec_many` gives them.
-        let y0: Vec<Vec<f32>> = (0..nt).map(|t| first.iter().zip(&ys).flat_map(|(m, y)| y[t * m.rows..(t + 1) * m.rows].iter().copied()).collect()).collect();
-        let qr: Vec<f32> = y0.iter().flat_map(|y| { let mut r = vec![0f32; ql]; rms_norm_w(&y[..ql], &l.q_a_norm, cfg.eps, &mut r); r }).collect();
+        let rot = cfg.n_rot;
+        let cs = |t: usize| &angles[t * rot..(t + 1) * rot];
+        // hc_mix already returns contiguous token rows for each projection.
+        let mut qr = vec![0.0; nt * ql];
+        for (src, dst) in ys[0].chunks_exact(ql).zip(qr.chunks_exact_mut(ql)) {
+            rms_norm_w(src, &l.q_a_norm, cfg.eps, dst);
+        }
         if nt == 1 { self.tr("qr_norm", il as i32, &qr); }
 
         // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
-        for (t, y) in y0.iter().enumerate() {
-            let pos = p0 + t;
-            let kv0_pre = &y[ql..];
+        for (t, kv0_pre) in ys[1].chunks_exact(hd).enumerate() {
             let mut kv = vec![0f32; hd];
             rms_norm_w(&kv0_pre[..hd], &self.layers[il].kv_a_norm, self.cfg.eps, &mut kv);
-            self.layers[il].rope.apply(&mut kv, pos, false);
+            self.layers[il].rope.apply_row(&mut kv, cs(t), false);
             if nt == 1 { self.tr("kv", il as i32, &kv); }
             if let Some(cw) = &self.layers[il].comp {
-                let v = kv0_pre[hd..2 * hd].to_vec();
-                let s = if cw.gate.is_some() { kv0_pre[2 * hd..3 * hd].to_vec() } else { vec![0f32; hd] };
+                let values = &ys[2][t * hd..(t + 1) * hd];
                 let c = &mut self.cache[il];
-                c.pend_v.push(v);
-                c.pend_s.push(s);
-                if c.pend_v.len() == ratio {
-                    let mut comp = vec![0f32; hd];
-                    for j in 0..hd {
-                        let mx = c.pend_s.iter().map(|s| s[j]).fold(f32::NEG_INFINITY, f32::max);
-                        let ws: Vec<f32> = c.pend_s.iter().map(|s| (s[j] - mx).exp()).collect();
-                        let z: f32 = ws.iter().sum();
-                        comp[j] = ws.iter().zip(&c.pend_v).map(|(w, v)| w / z * v[j]).sum();
-                    }
-                    c.pend_v.clear();
-                    c.pend_s.clear();
-                    let g = c.comp.len();
+                let g = c.comp.len();
+                let comp = if cw.gate.is_some() {
+                    c.pool_pair(values, &ys[3][t * hd..(t + 1) * hd])
+                } else { Some(values) };
+                if let Some(comp) = comp {
                     let mut row = vec![0f32; hd];
-                    rms_norm_w(&comp, &cw.norm, self.cfg.eps, &mut row);
+                    rms_norm_w(comp, &cw.norm, self.cfg.eps, &mut row);
                     if nt == 1 { self.tr("comp_latent", il as i32, &row); }
-                    self.layers[il].rope.apply(&mut row, g * ratio, false);
+                    // A pair split across batches starts before this angle table.
+                    if let Some(t0) = (g * ratio).checked_sub(p0) {
+                        l.rope.apply_row(&mut row, cs(t0), false);
+                    } else {
+                        l.rope.apply(&mut row, g * ratio, false);
+                    }
                     for g in &mut self.gkv {
                         if g.reads[il] { let r = g.push(&row); g.comp[il].push(r); }
                     }
@@ -400,11 +422,11 @@ impl<'a> DsModel<'a> {
             self.cache[il].raw.push(kv);
         }
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
-        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
+        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, cs(0)) { return y; }
         let l = &self.layers[il];
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
         for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
-            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+            for h in qt.chunks_exact_mut(hd) { l.rope.apply_row(h, cs(t), false); }
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
         let gpu = self.attn_gpu(il, p0, &q);
@@ -419,23 +441,23 @@ impl<'a> DsModel<'a> {
         if let Some(y) = gpu {
             out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
                 o.copy_from_slice(&y[i * (y.len() / (nt * nh))..][..hd]);
-                l.rope.apply(o, p0 + i / nh, true);
+                l.rope.apply_row(o, cs(i / nh), true);
             });
         } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
             let (t, h) = (i / nh, i % nh);
             let pos = p0 + t;
             let range = raw_range(p0, pos, cfg.window);
             let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
-            let keys: Vec<&[f32]> = raw[range].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
+            let keys = raw[range].iter().chain(&comp[..ncomp]);
             let qh = &q[i * hd..(i + 1) * hd];
-            let mut sc: Vec<f32> = keys.iter().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+            let mut sc: Vec<f32> = keys.clone().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
             let mut z = (l.sinks[h] - mx).exp();
             for s in sc.iter_mut() { *s = (*s - mx).exp(); z += *s; }
-            for (s, k) in sc.iter().zip(&keys) {
+            for (s, k) in sc.iter().zip(keys) {
                 for j in 0..hd { o[j] += s / z * k[j]; }
             }
-            l.rope.apply(o, pos, true);
+            l.rope.apply_row(o, cs(t), true);
         }); }
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
@@ -471,6 +493,8 @@ impl<'a> DsModel<'a> {
             d[vd + i % nh] = 1.0;
         }
         let n = g.rows.len() / w;
+        // Only the device call can grow KV and evict an in-flight expert.
+        let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
         let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
         g.sent = n;
         Some(y)
@@ -478,15 +502,16 @@ impl<'a> DsModel<'a> {
 
     /// `attention`'s wq_b, GPU attention, de-rope, wo_a and wo_b for one decode token at `p0` in one round trip
     /// (`ds_attn_on`), its keys already in the caches. None where that does not apply.
-    fn attn_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+    fn attn_chain(&mut self, il: usize, p0: usize, qr: &[f32], cs: &[f32]) -> Option<Vec<f32>> {
         let (idx, ..) = self.key_lists(il, p0, 1)?;
         let (d, nh, hd) = (self.card[il], self.cfg.n_head, self.cfg.head_dim);
         let l = &self.layers[il];
-        let cs: Vec<f32> = (0..l.rope.n_dims / 2).flat_map(|i| { let (c, s) = l.rope.cs(p0 as f32, i); [c, s] }).collect();
         let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
         let g = &mut self.gkv[d];
         let n = g.rows.len() / g.w;
-        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        // Only the device call can grow KV and evict an in-flight expert.
+        let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
+        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
         g.sent = n;
         Some(y)
     }
@@ -759,7 +784,6 @@ impl<'a> DsModel<'a> {
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
-        let guard = shared.then(|| self.expert_guard.clone());
         if p0 > self.cfg.window {
             for c in &mut self.cache { retain_window(&mut c.raw, self.cfg.window); }
             for g in &mut self.gkv {
@@ -769,15 +793,20 @@ impl<'a> DsModel<'a> {
         let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
         if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            (0..4).flat_map(|_| emb.iter().cloned()).collect()
+            let mut x = vec![0.0; 4 * n];
+            self.tok_embd.row_into(t as usize, &mut x[..n]);
+            x.copy_within(..n, n);
+            x.copy_within(..2 * n, 2 * n);
+            x
         }).collect();
         if nt == 1 { self.tr("hc_init", -1, &xs[0]); }
         // Each token's collapse weights of the previous sublayer.
         let mut pre = vec![[1.0f32, 0.0, 0.0, 0.0]; nt];
         let norm = |x: &[f32], w: &[f32], eps: f32| { let mut o = vec![0f32; x.len()]; rms_norm_w(x, w, eps, &mut o); o };
         let collapse = |x: &[f32], w: &[f32; 4]| { let mut o = vec![0f32; n]; hc_collapse(x, w, &mut o); o };
+        // Window and compressed layers use two distinct RoPE parameter sets.
+        let mut angles = [None, None];
+        let mut scratch = vec![0.0; 4 * n];
         for il in 0..self.cfg.n_layer {
             let eps = self.cfg.eps;
             if let Some(e) = self.cfg.engram_index(il) {
@@ -798,17 +827,15 @@ impl<'a> DsModel<'a> {
             let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
             prof(5, th);
             let ta = std::time::Instant::now();
-            let att = {
-                let _lock = guard.as_ref().map(|g| g.lock().unwrap());
-                self.attention(il, p0, nt, ys)
-            };
+            let kind = usize::from(self.cfg.attn[il] != AttnKind::Window);
+            let cs = angles[kind].get_or_insert_with(|| self.layers[il].rope.table(p0, nt));
+            let att = self.attention(il, p0, nt, ys, cs);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
             for ((x, at), a) in xs.iter_mut().zip(att.chunks_exact(n)).zip(&a) {
-                let mut x2 = vec![0f32; 4 * n];
-                hc_post(at, x, a, &mut x2);
-                *x = x2;
+                hc_post(at, x, a, &mut scratch);
+                std::mem::swap(x, &mut scratch);
             }
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
             let curs: Vec<Vec<f32>> = xs.iter().zip(&a).map(|(x, a)| collapse(x, &a.pre)).collect();
@@ -819,15 +846,14 @@ impl<'a> DsModel<'a> {
             let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
             prof(5, th);
             let lg = lg.swap_remove(0);
-            let lock = guard.as_ref().map(|g| g.lock().unwrap());
+            let lock = shared.then(|| self.expert_guard.lock().unwrap());
             let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
             for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
-                let mut x2 = vec![0f32; 4 * n];
-                hc_post(ff, x, f, &mut x2);
-                *x = x2;
+                hc_post(ff, x, f, &mut scratch);
+                std::mem::swap(x, &mut scratch);
                 *p = f.pre;
             }
             prof(5, th);
@@ -905,6 +931,26 @@ fn chunked_windows_match_full_history() {
                 assert_eq!(rows[range], ((pos+1).saturating_sub(window)..=pos).collect::<Vec<_>>());
             }
             start += n;
+        }
+    }
+}
+
+#[test]
+fn compressor_pairs_reuse_storage_without_mixing_rows() {
+    let mut cache = Cache::default();
+    for offset in [0.0, 10.0, -20.0] {
+        let v = [1.0 + offset, -2.0, 3.0];
+        let x = [-5.0, 6.0 + offset, 7.0];
+        let a = [1000.0f32, 1.0, -2.0];
+        let b = [-1000.0f32, 1.0, 0.5];
+        assert!(cache.pool_pair(&v, &a).is_none());
+        let row = cache.pool_pair(&x, &b).unwrap();
+        for j in 0..row.len() {
+            let max = a[j].max(b[j]);
+            let weights = [a[j], b[j]].map(|g| (g - max).exp());
+            let z: f32 = weights.iter().sum();
+            let expected: f32 = weights.iter().zip([v[j], x[j]]).map(|(w, y)| w / z * y).sum();
+            assert_eq!(row[j].to_bits(), expected.to_bits());
         }
     }
 }

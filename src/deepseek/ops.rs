@@ -53,6 +53,24 @@ impl Rope {
         (theta.cos(), theta.sin())
     }
 
+    /// One interleaved cosine/sine row per position, also used by CUDA decode.
+    pub(crate) fn table(&self, start: usize, count: usize) -> Vec<f32> {
+        (start..start + count).flat_map(|pos| (0..self.n_dims / 2).flat_map(move |i| {
+            let (c, s) = self.cs(pos as f32, i);
+            [c, s]
+        })).collect()
+    }
+
+    pub(crate) fn apply_row(&self, v: &mut [f32], row: &[f32], inverse: bool) {
+        let off = v.len() - self.n_dims;
+        let sign = if inverse { -1.0 } else { 1.0 };
+        for (pair, cs) in v[off..].chunks_exact_mut(2).zip(row.chunks_exact(2)) {
+            let (a, b) = (pair[0], pair[1]);
+            pair[0] = a * cs[0] - sign * b * cs[1];
+            pair[1] = a * cs[1] * sign + b * cs[0];
+        }
+    }
+
     /// Rotate the LAST n_dims of v in place (NORM pairing). inverse=true de-ropes.
     pub fn apply(&self, v: &mut [f32], pos: usize, inverse: bool) {
         let off = v.len() - self.n_dims;
@@ -153,8 +171,12 @@ pub fn hc_post(f: &[f32], residual: &[f32], hc: &Hc, out: &mut [f32]) {
 pub fn route(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, scale: f32) -> Vec<(usize, f32)> {
     let probs: Vec<f32> = logits.iter().map(|&l| (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt()).collect();
     let mut idx: Vec<usize> = (0..probs.len()).collect();
-    idx.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b)));
-    if std::env::var_os("STRATA_DS_MARGIN").is_some() {
+    // Keep the first excluded expert at n_used for margin diagnostics.
+    let rank = |&a: &usize, &b: &usize| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b));
+    if n_used < idx.len() { idx.select_nth_unstable_by(n_used, rank); }
+    let take = n_used.min(idx.len());
+    idx[..take].sort_unstable_by(rank);
+    if n_used > 0 && n_used < idx.len() && std::env::var_os("STRATA_DS_MARGIN").is_some() {
         let s = |i: usize| probs[i] + bias[i];
         eprintln!("margin {:.4} sel={:?} next={}", s(idx[n_used - 1]) - s(idx[n_used]), &idx[..n_used], idx[n_used]);
     }
@@ -191,6 +213,33 @@ mod tests {
         assert!(!ok(4, (16, 16), &ga, (32, 6), &[0]), "wo_b cols not og * r");
         assert!(!ok(4, (16, 16), &ga, (32, 8), &[3]), "key row past the cache");
         assert!(!chain_ok(nh, hd, nh + 1, vd, 4, 16, (16, 16), &ga, (32, 8), 3 * w, &[0]), "rows narrower than vd + nh");
+    }
+
+    #[test]
+    fn cached_angles_match_direct_rotations() {
+        for ext in [0.0, 1.0] {
+            let rope = Rope::new(160000.0, 1.0 / 16.0, ext, 64, 65536, 32.0, 1.0);
+            let cs = rope.table(131071, 3);
+            for (i, row) in cs.chunks_exact(64).enumerate() {
+                for inverse in [false, true] {
+                    let mut a: Vec<_> = (0..512).map(|j| (j as f32).sin()).collect();
+                    let mut b = a.clone();
+                    rope.apply(&mut a, 131071 + i, inverse);
+                    rope.apply_row(&mut b, row, inverse);
+                    assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_routing_preserves_ties_and_weights() {
+        let logits: Vec<_> = (0..384).map(|i| (i * 17 % 31) as f32).collect();
+        let bias = vec![0.0; 384];
+        let full = route(&logits, &bias, 384, false, 1.0);
+        for n in [1, 6, 32, 383] {
+            assert_eq!(route(&logits, &bias, n, false, 1.0), full[..n]);
+        }
     }
 
     #[test]
