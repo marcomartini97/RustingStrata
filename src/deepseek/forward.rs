@@ -64,10 +64,44 @@ struct Gkv {
     /// Rows already on the card.
     sent: usize,
     sink: Vec<u32>,
-    /// Row of each raw key [layer][position] (u32::MAX: left out, outside every window).
+    /// Row of each raw key relative to the retained window, followed by the current chunk.
     raw: Vec<Vec<u32>>,
     /// Row of each compressed key [layer][index].
     comp: Vec<Vec<u32>>,
+    reads: Vec<bool>,
+}
+
+// Source layers can feed attention on several cards. Replicate each row once per reader.
+fn readers(card: &[usize], sources: &[i32], device: usize) -> Vec<bool> {
+    let mut reads = vec![false; card.len()];
+    for (&d, &src) in card.iter().zip(sources) {
+        if d == device && src >= 0 { reads[src as usize] = true; }
+    }
+    reads
+}
+
+fn auto_chunk(pos: usize, window: usize, min: usize, max: usize) -> usize {
+    // At most one compressed row per token, plus the window and sink.
+    let width = pos.saturating_add(max).saturating_add(window).saturating_add(1);
+    ((64 << 20) / size_of::<u32>() / width).clamp(min, max)
+}
+
+#[test]
+fn prefill_scales_with_history() {
+    assert_eq!(auto_chunk(0, 128, 16, 512), 512);
+    assert!(auto_chunk(131072, 128, 16, 512) < 128);
+    assert_eq!(auto_chunk(1048576, 128, 16, 512), 16);
+}
+
+fn retain_window<T>(rows: &mut Vec<T>, window: usize) {
+    rows.drain(..rows.len().saturating_sub(window));
+}
+
+// At chunk entry the previous window is still present. Positions in RoPE and
+// compressor state stay absolute even after old raw keys are discarded.
+fn raw_range(start: usize, pos: usize, window: usize) -> std::ops::Range<usize> {
+    let base = start.saturating_sub(window);
+    (pos + 1).saturating_sub(window) - base..pos + 1 - base
 }
 
 impl Gkv {
@@ -81,6 +115,7 @@ impl Gkv {
 
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
+    pub chunk: Option<usize>,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
@@ -109,6 +144,17 @@ impl<'a> DsModel<'a> {
             AttnKind::Window => Rope::new(cfg.rope_base, 1.0, 0.0, cfg.n_rot, 0, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
             _ => Rope::new(cfg.compress_rope_base, 1.0 / cfg.yarn_factor, 1.0, cfg.n_rot, cfg.yarn_orig_ctx as u32, cfg.yarn_beta_fast, cfg.yarn_beta_slow),
         };
+        // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
+        // 80% default below that so a smaller card keeps room to stage experts.
+        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
+        // Initialise the device budget before placing the first matrix. Lookup
+        // tables are read by row from the mmap, never by a device matmul.
+        if let Some(dev) = super::mat::dev::get() {
+            let plain: usize = g.tensors.iter().filter(|(name, t)| t.dims.len() == 2 &&
+                !name.contains("_exps") && (name.starts_with("blk.") || name.as_str() == "output.weight"))
+                .map(|(_, t)| g.bytes(t).len()).sum();
+            dev.lock().unwrap().split_plain(plain);
+        }
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
             // A layer's plain weights on one GPU: its attention then runs there.
@@ -134,23 +180,20 @@ impl<'a> DsModel<'a> {
                 comp, engram, rope: rope_for(cfg.attn[il]),
             });
         }
-        let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        let engram_tab = if cfg.engram.is_some() { Some(Mat::load_host(g, "per_layer_token_embd.weight")?) } else { None };
         // A token reads a few scattered rows of this table: MADV_RANDOM, so a page fault reads its page and not a
         // readahead window around it (as the n-gram table in `model.rs`). Nothing when the model fits in RAM.
         if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
-        // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
-        // 80% default below that so a smaller card keeps room to stage experts.
-        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let n = cfg.n_layer;
         let vd = cfg.head_dim.next_multiple_of(64);
         let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
         let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
-            .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
+            .map(|d| Box::new(Gkv { reads: readers(&card, &cfg.kv_src, d), rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
-            tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
+            tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-            cpu_share: std::cell::Cell::new(0.5), gkv, card,
+            chunk: None, cpu_share: std::cell::Cell::new(0.5), gkv, card,
         };
         m.gkv_build();
         Ok(m)
@@ -160,7 +203,6 @@ impl<'a> DsModel<'a> {
     /// A GPU's key rows: the sinks of every layer, the raw rows of its layers, the compressed rows its layers read.
     fn gkv_build(&mut self) {
         for d in 0..self.gkv.len() {
-            let uses = self.uses(d);
             let g = &mut self.gkv[d];
             g.rows.clear();
             g.sent = 0;
@@ -172,20 +214,12 @@ impl<'a> DsModel<'a> {
                 g.sink.push(at);
             }
             for (il, c) in self.cache.iter().enumerate() {
-                g.comp[il] = if uses[il] { c.comp.iter().map(|k| g.push(k)).collect() } else { vec![] };
-                let w0 = c.raw.len().saturating_sub(self.cfg.window);
+                g.comp[il] = if g.reads[il] { c.comp.iter().map(|k| g.push(k)).collect() } else { vec![] };
                 g.raw[il] = if self.card[il] != d { vec![] } else {
-                    c.raw.iter().enumerate().map(|(p, k)| if p < w0 { u32::MAX } else { g.push(k) }).collect()
+                    c.raw.iter().map(|k| g.push(k)).collect()
                 };
             }
         }
-    }
-
-    /// Per source layer: whether a layer on GPU `d` reads its compressed rows.
-    fn uses(&self, d: usize) -> Vec<bool> {
-        let mut u = vec![false; self.layers.len()];
-        for (il, &c) in self.card.iter().enumerate() { if c == d { u[self.cfg.kv_src[il].max(0) as usize] = true; } }
-        u
     }
 
     /// The GPU of each layer's attention (its key rows live there).
@@ -333,8 +367,8 @@ impl<'a> DsModel<'a> {
                     rms_norm_w(&comp, &cw.norm, self.cfg.eps, &mut row);
                     if nt == 1 { self.tr("comp_latent", il as i32, &row); }
                     self.layers[il].rope.apply(&mut row, g * ratio, false);
-                    for d in 0..self.gkv.len() {
-                        if self.uses(d)[il] { let g = &mut self.gkv[d]; let r = g.push(&row); g.comp[il].push(r); }
+                    for g in &mut self.gkv {
+                        if g.reads[il] { let r = g.push(&row); g.comp[il].push(r); }
                     }
                     self.cache[il].comp.push(row);
                 }
@@ -367,9 +401,9 @@ impl<'a> DsModel<'a> {
         } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
             let (t, h) = (i / nh, i % nh);
             let pos = p0 + t;
-            let w0 = (pos + 1).saturating_sub(cfg.window);
+            let range = raw_range(p0, pos, cfg.window);
             let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
-            let keys: Vec<&[f32]> = raw[w0..=pos].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
+            let keys: Vec<&[f32]> = raw[range].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
             let qh = &q[i * hd..(i + 1) * hd];
             let mut sc: Vec<f32> = keys.iter().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
@@ -441,15 +475,25 @@ impl<'a> DsModel<'a> {
         let g = self.gkv.get(self.card[il])?;
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
-        let lists: Vec<Vec<u32>> = (0..nt).map(|t| {
-            let pos = p0 + t;
-            let w0 = (pos + 1).saturating_sub(cfg.window);
-            let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(g.comp[src].len()) };
-            std::iter::once(g.sink[il]).chain(g.raw[il][w0..=pos].iter().copied()).chain(g.comp[src][..ncomp].iter().copied()).collect()
-        }).collect();
-        let ns = lists.iter().map(|l| l.len()).max()?;
-        let idx: Vec<u32> = lists.iter().flat_map(|l| l.iter().copied().chain(std::iter::repeat(0)).take(ns)).collect();
-        let cnt: Vec<i32> = lists.iter().map(|l| l.len() as i32).collect();
+        // Both counts are monotonic. Write directly into the padded upload
+        // buffer instead of materialising a second copy of every key list.
+        let counts = |pos| {
+            let range = raw_range(p0, pos, cfg.window);
+            let nc = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(g.comp[src].len()) };
+            (range, nc)
+        };
+        let (last, nc) = counts(p0 + nt.checked_sub(1)?);
+        let ns = 1 + last.len() + nc;
+        let mut idx = Vec::with_capacity(nt.checked_mul(ns)?);
+        let mut cnt = Vec::with_capacity(nt);
+        for t in 0..nt {
+            let (range, nc) = counts(p0 + t);
+            cnt.push((1 + range.len() + nc) as i32);
+            idx.push(g.sink[il]);
+            idx.extend_from_slice(&g.raw[il][range]);
+            idx.extend_from_slice(&g.comp[src][..nc]);
+            idx.resize((t + 1) * ns, 0);
+        }
         Some((idx, ns, cnt))
     }
 
@@ -462,7 +506,7 @@ impl<'a> DsModel<'a> {
         let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
         if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
-            let pos = self.cache[0].raw.len().saturating_sub(1);
+            let pos = self.toks.len().saturating_sub(1);
             if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32"))) {
                 if (pos + 1) * 24 <= b.len() {
                     let ids: Vec<usize> = (0..6).map(|k| u32::from_le_bytes(b[(pos * 6 + k) * 4..][..4].try_into().unwrap()) as usize).collect();
@@ -665,13 +709,22 @@ impl<'a> DsModel<'a> {
     /// Feed one token at the next position; returns logits.
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
-    /// Feed prompt tokens; logits of the last one. All but the last run layer-major in chunks of `STRATA_DS_CHUNK`
-    /// tokens (default 512, or 1 with a trace or tensor dump).
+    /// Keep the last token separate for logits. Bound automatic chunks by
+    /// the size of the padded attention indices as compressed history grows.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
+        let Some((&last, mut head)) = toks.split_last() else { return vec![] };
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
-        for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
+        let size = |key| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok());
+        let fixed = self.chunk.or_else(|| size("STRATA_DS_CHUNK")).or(dump.then_some(1));
+        let max = size("STRATA_CHUNK_MAX").unwrap_or(512).max(1);
+        let min = size("STRATA_CHUNK_MIN").unwrap_or(16).clamp(1, max);
+        while !head.is_empty() {
+            let chunk = fixed.unwrap_or_else(|| auto_chunk(self.toks.len(), self.cfg.window, min, max));
+            let (batch, rest) = head.split_at(chunk.max(1).min(head.len()));
+            self.forward(batch, false);
+            crate::term::prefilled(batch.len());
+            head = rest;
+        }
         let logits = self.step(last);
         crate::term::prefilled(1);
         logits
@@ -682,6 +735,12 @@ impl<'a> DsModel<'a> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
+        if p0 > self.cfg.window {
+            for c in &mut self.cache { retain_window(&mut c.raw, self.cfg.window); }
+            for g in &mut self.gkv {
+                for ids in &mut g.raw { retain_window(ids, self.cfg.window); }
+            }
+        }
         let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
         if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
@@ -793,3 +852,29 @@ fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micr
 
 /// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
 static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[test]
+fn split_compressed_sources() {
+    let cards = [0, 0, 1, 1, 2];
+    let src = [-1, 1, 1, 3, 3];
+    assert_eq!(readers(&cards, &src, 0), [false, true, false, false, false]);
+    assert_eq!(readers(&cards, &src, 1), [false, true, false, true, false]);
+    assert_eq!(readers(&cards, &src, 2), [false, false, false, true, false]);
+}
+
+#[test]
+fn chunked_windows_match_full_history() {
+    for window in [1, 3, 128] {
+        let mut rows = vec![];
+        let mut start = 0;
+        for n in [1, 3, 256, 1, 1, 7] {
+            retain_window(&mut rows, window);
+            rows.extend(start..start+n);
+            for pos in start..start+n {
+                let range = raw_range(start, pos, window);
+                assert_eq!(rows[range], ((pos+1).saturating_sub(window)..=pos).collect::<Vec<_>>());
+            }
+            start += n;
+        }
+    }
+}

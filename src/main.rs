@@ -1226,6 +1226,10 @@ impl Engine {
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
+    fn ds_chunk(&self) -> Option<usize> {
+        match self.chunk { Some(ChunkArg::Fixed(n)) => Some(n), _ => None }
+    }
+
     fn chunk(&self) -> usize {
         match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) | None => auto_min_chunk(self.ctx) }
     }
@@ -2898,7 +2902,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 engine.ds_threads();
-                return rusting_strata::deepseek::chat::generate(&g, &prompt, n);
+                return rusting_strata::deepseek::chat::generate(&g, &prompt, n, engine.ds_chunk());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
@@ -3242,7 +3246,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 let c = rusting_strata::deepseek::DsConfig::from_gguf(&g)?;
                 c.validate(&g)?;
-                println!("check: deepseek41 ok: {} layers, {} experts ({} used), {} tensors, tensor table valid (CPU reference only; no GPU path yet)", c.n_layer, c.n_expert, c.n_used, g.tensors.len());
+                println!("check: deepseek41 ok: {} layers, {} experts ({} used), {} tensors, tensor table valid", c.n_layer, c.n_expert, c.n_used, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
@@ -3345,7 +3349,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let _live = term::Live::start();
                 engine.ds_threads();
-                return rusting_strata::deepseek::chat::chat(&g, system, n, think);
+                return rusting_strata::deepseek::chat::chat(&g, system, n, think, engine.ds_chunk());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
@@ -4058,6 +4062,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     engine.ds_threads();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = rusting_strata::deepseek::forward::DsModel::new(g)?;
+    m.chunk = engine.ds_chunk();
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -6374,7 +6379,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
-            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve(&g, &tok, &name)? }
+            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve(&g, &tok, &name, engine.ds_chunk())? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,

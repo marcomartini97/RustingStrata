@@ -320,6 +320,32 @@ Quality: same top token as llama.cpp at 625 of 640 steps (97.7%). Speed is in [B
 
 ## DeepSeek-V4.1-Flash (IQ2_XXS, 249 GB)
 
+### Flash 1214
+
+For [AtomicChat IQ2_XS with Q2_K Engram](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ2_XS-Engram-Q2_K),
+keep all seven GGUF shards together. The tensor table was checked against the release headers.
+Full inference on this quantization remains unverified.
+
+```bash
+M=/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf
+rustingstrata check --model "$M"
+./run-deepseek-1214.sh "$M" --device 0,1 --chunk dynamic
+```
+
+Omit `--device` to use all visible CUDA cards. Dense layers are placed in device order
+according to each card's weight budget. Experts use remaining space. `STRATA_DS_ROOM_GB`
+overrides the dense allocation per card. Token and Engram lookups use the host mapping.
+For a separate Engram file, pass `--ple /path/to/Engram.gguf` to the launcher.
+
+Dynamic prefill targets 64 MiB for attention indices, with bounds of 16 and 512 tokens
+(`STRATA_CHUNK_MIN` and `STRATA_CHUNK_MAX`). A numeric `--chunk` overrides
+`STRATA_DS_CHUNK`, which in turn overrides automatic sizing.
+Raw keys are retained for the sliding window and active batch. Compressed history still
+grows with context. The runner attends to all available compressed rows and lacks
+the model's sparse indexer and candidate pruning, so long prompts can diverge from reference output.
+
+### Flash 1017
+
 ```bash
 M=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
 rustingstrata chat     --model $M [--think]

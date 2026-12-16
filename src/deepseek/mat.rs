@@ -132,6 +132,19 @@ pub(crate) mod dev {
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
     pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
+    fn plain_room(bytes: usize, budget: usize, total: usize) -> usize {
+        if total == 0 { return 0; }
+        ((bytes.min(total) as u128 * budget as u128) / total as u128) as usize
+    }
+
+    #[test]
+    fn proportional_plain_weights() {
+        assert_eq!(plain_room(120, 200, 600), 40);
+        assert_eq!(plain_room(120, 400, 600), 80);
+        assert_eq!(plain_room(900, 200, 600), 200);
+        assert_eq!(plain_room(120, 0, 0), 0);
+    }
+
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -423,6 +436,13 @@ pub(crate) mod dev {
             let b = p.be.alloc(bytes).ok()?;
             p.bytes += bytes;
             Some(std::sync::Arc::new(SlabBuf { buf: b, bytes, acct: bytes, freed: self.freed.clone() }))
+        }
+        // DeepSeek keeps attention on the card holding its layer. Budget is
+        // shared with experts, so spread dense weights by usable VRAM too.
+        pub(crate) fn split_plain(&mut self, bytes: usize) {
+            if self.parts.len() < 2 || std::env::var_os("STRATA_DS_ROOM_GB").is_some() { return; }
+            let total = self.parts.iter().map(|p| p.budget).sum();
+            for p in &mut self.parts { p.room = plain_room(bytes, p.budget, total); }
         }
         /// The GPU that takes `len` more bytes of plain weights: the current one while they fit, then the next; the last takes all.
         pub fn pick(&mut self, len: usize) -> usize {

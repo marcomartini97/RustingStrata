@@ -33,10 +33,11 @@ fn every_cuda_device_by_default() {
 }
 
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
+    m.chunk = chunk;
     let eos = tok.eos_ids();
     let mut logits = vec![];
     logits = m.prefill(&tok.encode(prompt)?);
@@ -58,10 +59,11 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
+pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
+    m.chunk = chunk;
     let eos = tok.eos_ids();
     let tpl = Template::Ds;
     let mut first = true;
@@ -115,11 +117,12 @@ fn ctx_limit(g: &Gguf) -> usize {
 /// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
 /// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
     ds_defaults();
     let mut m = DsModel::new(g)?;
+    m.chunk = chunk;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
