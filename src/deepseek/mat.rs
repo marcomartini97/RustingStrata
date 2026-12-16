@@ -4,6 +4,21 @@ use crate::quant::{GgmlType, dequant_row};
 use rayon::prelude::*;
 use std::sync::{LazyLock, Mutex};
 
+/// A cached, append-only set of f16 key rows. A sliding window may
+/// overwrite up to two contiguous runs in the already uploaded prefix.
+pub(crate) struct KeyRows<'a> {
+    pub key: usize,
+    pub sent: usize,
+    pub data: &'a [u16],
+    pub overwritten: [std::ops::Range<usize>; 2],
+}
+
+impl<'a> KeyRows<'a> {
+    fn append(key: usize, sent: usize, data: &'a [u16]) -> Self {
+        Self { key, sent, data, overwritten: [0..0, 0..0] }
+    }
+}
+
 /// Optional GPU offload of the non-expert matvecs (STRATA_DS_GPU=1). Weights stay resident in VRAM; the activation is
 /// copied up and the result down per call, so everything else in the forward stays the CPU reference code.
 /// STRATA_DS_BACKEND (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and STRATA_DS_DEVICES (such as 0,1) pick the GPUs; with several,
@@ -150,6 +165,12 @@ pub(crate) mod dev {
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
         budget.min(free.saturating_sub(margin).saturating_sub(reserve))
     }
+    /// Reclaim a finished slot's KV without opening (or reopening) devices.
+    pub(crate) fn forget_keys(keys: impl Iterator<Item = usize>) {
+        let mut dev = DEV.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys { dev.kv.remove(&key); }
+    }
+
     /// Frees the GPUs and everything uploaded to them; the next `get` opens them again from the environment. For a
     /// server that changes models: call it once the model that used them is dropped.
     pub fn free() {
@@ -1109,11 +1130,11 @@ pub(crate) mod dev {
         /// The key rows stay on the card under `key`: rows from `new` on (and any not yet uploaded) go up, the ones
         /// before are taken as unchanged since the last call.
         pub fn mla_attn(&mut self, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-            self.mla_attn_on(0, key, new, q, kc, sel, cnt, nh, hd, vd)
+            self.mla_attn_on(0, KeyRows::append(key, new, kc), q, sel, cnt, nh, hd, vd)
         }
         /// `mla_attn` on GPU `d`, its key rows kept there.
-        pub fn mla_attn_on(&mut self, d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-            let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
+        pub fn mla_attn_on(&mut self, d: usize, keys: KeyRows<'_>, q: &[f32], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
+            let kaddr = self.key_rows(d, keys, hd)?;
             let be = &self.parts[d].be;
             let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));
             let (b, o) = sections(&self.parts[d], &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
@@ -1129,13 +1150,13 @@ pub(crate) mod dev {
         /// the two matmul workspaces for Q, padded Q, attention, the de-roped
         /// heads and the grouped output. Only low-rank inputs, positions,
         /// indices and the final hidden rows cross the device boundary.
-        pub fn ds_attn_on(&mut self, d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+        pub fn ds_attn_on(&mut self, d: usize, keys: KeyRows<'_>, idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
             if std::iter::once(wq_b).chain(wo_a).chain([wo_b]).any(|m| self.part_of(m) != Some(d)) { return None; }
             if !matches!(self.parts.get(d)?.be.name(), "cuda" | "hip") { return None; }
             let (nt, og, hd) = (cnt.len(), wo_a.len(), wq_b.rows / nh);
             let (ns, n_rot) = (idx.len() / nt, cs.len() / nt);
             let (gsz, r) = (nh * hd / og, wo_a.first()?.rows);
-            let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * w)?;
+            let kaddr = self.key_rows(d, keys, w)?;
             let p = &self.parts[d];
             let (_owned, ts) = self.tensors(p, &[&[*wq_b], wo_a, &[*wo_b]])?;
             let be = &p.be;
@@ -1217,6 +1238,12 @@ pub(crate) mod dev {
         }
         /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
         fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+            self.sync_rows(d, key, new, data, rb, &[])
+        }
+        fn key_rows(&mut self, d: usize, keys: KeyRows<'_>, w: usize) -> Option<u64> {
+            self.sync_rows(d, keys.key, keys.sent, bytes_of(keys.data), 2 * w, &keys.overwritten)
+        }
+        fn sync_rows(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize, dirty: &[std::ops::Range<usize>]) -> Option<u64> {
             let n = data.len() / rb;
             let from = match self.kv.get(&key) {
                 Some((b, f)) if b.len() >= data.len() => (*f).min(new),
@@ -1235,6 +1262,13 @@ pub(crate) mod dev {
             };
             let be = &self.parts[d].be;
             let (b, f) = self.kv.get_mut(&key)?;
+            // After a reallocation the full upload already covers both runs.
+            // Invalidate on a partial failure so a later retry is self-contained.
+            *f = 0;
+            for r in dirty {
+                let end = r.end.min(from);
+                if r.start < end { be.htod(data.get(r.start * rb..end * rb)?, b, r.start * rb).ok()?; }
+            }
             if from < n { be.htod(&data[from * rb..], b, from * rb).ok()?; }
             *f = n;
             Some(b.addr())
@@ -1675,21 +1709,24 @@ pub fn mla_attn(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u3
 }
 /// `Dev::mla_attn_on` on the open GPU path.
 pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|g| g.lock().unwrap().mla_attn_on(d, key, new, q, kc, sel, cnt, nh, hd, vd))
+    mla_cached_on(d, KeyRows::append(key, new, kc), q, sel, cnt, nh, hd, vd)
+}
+pub(crate) fn mla_cached_on(d: usize, keys: KeyRows<'_>, q: &[f32], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
+    dev::get()?.lock().unwrap().mla_attn_on(d, keys, q, sel, cnt, nh, hd, vd)
 }
 /// `Dev::ds_attn_on` on the open GPU path.
 /// The shapes come from the GGUF: launch only when they agree (`chain_ok`), else None and the CPU path runs.
 pub fn ds_attn_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
-    ds_attn_chunk_on(d, key, new, kc, idx, &[idx.len() as i32], qr, wq_b, wo_a, wo_b, cs, nh, hd, w, vd, scale)
+    ds_attn_chunk_on(d, KeyRows::append(key, new, kc), idx, &[idx.len() as i32], qr, wq_b, wo_a, wo_b, cs, nh, hd, w, vd, scale)
 }
 
-pub(crate) fn ds_attn_chunk_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+pub(crate) fn ds_attn_chunk_on(d: usize, keys: KeyRows<'_>, idx: &[u32], cnt: &[i32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
     let sh = |m: &Mat| (m.rows, m.cols);
     let nt = cnt.len();
     if nt == 0 || cs.len() % nt != 0 || qr.len() % nt != 0 || idx.len() % nt != 0 ||
         cnt.iter().any(|&v| v < 1 || v as usize > idx.len() / nt) ||
-        !chain_ok(nh, hd, w, vd, cs.len() / nt, qr.len() / nt, sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), kc.len(), idx) { return None; }
-    dev::get()?.lock().unwrap().ds_attn_on(d, key, new, kc, idx, cnt, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale)
+        !chain_ok(nh, hd, w, vd, cs.len() / nt, qr.len() / nt, sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), keys.data.len(), idx) { return None; }
+    dev::get()?.lock().unwrap().ds_attn_on(d, keys, idx, cnt, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale)
 }
 /// Whether the shapes of `ds_attn_on` are ones its kernels index safely: (rows, cols) of wq_b, each wo_a group and
 /// wo_b; `n_rot` rope dims (even, at most `hd`); key rows of `w` = at least `vd` + `nh` halves, `vd` >= `hd`; every

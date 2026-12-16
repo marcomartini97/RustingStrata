@@ -1,6 +1,8 @@
 //! DeepSeek-V4.1 layer-major prefill and decode, with shared compressed
 //! keys and per-query sparse selections for CSA and HCA.
 mod index;
+mod kv;
+use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
 use super::{AttnKind, DsConfig};
@@ -51,7 +53,7 @@ struct Layer<'a> {
 
 #[derive(Default)]
 struct Cache {
-    raw: Vec<Vec<f32>>,
+    raw: std::collections::VecDeque<Vec<f32>>,
     comp: Vec<Vec<f32>>,
     pend_v: Vec<f32>,
     pend_s: Vec<f32>,
@@ -79,24 +81,6 @@ impl Cache {
     }
 }
 
-/// Every layer's attention keys as f16 rows for `mla_attn` (GPU attention): a sink row a layer, then the raw and
-/// compressed rows as they come. A row is the key (`head_dim` values, zero-padded to `vd`) and `n_head` more dims,
-/// zero but in a layer's sink row, where dim vd + h holds head h's sink logit: head h's query has 1 at dim vd + h,
-/// so the sink row scores the sink and adds nothing to V (its first vd dims are zero).
-struct Gkv {
-    rows: Vec<u16>,
-    w: usize,
-    vd: usize,
-    /// Rows already on the card.
-    sent: usize,
-    sink: Vec<u32>,
-    /// Row of each raw key relative to the retained window, followed by the current chunk.
-    raw: Vec<Vec<u32>>,
-    /// Row of each compressed key [layer][index].
-    comp: Vec<Vec<u32>>,
-    reads: Vec<bool>,
-}
-
 // Source layers can feed attention on several cards. Replicate each row once per reader.
 fn readers(card: &[usize], sources: &[i32], device: usize) -> Vec<bool> {
     let mut reads = vec![false; card.len()];
@@ -119,6 +103,7 @@ fn prefill_scales_with_history() {
     assert_eq!(auto_chunk(1048576, 128, 1048576, 16, 512), 16);
 }
 
+#[cfg(test)]
 fn retain_window<T>(rows: &mut Vec<T>, window: usize) {
     rows.drain(..rows.len().saturating_sub(window));
 }
@@ -128,15 +113,6 @@ fn retain_window<T>(rows: &mut Vec<T>, window: usize) {
 fn raw_range(start: usize, pos: usize, window: usize) -> std::ops::Range<usize> {
     let base = start.saturating_sub(window);
     (pos + 1).saturating_sub(window) - base..pos + 1 - base
-}
-
-impl Gkv {
-    fn push(&mut self, k: &[f32]) -> u32 {
-        let n = self.rows.len() / self.w;
-        self.rows.extend(k.iter().map(|v| half::f16::from_f32(*v).to_bits()));
-        self.rows.resize((n + 1) * self.w, 0);
-        n as u32
-    }
 }
 
 pub struct DsModel<'a> {
@@ -223,13 +199,12 @@ impl<'a> DsModel<'a> {
         let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
         let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
-            .map(|d| Box::new(Gkv { reads: readers(&card, &cfg.kv_src, d), rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
-        let mut m = DsModel {
+            .map(|d| Box::new(Gkv::new(readers(&card, &cfg.kv_src, d), vd, vd + cfg.n_head))).collect();
+        let m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             chunk: None, cpu_share: std::cell::Cell::new(0.5), gkv, card,
         };
-        m.gkv_build();
         Ok(m)
     }
 
@@ -237,41 +212,13 @@ impl<'a> DsModel<'a> {
     /// cache keys (the stable address of each boxed Gkv).
     pub fn new_slot(&self) -> Self {
         let n = self.cfg.n_layer;
-        let mut slot = Self {
+        Self {
             cfg: self.cfg.clone(), chunk: self.chunk, tok_embd: self.tok_embd,
             out_norm: self.out_norm.clone(), out_w: self.out_w, engram_tab: self.engram_tab,
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
             trace: self.trace, cpu_share: self.cpu_share.clone(), card: self.card.clone(),
-            gkv: self.gkv.iter().map(|g| Box::new(Gkv {
-                reads: g.reads.clone(), w: g.w, vd: g.vd, sent: 0, rows: vec![], sink: vec![],
-                raw: vec![vec![]; n], comp: vec![vec![]; n],
-            })).collect(),
-        };
-        slot.gkv_build();
-        slot
-    }
-
-    /// (Re)build the GPU key rows from the caches, leaving out raw rows outside every window; all go up again.
-    /// A GPU's key rows: the sinks of every layer, the raw rows of its layers, the compressed rows its layers read.
-    fn gkv_build(&mut self) {
-        for d in 0..self.gkv.len() {
-            let g = &mut self.gkv[d];
-            g.rows.clear();
-            g.sent = 0;
-            g.sink.clear();
-            for l in self.layers.iter() {
-                let mut r = vec![0f32; g.vd + l.sinks.len()];
-                r[g.vd..].copy_from_slice(&l.sinks);
-                let at = g.push(&r);
-                g.sink.push(at);
-            }
-            for (il, c) in self.cache.iter().enumerate() {
-                g.comp[il] = if g.reads[il] { c.comp.iter().map(|k| g.push(k)).collect() } else { vec![] };
-                g.raw[il] = if self.card[il] != d { vec![] } else {
-                    c.raw.iter().map(|k| g.push(k)).collect()
-                };
-            }
+            gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w))).collect(),
         }
     }
 
@@ -281,7 +228,7 @@ impl<'a> DsModel<'a> {
     /// Forget the whole sequence (new conversation).
     pub fn reset(&mut self) {
         self.cache.iter_mut().for_each(|c| *c = Cache::default());
-        self.gkv_build();
+        for g in &mut self.gkv { g.reset(); }
         self.toks.clear();
     }
 
@@ -446,13 +393,13 @@ impl<'a> DsModel<'a> {
                         l.rope.apply(&mut row, g * ratio, false);
                     }
                     for g in &mut self.gkv {
-                        if g.reads[il] { let r = g.push(&row); g.comp[il].push(r); }
+                        if g.reads[il] { g.append(il, &row); }
                     }
                     self.cache[il].comp.push(row);
                 }
             }
-            if let Some(g) = self.gkv.get_mut(self.card[il]) { let r = g.push(&kv); g.raw[il].push(r); }
-            self.cache[il].raw.push(kv);
+            if let Some(g) = self.gkv.get_mut(self.card[il]) { g.raw(il, p0 + t, &kv); }
+            self.cache[il].raw.push_back(kv);
         }
         if l.index.is_some() { self.index(il, p0, ratio, x, &qr, angles); }
         // Keep the expanded queries and heads on the attention GPU.
@@ -485,7 +432,7 @@ impl<'a> DsModel<'a> {
             let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
             let ids = selection.and_then(|ix| ix.selected(t));
             let n = ids.map_or(ncomp, <[u32]>::len);
-            let keys = raw[range].iter().chain((0..n).map(|j| &comp[ids.map_or(j, |v| v[j] as usize)]));
+            let keys = raw.range(range).chain((0..n).map(|j| &comp[ids.map_or(j, |v| v[j] as usize)]));
             let qh = &q[i * hd..(i + 1) * hd];
             let mut sc: Vec<f32> = keys.clone().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
@@ -529,12 +476,11 @@ impl<'a> DsModel<'a> {
             for (d, v) in d.iter_mut().zip(&q[i * hd..(i + 1) * hd]) { *d = v * scale; }
             d[vd + i % nh] = 1.0;
         }
-        let n = g.rows.len() / w;
         // Only the device call can grow KV and evict an in-flight expert.
         let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
-        let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
-        g.sent = n;
-        Some(y)
+        let y = super::mat::mla_cached_on(d, g.view(il, p0, nt), &qg, Some((&idx, ns)), &cnt, nh, w, vd);
+        if y.is_some() { g.uploaded(); } else { g.invalidate(); }
+        y
     }
 
     /// wq_b through wo_b, tiled on the GPU. The keys are already in the caches.
@@ -544,11 +490,10 @@ impl<'a> DsModel<'a> {
         let l = &self.layers[il];
         let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
         let g = &mut self.gkv[d];
-        let n = g.rows.len() / g.w;
         // Only the device call can grow KV and evict an in-flight expert.
         let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
-        let y = super::mat::ds_attn_chunk_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, &cnt, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
-        g.sent = n;
+        let y = super::mat::ds_attn_chunk_on(d, g.view(il, p0, cnt.len()), &idx, &cnt, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        g.uploaded();
         Some(y)
     }
 
@@ -575,8 +520,8 @@ impl<'a> DsModel<'a> {
             let (range, nc) = counts(p0 + t);
             let ids = selection.and_then(|ix| ix.selected(t));
             cnt.push((1 + range.len() + ids.map_or(nc, <[u32]>::len)) as i32);
-            idx.push(g.sink[il]);
-            idx.extend_from_slice(&g.raw[il][range]);
+            idx.push(il as u32);
+            g.window_ids(il, p0 + t + 1, range.len(), &mut idx);
             if let Some(ids) = ids { idx.extend(ids.iter().map(|&i| g.comp[src][i as usize])); }
             else { idx.extend_from_slice(&g.comp[src][..nc]); }
             idx.resize((t + 1) * ns, 0);
@@ -823,14 +768,7 @@ impl<'a> DsModel<'a> {
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
-        if p0 > self.cfg.window {
-            for c in &mut self.cache { retain_window(&mut c.raw, self.cfg.window); }
-            for g in &mut self.gkv {
-                for ids in &mut g.raw { retain_window(ids, self.cfg.window); }
-            }
-        }
-        let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
-        if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
+        self.prepare_kv(p0, nt);
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut x = vec![0.0; 4 * n];
             self.tok_embd.row_into(t as usize, &mut x[..n]);

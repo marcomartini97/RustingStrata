@@ -81,6 +81,8 @@ impl Scratch {
 }
 
 impl Index {
+    pub(super) fn key(&self) -> usize { self as *const Index as usize }
+
     /// None means the unpruned causal prefix.
     pub(super) fn selected(&self, t: usize) -> Option<&[u32]> {
         let ids = &self.picks.get(t)?.ids;
@@ -141,7 +143,7 @@ impl DsModel<'_> {
         let mut picks = std::mem::take(&mut self.cache[il].index.picks);
         picks.resize_with(nt, Picks::default);
         for p in &mut picks[..first] { p.ids.clear(); p.blocks.clear(); }
-        let key = &self.cache[src].index as *const Index as usize;
+        let key = self.cache[src].index.key();
         // Bound the score buffer at 16 MiB per tile regardless of context.
         let tile = ((16 << 20) / size_of::<f32>() / nk).max(1);
         for (it, out) in picks[first..].chunks_mut(tile).enumerate() {
