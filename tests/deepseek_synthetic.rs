@@ -53,6 +53,20 @@ fn metadata() -> (Vec<u8>, u64) {
     macro_rules! add { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, &format!("deepseek41.{}", $k), $v); n += 1; }; }
     kv_str(&mut kv, "general.architecture", "deepseek41");
     n += 1;
+    // Tiny byte BPE so the same fixture can exercise HTTP scheduling.
+    kv_str(&mut kv, "tokenizer.ggml.model", "gpt2");
+    kv_str(&mut kv, "tokenizer.ggml.pre", "joyai-llm");
+    kv_u32_arr(&mut kv, "tokenizer.ggml.token_type", &[1; N_VOCAB]);
+    for (key, len) in [("tokenizer.ggml.tokens", N_VOCAB), ("tokenizer.ggml.merges", 0)] {
+        write_str(&mut kv, key);
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        kv.extend_from_slice(&(len as u64).to_le_bytes());
+        for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<>".chars().take(len) {
+            write_str(&mut kv, &ch.to_string());
+        }
+    }
+    n += 5;
     add!(kv_u32, "block_count", 2);
     add!(kv_u32, "context_length", 256);
     add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
@@ -225,6 +239,9 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
 
         let _gpu = common::gpu_lock();
         let (plain, ex) = sizes(&g);
+        let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum();
+        let room = format!("{}", (l0 + 4096) as f64 / 1e9);
+        if !q8 { parallel_http(&path, &room); }
         // F32 everywhere: only the summation order differs, so the logits match to 1e-3. Q8_0 experts: the reference
         // is exact f32; the GPU quantises the activation to its own blocks and CPU-computed misses to Q8_K, so the
         // bound is the relative L2 error (measured 5e-3 all resident, 1.9e-2 when the CPU computes misses with Q8_K).
@@ -262,9 +279,8 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         // Two GPUs (device 0 listed twice), the room of the first one only layer 0's plain weights: layer 1 and its
         // key rows go to the second, and each layer's attention runs on its own GPU.
         mat::dev_free();
-        let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum();
         set("STRATA_DS_DEVICES", Some("0,0"));
-        set("STRATA_DS_ROOM_GB", Some(&format!("{}", (l0 + 4096) as f64 / 1e9)));
+        set("STRATA_DS_ROOM_GB", Some(&room));
         set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + 64 * ex) as f64 / 1e9)));
         let m = DsModel::new(&g).unwrap();
         if mat::dev_info().is_some() {
@@ -288,4 +304,57 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         set("STRATA_DS_GPU_EXPERTS", None);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn parallel_http(model: &std::path::Path, room: &str) {
+    use std::{io::Read, net::{TcpListener, TcpStream}, process::{Child, Command}, time::{Duration, Instant}};
+    use serde_json::{Value, json};
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--gpu", "--parallel", "2", "--threads", "4", "--no-webui", "--addr"])
+        .arg(addr.to_string()).arg("--model").arg(model).arg("--models-dir").arg(model.parent().unwrap())
+        .env("STRATA_NO_UPDATE_CHECK", "1").env("STRATA_WARMUP", "0").env_remove("STRATA_API_KEY")
+        .env("STRATA_DS_GPU", "1").env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_ROOM_GB", room).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(addr).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let request = |path: &str, body: String| {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        assert!(s.starts_with("HTTP/1.1 200"), "{s}");
+        serde_json::from_str::<Value>(s.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let chat = |msg: &str| request("/v1/chat/completions",
+        json!({"messages":[{"role":"user","content":msg}], "max_tokens":32}).to_string())["choices"].clone();
+    let (a, b) = ("alpha", "bravo");
+    let expected = [chat(a), chat(b)];
+    std::thread::scope(|scope| {
+        let x = scope.spawn(|| chat(a));
+        let y = scope.spawn(|| chat(b));
+        let mut overlap = false;
+        while !x.is_finished() && !y.is_finished() {
+            let state = request("/slots", String::new());
+            assert_eq!(state["n_slots"], 2);
+            if state["slots"].as_array().unwrap().iter().all(|slot| slot["is_processing"] == true) {
+                overlap = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let queued = scope.spawn(|| chat(a));
+        assert_eq!([x.join().unwrap(), y.join().unwrap()], expected);
+        assert_eq!(queued.join().unwrap(), expected[0]);
+        assert_eq!(request("/health", String::new())["slots"], 2);
+        assert!(overlap, "both requests must be in flight at once");
+    });
 }

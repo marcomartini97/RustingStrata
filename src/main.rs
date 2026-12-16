@@ -3816,7 +3816,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it does
                         // not wait behind a reply and the client does not time out and drop the connection. Under `--parallel`
                         // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
-                        Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
+                        Ok(r) if (host.parallel <= 1 || st.lock().unwrap().own) && r.method == "GET" && r.path.split('?').next() == Some("/slots")
                             && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let st = st.lock().unwrap();
                             if st.loading || st.slot_list.is_empty() {
@@ -3824,7 +3824,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             }
                             let mut slots = st.slot_list.clone();
                             // One slot at `--parallel 1`: busy while a reply runs.
-                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+                            if !st.own && let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
                             return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
                         }
                         _ => {}
@@ -5627,6 +5627,68 @@ impl Serving {
             if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w) => Next::Unload(w) }; }
         }
     }
+    /// One persistent request loop per DeepSeek sequence. Only dequeue is
+    /// serialized. The scope drains active replies before freeing the model.
+    fn serve_deepseek<'a>(&self, primary: &mut Loaded<'a>, e: &Engine,
+        workers: Vec<rusting_strata::deepseek::chat::Worker<'a>>) -> Next {
+        use std::sync::Mutex;
+        *self.asleep.lock().unwrap() = None;
+        let action = Mutex::new(None);
+        let end = Mutex::new(None);
+        let last = Mutex::new(Instant::now());
+        let run = |l: &mut Loaded| loop {
+            let rx = self.rx.lock().unwrap();
+            if end.lock().unwrap().is_some() || action.lock().unwrap().is_some() { break; }
+            let parked = self.parked.lock().unwrap().take();
+            let (c, q, i, hold) = match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(25)), Ok) {
+                Ok(x) => x,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.stopped() => {
+                    if self.waiting.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) {
+                        *end.lock().unwrap() = Some(Next::Idle);
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
+            // A load request can finish on another worker during recv_timeout.
+            if action.lock().unwrap().is_some() {
+                *self.parked.lock().unwrap() = Some((c, q, i, hold));
+                break;
+            }
+            let chat = self.wants_model(&q);
+            if chat && let Some(p) = self.other(&q, Some(&l.path)) {
+                *self.parked.lock().unwrap() = Some((c, q, i, hold));
+                *end.lock().unwrap() = Some(Next::Wake(p));
+                break;
+            }
+            drop(rx);
+            let mut next = None;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                handle(c, q, Some(l), e, self, i, &mut next)));
+            if res.is_err() { *end.lock().unwrap() = Some(Next::Stop); }
+            let res = res.unwrap_or_else(|_| Err(anyhow::anyhow!("DeepSeek worker panicked")));
+            drop(hold);
+            if let Some(a) = next { queue_action(&action, a); }
+            if chat { *last.lock().unwrap() = Instant::now(); }
+            self.waiting.fetch_sub(1, Relaxed);
+            if let Err(err) = res { say!("request {i}: {err:#}"); serve::exit_if_gpu_dead(&err); }
+        };
+        std::thread::scope(|scope| {
+            for worker in workers {
+                let (tok, tpl, jinja, name, path) = (primary.tok, primary.tpl, primary.jinja, primary.name.clone(), primary.path.clone());
+                let run = &run;
+                scope.spawn(move || run(&mut Loaded { r: Runner::Own(worker), tok, tpl, jinja, name, path }));
+            }
+            run(primary);
+        });
+        match action.into_inner().unwrap() {
+            Some(Action::Load(p, w)) => Next::Load(p, w),
+            Some(Action::Unload(w)) => Next::Unload(w),
+            None => end.into_inner().unwrap().unwrap_or(Next::Stop),
+        }
+    }
+
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
     /// as a chat request loads it again.
     fn sleep(&self, model: PathBuf, ctx: usize) {
@@ -6374,12 +6436,18 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     // Declared before the model, so it is dropped after it.
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
+    let mut workers = Vec::new();
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
-            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve(&g, &tok, &name, engine.ds_chunk())? }
+            "deepseek41" => {
+                engine.ds_threads();
+                workers = rusting_strata::deepseek::chat::workers(&g, &tok, &name, engine.ds_chunk(),
+                    engine.parallel.max(1), s.stats.clone())?;
+                workers.pop().unwrap()
+            }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
@@ -6406,7 +6474,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
-            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), workers.len() + 1) }
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
@@ -6427,7 +6495,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let b = json!({"loaded": l.name}).to_string();
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
-    let next = s.serve(Some(&mut l), &engine);
+    let next = if workers.is_empty() { s.serve(Some(&mut l), &engine) }
+        else { s.serve_deepseek(&mut l, &engine, workers) };
     let own_drafts = {
         let mut st = s.stats.lock().unwrap();
         let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
@@ -6932,6 +7001,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             // A model outside the main engine answers the request itself (greedy; it fails before it writes).
             if let Runner::Own(chat) = r {
+                req.owner = who.id;
                 req.head_sent = head_sent;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());

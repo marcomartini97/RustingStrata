@@ -601,12 +601,14 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 run on their own code path, with these limits. Per-model detail is
 in [MODELS.md](MODELS.md).
 
-- One request at a time. A streamed chat that waits gets its response head after 10 s in the queue, then
+- DeepSeek supports `--parallel N` with independent sequence caches and shared weights.
+  Its workers issue separate forwards. Other models in this group answer one request at a time.
+  A streamed chat that waits gets its response head after 10 s in the queue, then
   `: keep-alive` every 15 s. A refusal after that head is one `data: {"error": ...}` line.
 - Greedy. `logit_bias` and `grammar` work. Inkling 2 also samples (`temperature`, `top_k`, `top_p`, `min_p`, `seed`).
   A seed repeats its text only with `STRATA_FIXED_EXPERTS=1`.
 - `/v1/chat/completions` only, no `/v1/messages`. Tool calls are sent at the end.
-- The slot endpoints and `/v1/vram` answer 501. `calibrate` measures their prefill chunk only.
+- DeepSeek exposes `GET /slots`. Other slot endpoints and `/v1/vram` answer 501. `calibrate` measures their prefill chunk only.
 
 ## Prompt caching
 

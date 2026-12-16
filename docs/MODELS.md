@@ -329,13 +329,20 @@ Full inference on this quantization remains unverified.
 ```bash
 M=/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf
 rustingstrata check --model "$M"
-./run-deepseek-1214.sh "$M" --device 0,1 --chunk dynamic
+./run-deepseek-1214.sh "$M" --device 0,1 --parallel 2 --chunk dynamic
 ```
 
 Omit `--device` to use all visible CUDA cards. Dense layers are placed in device order
 according to each card's weight budget. Experts use remaining space. `STRATA_DS_ROOM_GB`
 overrides the dense allocation per card. Token and Engram lookups use the host mapping.
 For a separate Engram file, pass `--ple /path/to/Engram.gguf` to the launcher.
+
+`--parallel N` runs up to N independent chats. Each slot shares model weights and
+the expert cache and keeps its own attention history. Requests beyond N wait for
+a free slot. Check `GET /slots` for current activity. Each additional active
+sequence needs more host and device memory. GPU operations that could evict
+in-use experts are serialized, and the runner does not batch multiple chats
+into one forward pass. Start with two slots and measure throughput on your cards.
 
 Dynamic prefill targets 64 MiB for attention indices, with bounds of 16 and 512 tokens
 (`STRATA_CHUNK_MIN` and `STRATA_CHUNK_MAX`). A numeric `--chunk` overrides

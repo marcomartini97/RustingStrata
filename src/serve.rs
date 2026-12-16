@@ -696,6 +696,8 @@ fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
 /// The parts of an OpenAI chat completion request that strata uses. Sampling fields left out fall back to the
 /// server's flags (greedy by default).
 pub struct ChatRequest {
+    /// Authenticated cache owner, assigned by the server after parsing.
+    pub owner: u64,
     pub messages: Vec<Msg>,
     /// Tool definitions as the template prints them (`chat::tool_def`).
     pub tools: Vec<Json>,
@@ -818,7 +820,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    Ok(ChatRequest { owner: 0, messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,

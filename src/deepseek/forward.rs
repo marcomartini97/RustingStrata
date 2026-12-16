@@ -6,6 +6,7 @@ use super::ops::*;
 use super::{AttnKind, DsConfig};
 use crate::gguf::Gguf;
 use anyhow::Result;
+use std::sync::{Arc, Mutex};
 
 struct Hcw<'a> {
     f: Mat<'a>,
@@ -120,7 +121,10 @@ pub struct DsModel<'a> {
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     engram_tab: Option<Mat<'a>>,
-    layers: Vec<Layer<'a>>,
+    layers: Arc<[Layer<'a>]>,
+    // Expert handles must stay valid through the whole FFN. Attention can
+    // also evict experts when growing device KV, so both take this lock.
+    expert_guard: Arc<Mutex<()>>,
     cache: Vec<Cache>,
     /// The keys on each GPU (`mla_attn`), a layer's on the GPU of its matrices; empty: attention on the CPU (no
     /// GPU, or `STRATA_DS_CPU_ATTN`).
@@ -192,11 +196,30 @@ impl<'a> DsModel<'a> {
             .map(|d| Box::new(Gkv { reads: readers(&card, &cfg.kv_src, d), rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             chunk: None, cpu_share: std::cell::Cell::new(0.5), gkv, card,
         };
         m.gkv_build();
         Ok(m)
+    }
+
+    /// Share the mmap and uploaded matrices, never the KV rows or their device
+    /// cache keys (the stable address of each boxed Gkv).
+    pub fn new_slot(&self) -> Self {
+        let n = self.cfg.n_layer;
+        let mut slot = Self {
+            cfg: self.cfg.clone(), chunk: self.chunk, tok_embd: self.tok_embd,
+            out_norm: self.out_norm.clone(), out_w: self.out_w, engram_tab: self.engram_tab,
+            layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
+            cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
+            trace: self.trace, cpu_share: self.cpu_share.clone(), card: self.card.clone(),
+            gkv: self.gkv.iter().map(|g| Box::new(Gkv {
+                reads: g.reads.clone(), w: g.w, vd: g.vd, sent: 0, rows: vec![], sink: vec![],
+                raw: vec![vec![]; n], comp: vec![vec![]; n],
+            })).collect(),
+        };
+        slot.gkv_build();
+        slot
     }
 
     /// (Re)build the GPU key rows from the caches, leaving out raw rows outside every window; all go up again.
@@ -207,7 +230,7 @@ impl<'a> DsModel<'a> {
             g.rows.clear();
             g.sent = 0;
             g.sink.clear();
-            for l in &self.layers {
+            for l in self.layers.iter() {
                 let mut r = vec![0f32; g.vd + l.sinks.len()];
                 r[g.vd..].copy_from_slice(&l.sinks);
                 let at = g.push(&r);
@@ -735,6 +758,8 @@ impl<'a> DsModel<'a> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
+        let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
+        let guard = shared.then(|| self.expert_guard.clone());
         if p0 > self.cfg.window {
             for c in &mut self.cache { retain_window(&mut c.raw, self.cfg.window); }
             for g in &mut self.gkv {
@@ -773,7 +798,10 @@ impl<'a> DsModel<'a> {
             let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
             prof(5, th);
             let ta = std::time::Instant::now();
-            let att = self.attention(il, p0, nt, ys);
+            let att = {
+                let _lock = guard.as_ref().map(|g| g.lock().unwrap());
+                self.attention(il, p0, nt, ys)
+            };
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
@@ -791,7 +819,9 @@ impl<'a> DsModel<'a> {
             let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
             prof(5, th);
             let lg = lg.swap_remove(0);
+            let lock = guard.as_ref().map(|g| g.lock().unwrap());
             let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
+            drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
             for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {

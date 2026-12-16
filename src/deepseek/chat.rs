@@ -114,79 +114,117 @@ fn ctx_limit(g: &Gguf) -> usize {
         .or_else(|| g.meta.get(&format!("{arch}.context_length")).and_then(Value::as_u64).map(|v| v as usize)).unwrap_or(usize::MAX))
 }
 
-/// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
-/// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
-/// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
+/// Single-sequence entry point for library callers.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>) -> anyhow::Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
-    use serde_json::json;
+    Ok(workers(g, tok, name, chunk, 1, Default::default())?.pop().unwrap())
+}
+
+pub type Worker<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &crate::serve::ChatRequest)
+    -> anyhow::Result<crate::serve::Done> + Send + 'a>;
+
+/// Build the weights once. Each worker owns a sequence for the lifetime of the server.
+pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option<usize>,
+    count: usize, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>) -> anyhow::Result<Vec<Worker<'a>>> {
     ds_defaults();
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let mut logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Ds.call_tag());
-        let (mut out, mut shown, mut done) = (vec![], 0, "length");
-        let mut alive = std::time::Instant::now();
-        for i in 0..n {
-            let next = crate::grammar::greedy(&mut lim, &mut logits);
-            if eos.contains(&next) { done = "stop"; break; }
-            out.push(next);
-            crate::term::decoded(1);
-            let s = tok.decode(&out).unwrap_or_default();
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                let t = hold.push(&s[shown..]);
-                shown = s.len();
-                if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
-                if hold.stopped { break; }
+    stats.lock().unwrap().slot_list = (0..count).map(|id| crate::serve::SlotSnapshot {
+        id, n_ctx: ctx, is_processing: false, n_ctx_processed: 0, n_cache_tokens: 0,
+        owner: 0, search_start: 0, n_evaluated_tokens: 0,
+    }).collect();
+    let mut slots: Vec<_> = (1..count).map(|_| m.new_slot()).collect();
+    slots.push(m);
+    Ok(slots.into_iter().enumerate().map(|(id, mut model)| {
+        let stats = stats.clone();
+        let mut owner = None;
+        Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+            if owner != Some(q.owner) { model.reset(); owner = Some(q.owner); }
+            {
+                let mut st = stats.lock().unwrap();
+                let slot = &mut st.slot_list[id];
+                slot.owner = q.owner;
+                slot.is_processing = true;
+                slot.n_cache_tokens = model.toks.len();
+                slot.n_ctx_processed = model.toks.len();
             }
-            if i + 1 < n { logits = m.step(next); }
-        }
+            let result = respond(&mut model, tok, name, ctx, c, q);
+            if result.is_err() { model.reset(); }
+            let mut st = stats.lock().unwrap();
+            let slot = &mut st.slot_list[id];
+            slot.is_processing = false;
+            slot.n_cache_tokens = model.toks.len();
+            slot.n_ctx_processed = model.toks.len();
+            result
+        }) as Worker<'a>
+    }).collect())
+}
+
+fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
+    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest) -> anyhow::Result<crate::serve::Done> {
+    use anyhow::Context;
+    use serde_json::json;
+    let eos = tok.eos_ids();
+    let mut lim = crate::grammar::Constraint::new(q, tok)?;
+    let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+    anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
+    let t = std::time::Instant::now();
+    let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+    if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+    let mut logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+    let prefill_s = t.elapsed().as_secs_f64();
+    let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
+    let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+    let tools = q.tool_calls && !q.tools.is_empty();
+    let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Ds.call_tag());
+    let (mut out, mut shown, mut done) = (vec![], 0, "length");
+    let mut alive = std::time::Instant::now();
+    for i in 0..n {
+        let next = crate::grammar::greedy(&mut lim, &mut logits);
+        if eos.contains(&next) { done = "stop"; break; }
+        out.push(next);
+        crate::term::decoded(1);
         let s = tok.decode(&out).unwrap_or_default();
-        if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
-        let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            match &calls {
-                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
-                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-                None => {}
-            }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
+        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
+            let t = hold.push(&s[shown..]);
+            shown = s.len();
+            if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
+            if hold.stopped { break; }
         }
-        else {
-            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
-                "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+        if i + 1 < n { logits = m.step(next); }
+    }
+    let s = tok.decode(&out).unwrap_or_default();
+    if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
+    let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
+    let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
+    let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
+        let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
+            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+            if stream { c["index"] = k.into(); }
+            c
+        }).collect();
+        if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+    };
+    let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+    let timings = d.timings(t);
+    let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
+    if q.stream {
+        match &calls {
+            Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
+            None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            None => {}
         }
-        Ok(d)
-    }))
+        let mut last = chunk(json!({}), Some(done));
+        last["usage"] = usage;
+        last["timings"] = timings;
+        let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
+    }
+    else {
+        let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
+        let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
+            "usage": usage, "timings": timings});
+        crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+    }
+    Ok(d)
 }
