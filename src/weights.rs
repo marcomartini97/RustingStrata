@@ -1043,12 +1043,35 @@ pub fn preloaded() -> bool {
     PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && *FITS.get_or_init(fits_ram)
 }
 
+/// (start, end) of each model file copied into anonymous memory (`--arena`). Those bytes are the only copy: MADV_DONTNEED
+/// there frees them, and the next read sees zeros instead of reading the file again.
+static ANON: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// `b` is a file held in anonymous memory until `forget_anon` of the same bytes.
+pub fn anon(b: &[u8]) {
+    ANON.write().unwrap_or_else(|e| e.into_inner()).push((b.as_ptr() as usize, b.as_ptr() as usize + b.len()));
+}
+
+/// The anonymous copy `b` (given to `anon`) is about to be unmapped.
+pub fn forget_anon(b: &[u8]) {
+    ANON.write().unwrap_or_else(|e| e.into_inner()).retain(|&(a, _)| a != b.as_ptr() as usize);
+}
+
+/// Whether any byte of `b` lies in a file copied into anonymous memory, which has no page cache to give back.
+fn in_anon(b: &[u8]) -> bool {
+    let (a, e) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
+    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(s, t)| a < t && s < e)
+}
+
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
 /// missed VRAM for page cache. Expert files exceed the page cache, so pages read once at load would otherwise outlive
 /// the experts a prompt reads from it. `STRATA_COLD_KEEP` only marks them reclaimable (MADV_COLD) instead. Nothing is
-/// dropped when the model fits in RAM (`fits_ram`).
-pub fn cold(b: &[u8]) {
-    if fits_ram() { return; }
+/// dropped when the model fits in RAM (`fits_ram`), nor from a shard the arena holds (`anon`): a split model larger
+/// than RAM can still have some shards there, and dropping those pages zeroed the experts a later miss read back.
+pub fn cold(b: &[u8]) { cold_with(b, fits_ram()) }
+
+fn cold_with(b: &[u8], fits: bool) {
+    if fits || in_anon(b) { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
 }
@@ -1066,7 +1089,7 @@ pub fn random_access(b: &[u8]) {
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
 /// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
 pub fn drop_cached(b: &[u8]) {
-    if fits_ram() || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
+    if fits_ram() || in_anon(b) || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, 21); }
 }
@@ -1386,4 +1409,24 @@ fn sgemm_nt_rejects_short_output_slice() {
     let w = vec![0f32; 16];
     let mut out = vec![0f32; 10];
     sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod anon_tests {
+    /// A shard the arena copied is the only copy: `cold` must leave it alone even when the model exceeds RAM. The
+    /// same call on anonymous memory the arena does not own zeroes it, so the test would see the bug.
+    #[test]
+    fn cold_keeps_arena_bytes() {
+        let fill = |m: &mut memmap2::MmapMut| m.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8 + 1);
+        let (mut arena, mut other) = (memmap2::MmapMut::map_anon(1 << 20).unwrap(), memmap2::MmapMut::map_anon(1 << 20).unwrap());
+        fill(&mut arena);
+        fill(&mut other);
+        super::anon(&arena);
+        super::cold_with(&arena[4096..], false);
+        super::cold_with(&other[4096..], false);
+        assert!(arena.iter().all(|&b| b != 0), "the arena copy lost its bytes");
+        assert!(other[8192..].iter().all(|&b| b == 0), "MADV_DONTNEED no longer frees anonymous pages: the test proves nothing");
+        super::forget_anon(&arena);
+        assert!(!super::in_anon(&arena));
+    }
 }

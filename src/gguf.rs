@@ -119,7 +119,10 @@ impl std::ops::Deref for Bytes {
 }
 
 impl Drop for Map {
-    fn drop(&mut self) { if self.2 { crate::weights::unmapped(self.0.len()); } }
+    fn drop(&mut self) {
+        if self.2 { crate::weights::unmapped(self.0.len()); }
+        if let Bytes::Anon(a) = &self.0 { crate::weights::forget_anon(a); }
+    }
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -487,6 +490,7 @@ impl Gguf {
         if read { crate::weights::warn_compressed_fs(path); }
         if use_arena {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
+            crate::weights::anon(&mmap.0);
         }
         Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
     }
