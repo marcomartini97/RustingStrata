@@ -116,8 +116,8 @@ fn metadata(layout: Layout) -> (Vec<u8>, u64) {
     add!(kv_u32, "rope.scaling.original_context_length", 64);
     add!(kv_f32, "rope.scaling.yarn_beta_fast", 32.0);
     add!(kv_f32, "rope.scaling.yarn_beta_slow", 1.0);
-    add!(kv_u32, "attention.indexer.head_count", if bench { 32 } else { 2 });
-    add!(kv_u32, "attention.indexer.key_length", if bench { 128 } else { 16 });
+    add!(kv_u32, "attention.indexer.head_count", if layout == Layout::Small { 2 } else { 32 });
+    add!(kv_u32, "attention.indexer.key_length", if layout == Layout::Small { 16 } else { 128 });
     add!(kv_u32, "attention.indexer.top_k", match layout { Layout::Small => 8, Layout::Sparse => 3, Layout::Bench | Layout::Wide => 512 });
     // Engram on layer 0: 3-grams, 2 heads per n-gram, 4 hashed columns of 8 floats.
     add!(kv_u32_arr, "ple.layers", &[0]);
@@ -450,6 +450,7 @@ fn compressed_scores() {
         if !matches!(name, "cuda" | "hip") { continue; }
         let g = &*gpu;
         wide_attention(g);
+        index_selection(g);
         let (nh, hd) = (32, 128);
         let mut seed = 41_u32;
         let mut data = |n| (0..n).map(|_| {
@@ -467,6 +468,21 @@ fn compressed_scores() {
             g.put(&vec![f32::NAN; nt * nk], &out, 0).unwrap();
             g.idx_score_range(gq.addr(), gw.addr(), gk.addr(), out.addr(), nt, nk, nh, hd, start, ratio).unwrap();
             let got = g.get::<f32>(&out, 0, nt * nk).unwrap();
+            // Noncontiguous candidates and a partial final block. The
+            // packed kernel must produce exactly the same f32 scores.
+            let (width, keep) = (8usize, 3usize);
+            let block_ids = (0..nt).flat_map(|t| [0, (1 + t % 3) as u32, ((nk - 1) / width) as u32]).collect::<Vec<_>>();
+            let gb = g.alloc(block_ids.len() * 4).unwrap();
+            g.put(&block_ids, &gb, 0).unwrap();
+            g.idx_score_blocks(gq.addr(), gw.addr(), gk.addr(), gb.addr(), out.addr(), nt, nk, nh, hd, width, keep).unwrap();
+            let compact = g.get::<f32>(&out, 0, nt * width * keep).unwrap();
+            for (i, &v) in compact.iter().enumerate() {
+                let t = i / (width * keep);
+                let j = block_ids[i / width] as usize * width + i % width;
+                if j < (start + t + 1) / ratio {
+                    assert!((v - got[t * nk + j]).abs() < if name == "hip" { 0.01 } else { 1e-6 });
+                }
+            }
             for t in 0..nt {
                 for j in 0..(start + t + 1) / ratio {
                     let want: f32 = (0..nh).map(|h| {
@@ -524,5 +540,61 @@ fn wide_attention(g: &dyn rusting_strata::backend::Backend) {
         }
         eprintln!("{} MLA {vd} max abs error = {worst:.2e}", g.name());
         assert!(worst < 4e-4);
+    }
+}
+
+fn index_selection(g: &dyn rusting_strata::backend::Backend) {
+    let sorted = |scores: &[f32], k: usize| {
+        let mut ids = (0..scores.len() as u32).collect::<Vec<_>>();
+        ids.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+        ids.truncate(k);
+        ids.sort_unstable();
+        ids
+    };
+    let (width, keep, top) = (8usize, 128usize, 512usize);
+    for (p0, nt, ratio) in [(1021usize, 17usize, 1usize), (17481, 3, 2), (65535, 3, 1)] {
+        let nk = (p0 + nt) / ratio;
+        let nb = nk.div_ceil(width);
+        let mut seed = 41_u32;
+        // Heavily tied, signed inputs, including a completely tied row.
+        let scores = (0..nt * nk).map(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i < nk { 0.0 } else { (seed >> 24) as f32 - 200.0 }
+        }).collect::<Vec<_>>();
+        let (s, mx, out) = (g.alloc(scores.len()*4).unwrap(), g.alloc(nt*nb*4).unwrap(), g.alloc(nt*(top+keep)*4).unwrap());
+        g.put(&scores, &s, 0).unwrap();
+        g.idx_pick(s.addr(), 0, mx.addr(), out.addr(), nt, nk, p0, ratio, top, width, keep).unwrap();
+        let got = g.get::<u32>(&out, 0, nt * (top + keep)).unwrap();
+        let mut ids = vec![];
+        let mut compact = Vec::new();
+        let mut expected = Vec::new();
+        for t in 0..nt {
+            let visible = (p0 + t + 1) / ratio;
+            let row = &scores[t * nk..][..visible];
+            assert_eq!(got[t * top..][..top], sorted(row, top));
+            let mut blocks = row.chunks(width).map(|b| b.iter().copied().fold(f32::NEG_INFINITY, f32::max)).collect::<Vec<_>>();
+            *blocks.last_mut().unwrap() = f32::INFINITY;
+            let selected = sorted(&blocks, keep);
+            assert_eq!(got[nt * top + t * keep..][..keep], selected);
+            let mut packed = Vec::new();
+            let mut positions = Vec::new();
+            for &block in &selected {
+                for j in block as usize * width..(block as usize + 1) * width {
+                    if j < visible {
+                        positions.push(j as u32);
+                        packed.push(-row[j]);
+                    }
+                }
+            }
+            expected.extend(sorted(&packed, top).iter().map(|&i| positions[i as usize]));
+            packed.resize(keep * width, f32::INFINITY);
+            compact.extend(packed);
+            ids.extend(selected);
+        }
+        let b = g.alloc(ids.len()*4).unwrap();
+        g.put(&ids, &b, 0).unwrap();
+        g.put(&compact, &s, 0).unwrap();
+        g.idx_pick(s.addr(), b.addr(), 0, out.addr(), nt, keep * width, p0, ratio, top, width, keep).unwrap();
+        assert_eq!(g.get::<u32>(&out, 0, nt * top).unwrap(), expected);
     }
 }

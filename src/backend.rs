@@ -629,6 +629,11 @@ pub trait Backend: Send {
     /// Query t at p0+t sees the first (p0+t+1)/ratio keys. A compressed
     /// history can have fewer keys than queries, even inside a single tile.
     fn idx_score_range(&self, _q: u64, _w: u64, _k: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize, _p0: usize, _ratio: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer scores not implemented", self.name()) }
+    /// Index scores packed by the candidate block ids of each query.
+    fn idx_score_blocks(&self, _q: u64, _w: u64, _k: u64, _blocks: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize, _width: usize, _keep: usize) -> anyhow::Result<()> { anyhow::bail!("{}: sparse index scores not implemented", self.name()) }
+    /// K indices per query in position order. With maxima scratch, append
+    /// nt * keep selected block ids. With blocks, expand packed positions.
+    fn idx_pick(&self, _scores: u64, _blocks: u64, _maxima: u64, _out: u64, _nt: usize, _stride: usize, _p0: usize, _ratio: usize, _top: usize, _width: usize, _keep: usize) -> anyhow::Result<()> { anyhow::bail!("{}: sparse index selection not implemented", self.name()) }
     /// Absorbed MLA attention: `nh` heads of pre-scaled f32 queries (hd) over f16 latent rows `kc` (hd, V their first
     /// vd); query t sees `cnt[t]` keys, positions `idx[t * ns..]` or 0.. when `idx` is 0. `out`: f32 [t][head][vd].
     /// `qp` (not 0): the query dims from vd on are read there (rows `qps` apart) and `q` holds only the first vd

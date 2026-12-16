@@ -3948,13 +3948,16 @@ extern "C" __global__ void __launch_bounds__(256) idx_score_wmma(const float* q,
 // `idx_score` for a few queries (decode): block = (32 keys, one query), warp w takes heads w*nh/8.. of the 32 keys
 // (lane = key), up to 8 heads at once for ILP, then lane 0..31 sums its key's heads in order. Same fmaf order per key
 // as `idx_score`, so the scores are bit-identical. nh a multiple of 8, at most 64.
-extern "C" __global__ void idx_score_dec(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ k, float* out, int nk, int nh) {
+extern "C" __global__ void idx_score_dec(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ k, float* out, int nk, int nh,
+                                         const unsigned* blocks, int width, int nkeys) {
     __shared__ float ks[32 * 129];
     __shared__ float ds[64 * 32];
     int j0 = blockIdx.x * 32, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, hpw = nh >> 3, h0 = (tid >> 5) * hpw;
     for (int i = tid; i < 32 * 128; i += 256) {
         int r = i >> 7, d = i & 127;
-        ks[r * 129 + d] = j0 + r < nk ? k[(size_t)(j0 + r) * 128 + d] : 0.0f;
+        int j = j0 + r;
+        if (blocks && j < nk) j = blocks[((size_t)t * nk + j) / width] * width + j % width;
+        ks[r * 129 + d] = j0 + r < nk && (unsigned)j < (unsigned)nkeys ? k[(size_t)j * 128 + d] : 0.0f;
     }
     __syncthreads();
     const float* qt = q + ((size_t)t * nh + h0) * 128;
@@ -8791,7 +8794,7 @@ extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, co
     }
 }
 
-// Exclusive prefix sum over the block (1024 threads); `tot` gets the total.
+// Exclusive prefix sum over the block (whole warps, up to 1024 threads); `tot` gets the total.
 __device__ int block_scan(int v, int* tot) {
     __shared__ int ws[32];
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5, x = v;
@@ -8800,13 +8803,86 @@ __device__ int block_scan(int v, int* tot) {
     if (lane == 31) ws[w] = x;
     __syncthreads();
     if (w == 0) {
-        int s = ws[lane];
+        int s = lane < blockDim.x / 32 ? ws[lane] : 0;
         for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, s, o); if (lane >= o) s += y; }
         ws[lane] = s;
     }
     __syncthreads();
     *tot = ws[31];
     return x - v + (w ? ws[w - 1] : 0);
+}
+
+// DeepSeek level one. Score blocks only over complete, causal keys. Pin
+// the block containing the newest key, even when it is only partly full.
+extern "C" __global__ void idx_maxima(const float* scores, float* maxima, int stride, int p0, int ratio, int width, int nb) {
+    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x;
+    int visible = (p0 + t + 1) / ratio, first = b * width;
+    if (first >= visible) return;
+    float best = __int_as_float(0xff800000);
+    if (first + width >= visible) best = __int_as_float(0x7f800000);
+    else for (int j = first; j < first + width; j++) best = fmaxf(best, scores[(size_t)t * stride + j]);
+    maxima[(size_t)t * nb + b] = best;
+}
+
+// Exact signed-float radix selection, then stable compaction by position.
+// With blocks, scores are packed in ascending candidate order. Only the
+// last block can be partial. For maxima the result is a list of block ids.
+extern "C" __global__ void idx_pick(const float* scores, const unsigned* blocks, unsigned* out,
+                                     int stride, int p0, int ratio, int top, int width, int maxima) {
+    int t = blockIdx.x, tid = threadIdx.x, visible = (p0 + t + 1) / ratio;
+    int n = maxima ? (visible + width - 1) / width : visible;
+    if (blocks) {
+        blocks += (size_t)t * (stride / width);
+        n = min(n, stride - (width - 1 - (visible - 1) % width));
+    }
+    out += (size_t)t * top;
+    scores += (size_t)t * stride;
+    if (n <= top) {
+        for (int i = tid; i < top; i += blockDim.x) out[i] = i >= n ? ~0u :
+            (blocks ? blocks[i / width] * width + i % width : (unsigned)i);
+        return;
+    }
+    __shared__ int hist[256], ties;
+    __shared__ unsigned cutoff;
+    unsigned prefix = 0, mask = 0;
+    int need = top, total;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += blockDim.x) {
+            unsigned key = f32_total_key(scores[i]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255], 1);
+        }
+        __syncthreads();
+        int count = tid < 256 ? hist[255 - tid] : 0;
+        int higher = block_scan(count, &total);
+        if (higher < need && need <= higher + count) {
+            cutoff = prefix | ((unsigned)(255 - tid) << shift);
+            ties = need - higher;
+        }
+        __syncthreads();
+        prefix = cutoff;
+        need = ties;
+        mask |= 255u << shift;
+    }
+    int span = (n + blockDim.x - 1) / blockDim.x;
+    int first = tid * span, end = min(first + span, n);
+    int gt = 0, eq = 0;
+    for (int i = first; i < end; i++) {
+        unsigned key = f32_total_key(scores[i]);
+        gt += key > prefix;
+        eq += key == prefix;
+    }
+    gt = block_scan(gt, &total);
+    eq = block_scan(eq, &total);
+    for (int i = first; i < end; i++) {
+        unsigned key = f32_total_key(scores[i]);
+        if (key > prefix || (key == prefix && eq < need)) {
+            out[gt + min(eq, need)] = blocks ? blocks[i / width] * width + i % width : (unsigned)i;
+        }
+        gt += key > prefix;
+        eq += key == prefix;
+    }
 }
 
 // grid = rows, block = 1024: the top `top` blocks of row r by score (ties to the lower block), in block order.

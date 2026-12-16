@@ -2048,7 +2048,7 @@ impl Backend for Gpu {
         anyhow::ensure!(hd == 128 && ratio > 0, "idx_score: head dim {hd} not supported");
         // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
         if nt <= 4 && nh % 8 == 0 && nh <= 64 {
-            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32, 0u64, 1i32, nk as i32);
         } else {
             // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
             let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };
@@ -2056,6 +2056,29 @@ impl Backend for Gpu {
         }
         Ok(())
     }
+
+    fn idx_score_blocks(&self, q: u64, w: u64, k: u64, blocks: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize, width: usize, keep: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128 && nh > 0 && nh % 8 == 0 && nh <= 64 && width > 0 && keep > 0 && blocks != 0, "idx_score_blocks: unsupported shape");
+        let stride = width * keep;
+        launch!(self, "idx_score_dec", cfg((stride.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, stride as i32, nh as i32, blocks, width as i32, nk as i32);
+        Ok(())
+    }
+
+    fn idx_pick(&self, scores: u64, blocks: u64, maxima: u64, out: u64, nt: usize, stride: usize, p0: usize, ratio: usize, top: usize, width: usize, keep: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nt > 0 && ratio > 0 && top > 0 && width > 0 && stride >= top &&
+            (blocks == 0 && stride >= (p0 + nt) / ratio || blocks != 0 && stride == width * keep && maxima == 0),
+            "idx_pick: inconsistent key counts");
+        let threads = |n: usize| if n <= 8192 { 256 } else if n <= 32768 { 512 } else { 1024 };
+        launch!(self, "idx_pick", cfg((nt as u32, 1), threads(stride), 0), scores, blocks, out, stride as i32, p0 as i32, ratio as i32, top as i32, width as i32, 0i32);
+        if maxima != 0 {
+            let nb = stride.div_ceil(width);
+            let dst = out + (4 * nt * top) as u64;
+            launch!(self, "idx_maxima", cfg((nb.div_ceil(256) as u32, nt as u32), 256, 0), scores, maxima, stride as i32, p0 as i32, ratio as i32, width as i32, nb as i32);
+            launch!(self, "idx_pick", cfg((nt as u32, 1), threads(nb), 0), maxima, 0u64, dst, nb as i32, p0 as i32, ratio as i32, keep as i32, width as i32, 1i32);
+        }
+        Ok(())
+    }
+
 
     /// Vision encoder attention: the scalar `vit_attn` of `kernels.cu` (32 query rows a block, 4 wave32 waves). CUDA's
     /// tensor-core variant needs m16n8k16, which gfx11/12 do not have, so this is the only one. The head dim is capped at 117 (48 KiB of LDS), as on CUDA.

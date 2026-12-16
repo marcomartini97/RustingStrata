@@ -1396,6 +1396,46 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[2] / 4, nt * nk).ok()
         }
+        /// Select sparse rows on the key owner's device. Reuse the dense
+        /// matmul workspaces. Only the compact, sorted ids come back.
+        pub fn idx_topk_on(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32],
+            nh: usize, hd: usize, p0: usize, ratio: usize, top: usize, width: usize, keep: usize, candidates: &[u32]) -> Option<Vec<u32>> {
+            let (nt, nk) = (w.len() / nh, ik.len() / hd);
+            let restrict = !candidates.is_empty();
+            let publish = keep > 0 && !restrict;
+            let stride = if restrict { width * keep } else { nk };
+            let ns = nt.checked_mul(stride)?;
+            let nb = if publish { nt * nk.div_ceil(width) } else { 0 };
+            let ny = nt * (top + if publish { keep } else { 0 });
+            let nx = q.len() + w.len() + candidates.len();
+            if hd != 128 || nt == 0 || q.len() != nt * nh * hd || nx.max(nb + ny) > SCRATCH || ns > SCRATCH ||
+                (restrict && (candidates.len() != nt * keep || stride - width + 1 < top)) { return None; }
+            let kaddr = self.rows_on(d, key, new, bytes_of(ik), 4 * hd)?;
+            let p = &self.parts[d];
+            let be = &p.be;
+            let (x, scores) = (p.x.addr(), p.y.addr());
+            be.put(q, &p.x, 0).ok()?;
+            be.put(w, &p.x, q.len()).ok()?;
+            let weights = x + (4 * q.len()) as u64;
+            let blocks = if restrict {
+                let offset = q.len() + w.len();
+                be.put(candidates, &p.x, offset).ok()?;
+                let ids = x + (4 * offset) as u64;
+                be.idx_score_blocks(x, weights, kaddr, ids, scores, nt, nk, nh, hd, width, keep).ok()?;
+                ids
+            } else {
+                be.idx_score_range(x, weights, kaddr, scores, nt, nk, nh, hd, p0, ratio).ok()?;
+                0
+            };
+            // Q and weights are dead. The candidate input, if present, must
+            // remain intact until the last compact id has been expanded.
+            if restrict && ny > q.len() + w.len() { return None; }
+            let maxima = if publish { x + (4 * ny) as u64 } else { 0 };
+            be.idx_pick(scores, blocks, maxima, x, nt, stride, p0, ratio, top, width, keep).ok()?;
+            trip();
+            be.get(&p.x, 0, ny).ok()
+        }
+
         /// One upload and readback for several matrices on consecutive inputs.
         pub fn rows_many(&self, jobs: &[(Mat, usize)], x: &[f32]) -> Option<Vec<f32>> {
             let mut at = 0;
