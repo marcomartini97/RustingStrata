@@ -430,6 +430,16 @@ impl Tokenizer {
         all.get(id as usize).map_or(&[], |b| b.as_slice())
     }
 
+    /// Decode one generated token without building a table for the entire
+    /// vocabulary on the first token. Reuse that table if a grammar built it.
+    pub(crate) fn decode_piece(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        if self.bytes.get().is_some() {
+            std::borrow::Cow::Borrowed(self.token_bytes(id))
+        } else {
+            std::borrow::Cow::Owned(self.bytes_of(id))
+        }
+    }
+
     /// The bytes of each token for a grammar: none for a special token, which a grammar never takes.
     pub fn grammar_bytes(&self) -> std::sync::Arc<Vec<Vec<u8>>> {
         self.gbytes.get_or_init(|| std::sync::Arc::new((0..self.vocab_size() as u32)

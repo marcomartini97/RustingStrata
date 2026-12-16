@@ -32,30 +32,96 @@ fn every_cuda_device_by_default() {
     assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
 }
 
+/// Decode bytes once. Only an incomplete UTF-8 suffix crosses a token
+/// boundary. Invalid sequences follow String::from_utf8_lossy.
+#[derive(Default)]
+struct Pieces {
+    pending: Vec<u8>,
+    ready: String,
+}
+
+impl Pieces {
+    fn push(&mut self, bytes: &[u8]) -> &str {
+        self.pending.extend_from_slice(bytes);
+        self.ready.clear();
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    self.ready.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let (valid, tail) = rest.split_at(e.valid_up_to());
+                    self.ready.push_str(std::str::from_utf8(valid).unwrap());
+                    let Some(bad) = e.error_len() else {
+                        let used = self.pending.len() - tail.len();
+                        self.pending.drain(..used);
+                        break;
+                    };
+                    self.ready.push(char::REPLACEMENT_CHARACTER);
+                    rest = &tail[bad..];
+                }
+            }
+        }
+        &self.ready
+    }
+
+    fn finish(&mut self) -> &'static str {
+        if self.pending.is_empty() { return ""; }
+        self.pending.clear();
+        "\u{fffd}"
+    }
+}
+
+#[test]
+fn decode_partial_characters_and_invalid_bytes() {
+    for data in ["中🙂aé<｜Assistant｜>".as_bytes(), &[240, 159, 146, 97, 255, 224, 169], &[195, 188, 240]] {
+        for size in 1..=data.len() {
+            let mut pieces = Pieces::default();
+            let mut out = String::new();
+            for chunk in data.chunks(size) {
+                out.push_str(pieces.push(chunk));
+                assert!(pieces.pending.len() < 4);
+            }
+            out.push_str(pieces.finish());
+            assert_eq!(out, String::from_utf8_lossy(data));
+            assert_eq!(pieces.finish(), "");
+        }
+    }
+}
+
+/// Greedy CLI output. Return the final token if it was printed at the
+/// generation limit but has not yet been consumed by the model.
+fn print_reply(m: &mut DsModel, tok: &Tokenizer, ids: &[u32], n: usize) -> anyhow::Result<Option<u32>> {
+    anyhow::ensure!(!ids.is_empty(), "cannot encode an empty prompt");
+    let eos = tok.eos_ids();
+    let mut logits = m.prefill(ids);
+    let mut pieces = Pieces::default();
+    let mut pending = None;
+    for i in 0..n {
+        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        if eos.contains(&next) { break; }
+        crate::term::decoded(1);
+        let text = pieces.push(&tok.decode_piece(next));
+        if !text.is_empty() {
+            print!("{text}");
+            std::io::stdout().flush()?;
+        }
+        if i + 1 < n { logits = m.step(next); } else { pending = Some(next); }
+    }
+    println!("{}", pieces.finish());
+    Ok(pending)
+}
+
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
-    let eos = tok.eos_ids();
-    let mut logits = vec![];
-    logits = m.prefill(&tok.encode(prompt)?);
-    let (mut out, mut shown) = (vec![], 0);
-    for i in 0..n {
-        let next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if eos.contains(&next) { break; }
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        if i + 1 < n { logits = m.step(next); }
-    }
-    println!();
+    print_reply(&mut m, &tok, &tok.encode(prompt)?, n)?;
     Ok(())
 }
 
@@ -64,7 +130,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Opti
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     m.chunk = chunk;
-    let eos = tok.eos_ids();
+    let mut pending = None;
     let tpl = Template::Ds;
     let mut first = true;
     let stdin = std::io::stdin();
@@ -85,29 +151,14 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Opti
             format!("<｜end▁of▁sentence｜><｜User｜>{line}<｜Assistant｜>{}", if think { "<think>" } else { "</think>" })
         };
         first = false;
-        let mut logits = vec![];
-        logits = m.prefill(&tok.encode(&text)?);
-        let (mut out, mut shown) = (vec![], 0);
-        for i in 0..n {
-            let next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-            if eos.contains(&next) { break; }
-            out.push(next);
-            crate::term::decoded(1);
-            let s = tok.decode(&out)?;
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                print!("{}", &s[shown..]);
-                std::io::stdout().flush()?;
-                shown = s.len();
-            }
-            if i + 1 < n { logits = m.step(next); }
-        }
-        println!();
+        let mut ids = tok.encode(&text)?;
+        if let Some(last) = pending.take() { ids.insert(0, last); }
+        pending = print_reply(&mut m, &tok, &ids, n)?;
     }
     Ok(())
 }
 
 /// Prompt plus reply limit per request: `--ctx`, else `STRATA_DS_CTX`, else the model's trained context.
-/// ponytail: only checked against llama.cpp up to a 1425-token prompt; the candidate-block prune (beyond 4096 compressed rows) is not implemented.
 fn ctx_limit(g: &Gguf) -> usize {
     let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
     crate::ctx_limit(std::env::var("STRATA_DS_CTX").ok().and_then(|v| v.parse().ok())
@@ -178,24 +229,20 @@ fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
     let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
     let tools = q.tool_calls && !q.tools.is_empty();
     let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Ds.call_tag());
-    let (mut out, mut shown, mut done) = (vec![], 0, "length");
+    let (mut completion, mut pieces, mut done) = (0, Pieces::default(), "length");
     let mut alive = std::time::Instant::now();
     for i in 0..n {
         let next = crate::grammar::greedy(&mut lim, &mut logits);
         if eos.contains(&next) { done = "stop"; break; }
-        out.push(next);
+        completion += 1;
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let t = hold.push(&s[shown..]);
-            shown = s.len();
-            if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
-            if hold.stopped { break; }
-        }
+        let t = hold.push(pieces.push(&tok.decode_piece(next)));
+        if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
+        if hold.stopped { break; }
         if i + 1 < n { logits = m.step(next); }
     }
-    let s = tok.decode(&out).unwrap_or_default();
-    if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
+    let tail = hold.push(pieces.finish());
+    if q.stream && !tail.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": tail}), None)); }
     let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
     let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
     let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
@@ -206,9 +253,9 @@ fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
         }).collect();
         if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
     };
-    let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+    let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion, prefill_s, finish: done, drafts: None };
     let timings = d.timings(t);
-    let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
+    let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": completion, "total_tokens": ids.len() + completion, "prompt_tokens_details": {"cached_tokens": keep}});
     if q.stream {
         match &calls {
             Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }

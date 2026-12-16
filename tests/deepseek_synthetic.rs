@@ -356,12 +356,13 @@ fn parallel_http(model: &std::path::Path, room: &str) {
         .arg(addr.to_string()).arg("--model").arg(model).arg("--models-dir").arg(model.parent().unwrap())
         .env("STRATA_NO_UPDATE_CHECK", "1").env("STRATA_WARMUP", "0").env_remove("STRATA_API_KEY")
         .env("STRATA_DS_GPU", "1").env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_ROOM_GB", room).spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Compiling CUDA from a cold NVRTC cache can take more than a minute.
+    let deadline = Instant::now() + Duration::from_secs(240);
     while TcpStream::connect(addr).is_err() {
         assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let request = |path: &str, body: String| {
+    let raw = |path: &str, body: String| {
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let method = if body.is_empty() { "GET" } else { "POST" };
@@ -369,12 +370,31 @@ fn parallel_http(model: &std::path::Path, room: &str) {
         let mut s = String::new();
         c.read_to_string(&mut s).unwrap();
         assert!(s.starts_with("HTTP/1.1 200"), "{s}");
-        serde_json::from_str::<Value>(s.split_once("\r\n\r\n").unwrap().1).unwrap()
+        s.split_once("\r\n\r\n").unwrap().1.to_owned()
     };
+    let request = |path: &str, body: String| serde_json::from_str::<Value>(&raw(path, body)).unwrap();
     let chat = |msg: &str| request("/v1/chat/completions",
         json!({"messages":[{"role":"user","content":msg}], "max_tokens":32}).to_string())["choices"].clone();
     let (a, b) = ("alpha", "bravo");
     let expected = [chat(a), chat(b)];
+    let stream = |stop: Vec<&str>| {
+        let s = raw("/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":a}], "max_tokens":32, "stream":true, "stop":stop}).to_string());
+        assert!(s.contains("data: [DONE]"));
+        let deltas: Vec<Value> = s.lines().filter_map(|line| line.strip_prefix("data: "))
+            .filter(|&payload| payload != "[DONE]").map(|payload| serde_json::from_str(payload).unwrap()).collect();
+        let text = deltas.iter().filter_map(|d| d["choices"][0]["delta"]["content"].as_str()).collect::<String>();
+        (text, deltas.last().unwrap().clone())
+    };
+    let (text, last) = stream(vec![]);
+    assert_eq!(text, expected[0][0]["message"]["content"]);
+    assert_eq!(last["choices"][0]["finish_reason"], expected[0][0]["finish_reason"]);
+    assert_eq!(last["usage"]["completion_tokens"], 32);
+    let stop = text.chars().skip(2).take(3).collect::<String>();
+    assert!(!stop.is_empty());
+    let (short, end) = stream(vec![&stop]);
+    assert_eq!(short, text.split_once(&stop).unwrap().0);
+    assert_eq!(end["choices"][0]["finish_reason"], "stop");
     std::thread::scope(|scope| {
         let x = scope.spawn(|| chat(a));
         let y = scope.spawn(|| chat(b));
