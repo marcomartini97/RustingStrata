@@ -83,6 +83,18 @@ impl Scratch {
 impl Index {
     pub(super) fn key(&self) -> usize { self as *const Index as usize }
 
+    /// The projected keys so far: a sequence that went on only appends to them.
+    pub(super) fn projected(&self) -> usize { self.keys.len() }
+
+    /// Back to `projected` keys and the unprojected latents of that point. The
+    /// device copy of those keys is still valid; later rows are sent again.
+    pub(super) fn rewind(&mut self, projected: usize, pending: &[f32], hd: usize) {
+        self.keys.truncate(projected);
+        self.sent = self.sent.min(projected / hd);
+        self.pending.clear();
+        self.pending.extend_from_slice(pending);
+    }
+
     /// None means the unpruned causal prefix.
     pub(super) fn selected(&self, t: usize) -> Option<&[u32]> {
         let ids = &self.picks.get(t)?.ids;

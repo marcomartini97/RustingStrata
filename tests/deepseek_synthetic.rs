@@ -431,6 +431,20 @@ fn parallel_http(model: &std::path::Path, room: &str) {
             msgs.push(json!({"role": "user", "content": format!("next {round}")}));
         }
     }
+    // Regenerate: the same prompt again needs no prefill and gives the same reply.
+    let usage = |r: &Value| ["prompt_tokens", "prompt_tokens_details"].map(|k| r["usage"][k].clone());
+    let (first, again) = (turn(&convs[0]), turn(&convs[0]));
+    assert_eq!(first["choices"], again["choices"]);
+    let [prompt, details] = usage(&again);
+    assert_eq!(details["cached_tokens"], prompt, "{again}");
+    // An edited last message continues from the start of its turn.
+    let mut edited = convs[0].clone();
+    *edited.as_array_mut().unwrap().last_mut().unwrap() = json!({"role": "user", "content": "edited"});
+    let r = turn(&edited);
+    let [prompt, details] = usage(&r);
+    let cached = details["cached_tokens"].as_u64().unwrap();
+    eprintln!("edited: cached {cached} of {prompt}");
+    assert!(cached > 0 && cached < prompt.as_u64().unwrap(), "{r}");
 }
 
 fn sparse_attention(path: &std::path::Path) {
@@ -456,6 +470,9 @@ fn sparse_attention(path: &std::path::Path) {
         let y = m.prefill(&PROMPT);
         assert!(worst(&cpu[15..], &[y]) < 1e-4, "chunk {chunk}");
     }
+    m.chunk = Some(3);
+    resume_matches_fresh(&mut m, 1e-4);
+    m.chunk = None;
     drop((m, dense, unfiltered));
     mat::dev_free();
     set("STRATA_DS_GPU", Some("1"));
@@ -481,10 +498,61 @@ fn sparse_attention(path: &std::path::Path) {
         });
         assert!(worst(&cpu[15..], &[a]) < 1e-2);
         assert!(worst(&cpu[11..], &[b]) < 1e-2);
+        m.chunk = Some(3);
+        resume_matches_fresh(&mut m, 1e-2);
     }
     drop(m);
     mat::dev_free();
     for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_ROOM_GB"] { set(k, None); }
+}
+
+/// Mark the end of a 9-token prompt, go on past it (raw keys leave the window, a CSA pair is half pooled), then
+/// resume from it: an identical prompt gets the marked logits, a diverging one matches a fresh prefill.
+fn resume_matches_fresh(m: &mut DsModel, tol: f32) {
+    let (prompt, other) = (&PROMPT[..9], [PROMPT[..9].to_vec(), vec![50, 4, 11, 30, 8]].concat());
+    let fresh = |m: &mut DsModel, ids: &[u32]| { m.reset(); m.prefill(ids) };
+    let (want_p, want_o) = (fresh(m, prompt), fresh(m, &other));
+    for went_on in [1, 7] {
+        m.reset();
+        let l = m.prefill(prompt);
+        m.mark(Some(&l));
+        for &t in &PROMPT[9..9 + went_on] { m.step(t); }
+        assert_eq!(m.reusable(prompt), 9);
+        let (keep, ready) = m.resume(prompt);
+        assert_eq!(keep, 9);
+        assert!(worst(&[ready.unwrap()], &[want_p.clone()]) < tol);
+        // Resume again after another reply, then diverge.
+        for &t in &PROMPT[9..9 + went_on] { m.step(t); }
+        let (keep, ready) = m.resume(&other);
+        assert_eq!((keep, ready), (9, None));
+        let got = m.prefill(&other[9..]);
+        let err = worst(&[got], &[want_o.clone()]);
+        eprintln!("resume after {went_on} tokens: max |resumed - fresh| = {err:.2e}");
+        assert!(err < tol, "resume after {went_on}: {err}");
+    }
+    // Two marks: where a turn starts (no logits) and where its prompt ends.
+    let turn = &PROMPT[..12];
+    let want_t = fresh(m, turn);
+    m.reset();
+    m.prefill(prompt);
+    m.mark(None);
+    let l = m.prefill(&turn[9..]);
+    m.mark(Some(&l));
+    for &t in &PROMPT[12..15] { m.step(t); }
+    assert_eq!(m.reusable(turn), 12);
+    let (keep, ready) = m.resume(turn);
+    assert_eq!(keep, 12);
+    assert!(worst(&[ready.unwrap()], &[want_t]) < tol);
+    m.step(PROMPT[12]);
+    // An edited last message goes back to the start of the turn; the later mark is gone.
+    assert_eq!(m.resume(&other), (9, None));
+    assert!(worst(&[m.prefill(&other[9..])], &[want_o.clone()]) < tol);
+    assert_eq!(m.reusable(turn), 9);
+    // The same tokens as a mark without logits: the last one must be computed again, from scratch.
+    assert_eq!(m.resume(prompt), (0, None));
+    // Another prompt: nothing to resume from.
+    assert_eq!(m.resume(&[1, 2]), (0, None));
+    assert!(m.toks.is_empty());
 }
 
 /// The real head layout. Ragged 64-query tiles where nt > nk must still

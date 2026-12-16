@@ -138,6 +138,8 @@ pub struct DsModel<'a> {
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: [std::cell::Cell<f32>; 2],
     fixed_share: Option<f32>,
+    /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
+    snaps: Vec<kv::Snap>,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -205,7 +207,7 @@ impl<'a> DsModel<'a> {
         let m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-            chunk: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card,
+            chunk: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
@@ -221,7 +223,7 @@ impl<'a> DsModel<'a> {
             out_norm: self.out_norm.clone(), out_w: self.out_w, engram_tab: self.engram_tab,
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(),
+            trace: self.trace, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w))).collect(),
         }
     }
@@ -234,6 +236,7 @@ impl<'a> DsModel<'a> {
         self.cache.iter_mut().for_each(|c| *c = Cache::default());
         for g in &mut self.gkv { g.reset(); }
         self.toks.clear();
+        self.snaps.clear();
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {

@@ -176,25 +176,21 @@ pub type Worker<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &crate::serve::Cha
 /// A cached sequence: its model, the owner of its tokens and when it last answered.
 struct Seq<'a> { model: DsModel<'a>, owner: Option<u64>, used: u64 }
 
-/// The idle sequence (`None` while taken) to answer `ids` for `owner`: the one whose cached tokens are the longest
-/// prefix of `ids`, else the least recently used one, so other conversations keep their caches.
-fn pick(idle: &[Option<(Option<u64>, &[u32], u64)>], owner: u64, ids: &[u32]) -> Option<usize> {
-    let reuse = |o: Option<u64>, toks: &[u32]| if o == Some(owner) && toks.len() < ids.len() && ids.starts_with(toks) { toks.len() } else { 0 };
-    idle.iter().enumerate().filter_map(|(i, s)| s.map(|(o, toks, used)| (i, reuse(o, toks), used)))
+/// The idle sequence (`None` while taken) to answer for `owner`, each with the prompt tokens it would not compute
+/// again and when it last answered: the one that saves the most, else the least recently used one, so other
+/// conversations keep their caches.
+fn pick(idle: &[Option<(Option<u64>, usize, u64)>], owner: u64) -> Option<usize> {
+    idle.iter().enumerate().filter_map(|(i, s)| s.map(|(o, reuse, used)| (i, if o == Some(owner) { reuse } else { 0 }, used)))
         .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2))).map(|(i, ..)| i)
 }
 
 #[test]
-fn pick_longest_cached_prefix_else_least_recent() {
-    let (a, b): (&[u32], &[u32]) = (&[1, 2], &[1, 2, 3]);
-    let ids = [1, 2, 3, 4];
-    assert_eq!(pick(&[Some((Some(7), a, 5)), Some((Some(7), b, 1)), None], 7, &ids), Some(1));
-    // Another owner's cache, or a sequence that diverges, is worth nothing: the oldest is replaced.
-    assert_eq!(pick(&[Some((Some(7), a, 5)), Some((Some(8), b, 1))], 9, &ids), Some(1));
-    assert_eq!(pick(&[Some((Some(7), &[1, 5], 5)), Some((None, &[], 0)), Some((Some(7), b, 3))], 7, &[9]), Some(1));
-    // A prompt equal to the cached one is prefilled from scratch, so it falls back to the least recent.
-    assert_eq!(pick(&[Some((Some(7), b, 2)), Some((Some(7), &[], 3))], 7, b), Some(0));
-    assert_eq!(pick(&[None, None], 7, &ids), None);
+fn pick_most_reuse_else_least_recent() {
+    assert_eq!(pick(&[Some((Some(7), 2, 5)), Some((Some(7), 3, 1)), None], 7), Some(1));
+    // Another owner's cache is worth nothing: the oldest is replaced.
+    assert_eq!(pick(&[Some((Some(7), 2, 5)), Some((Some(8), 3, 1))], 9), Some(1));
+    assert_eq!(pick(&[Some((Some(7), 0, 5)), Some((None, 0, 0)), Some((Some(7), 0, 3))], 7), Some(1));
+    assert_eq!(pick(&[None, None], 7), None);
 }
 
 /// Build the weights once. The sequences are shared by the workers: each request takes the idle sequence that
@@ -223,8 +219,8 @@ pub fn workers<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk: Option
                 .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
             let (id, mut seq) = {
                 let mut p = pool.lock().unwrap();
-                let idle: Vec<_> = p.iter().map(|s| s.as_ref().map(|s| (s.owner, s.model.toks.as_slice(), s.used))).collect();
-                let id = pick(&idle, q.owner, &ids).context("no idle DeepSeek sequence")?;
+                let idle: Vec<_> = p.iter().map(|s| s.as_ref().map(|s| (s.owner, s.model.reusable(&ids), s.used))).collect();
+                let id = pick(&idle, q.owner).context("no idle DeepSeek sequence")?;
                 (id, p[id].take().unwrap())
             };
             if seq.owner != Some(q.owner) { seq.model.reset(); seq.owner = Some(q.owner); }
@@ -259,9 +255,19 @@ fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
     let mut lim = crate::grammar::Constraint::new(q, tok)?;
     anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
     let t = std::time::Instant::now();
-    let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+    // A regenerated or edited reply continues from the end of the last prompt that it shares.
+    let (keep, ready) = m.resume(ids);
+    // Where this turn starts: a later request may share the history but not this turn.
+    if ready.is_none() { m.mark(None); }
     if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-    let mut logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+    let mut logits = match ready {
+        Some(l) => l,
+        None => {
+            let l = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+            m.mark(Some(&l));
+            l
+        }
+    };
     let prefill_s = t.elapsed().as_secs_f64();
     let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
     let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
