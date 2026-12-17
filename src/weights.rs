@@ -1052,8 +1052,9 @@ static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Whether every read `preload` asked for is queued: from then on a readahead request for a part of the model adds
 /// nothing. False until then, and always when the model does not fit in RAM.
 pub fn preloaded() -> bool {
-    static FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && *FITS.get_or_init(fits_ram)
+    // The server can switch from a small model to a sharded MoE (and
+    // back). Only the RAM budget is fixed for the process lifetime.
+    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && fits_ram()
 }
 
 /// (start, end) of each model file copied into anonymous memory (`--arena`). Those bytes are the only copy: MADV_DONTNEED
