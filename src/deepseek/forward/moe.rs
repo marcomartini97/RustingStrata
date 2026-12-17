@@ -2,6 +2,20 @@
 use super::*;
 use super::super::mat::dev;
 use std::collections::BTreeMap;
+use crate::cpu_moe::Local;
+
+type Pending<'c> = [Option<&'c std::sync::atomic::AtomicU32>; 3];
+
+/// The host cache copies a dispatch handed out: held until dropped, and each
+/// routed expert's counts to wait on while its matrices are still arriving.
+pub(super) struct Copies<'c> { pins: super::host::Pins<'c>, pending: Vec<Pending<'c>> }
+
+/// Each routed expert's matrices, its GPU (None: the host), the VRAM misses, the dispatch end, the host copies.
+type Dispatched<'s> = (Vec<[Mat<'s>; 3]>, Vec<Option<usize>>, usize, std::time::Instant, Option<Copies<'s>>);
+
+impl Copies<'_> {
+    fn wait(&self) { self.pins.wait() }
+}
 
 impl<'a> DsModel<'a> {
     /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
@@ -28,15 +42,22 @@ impl<'a> DsModel<'a> {
         let n = cfg.n_embd;
         let mut out = vec![0f32; n];
         let lim = cfg.clamp_exp[il];
-        let (mats, cards, n_miss, t1) = self.dispatch(il, sel.iter().map(|s| (s.0, 1)), 1);
+        let (mats, cards, n_miss, t1, copies) = self.dispatch(il, sel.iter().map(|s| (s.0, 1)), 1);
         let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
         let mut on_cpu = Vec::new();
         let mut cpu_sel = Vec::new();
-        for (([g, u, d], card), &(e, weight)) in mats.into_iter().zip(cards).zip(&sel) {
+        let mut cpu_pending = Vec::new();
+        for (i, (([g, u, d], card), &(e, weight))) in mats.into_iter().zip(cards).zip(&sel).enumerate() {
             let item = (g, u, d, weight);
             if let Some(device) = card { on_gpu.entry(device).or_default().push(item); }
-            else { on_cpu.push(item); cpu_sel.push((e, weight)); }
+            else {
+                on_cpu.push(item);
+                cpu_sel.push((e, weight));
+                cpu_pending.push(copies.as_ref().map_or([None; 3], |c| c.pending[i]));
+            }
         }
+        // Staged uploads read the copies whole.
+        if let Some(c) = &copies && on_gpu.values().flatten().any(|x| [x.0, x.1, x.2].iter().any(|m| m.host_only())) { c.wait(); }
         let shared = self.shared_card(il).filter(|_| !self.trace);
         if let Some(device) = shared {
             on_gpu.entry(device).or_default().push((l.gsh, l.ush, l.dsh, 1.0));
@@ -61,14 +82,18 @@ impl<'a> DsModel<'a> {
             (mix, t.elapsed().as_secs_f32())
         };
         let decode_cpu = &self.decode_cpu;
+        let local = self.local_banks(cpu_sel.iter().zip(&on_cpu).zip(&cpu_pending).map(|((s, m), p)| (s.0, [m.0.data, m.1.data, m.2.data], *p)));
+        if let Some(c) = &copies && (l.banks.is_none() || cpu_sel.is_empty()) { c.wait(); }
         let cpu_side = || {
             let t = std::time::Instant::now();
             let out = if let Some(banks) = l.banks.filter(|_| !cpu_sel.is_empty()) {
+                let banks = if let Some(local) = &local { banks.with_local(local) } else { banks };
                 decode_cpu.lock().unwrap().run_banks(banks, cur, &cpu_sel).to_vec()
             } else { crate::hy4::forward::run_experts(&on_cpu, cur, lim, n) };
             (out, t.elapsed().as_secs_f32())
         };
         let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { rayon::join(gpu_side, cpu_side) };
+        PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         if n_miss > 0 { self.balance(false, tg, tc); }
         for j in 0..n { out[j] += a[j] + b[j]; }
         PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -95,16 +120,23 @@ impl<'a> DsModel<'a> {
         [l.gsh, l.ush, l.dsh].iter().all(|m| !m.host_only() && m.gpu.map(dev::gpu_of) == Some(d)).then_some(d)
     }
 
+    /// The matrices of the `routed` experts and the GPU of each (None: the
+    /// host computes it). With the host cache, host matrices are its copies,
+    /// held until the returned pins drop.
     fn dispatch(&self, il: usize, routed: impl Iterator<Item = (usize, usize)>, nt: usize)
-        -> (Vec<[Mat<'a>; 3]>, Vec<Option<usize>>, usize, std::time::Instant) {
+        -> Dispatched<'_> {
         use rayon::prelude::*;
         let l = &self.layers[il];
         let prompt = nt > 1;
         let routed = routed.collect::<Vec<_>>();
-        let mut mats = routed.iter().map(|&(e, _)| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, self.cfg.n_expert))).collect::<Vec<_>>();
+        // A prompt reads nearly every expert of a layer: cache as recent only
+        // those at least twice as popular as average among its tokens.
+        let keep = routed.iter().map(|&(_, count)| !prompt || count * self.cfg.n_expert >= 2 * nt * self.cfg.n_used).collect::<Vec<_>>();
+        let mut mats: Vec<[Mat<'_>; 3]> = routed.iter().map(|&(e, _)| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, self.cfg.n_expert))).collect::<Vec<_>>();
+        let host = self.host.as_deref();
         // Snapshot the hit map once. Never hold the device or placement
         // lock while the kernel queues reads or while Rayon workers wait.
-        let (resident, cold) = if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+        let (resident, cold) = if host.is_none() && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             let work = {
                 let dev = dev::get().map(|d| d.lock().unwrap());
                 mats.iter().flatten().filter(|m| !dev.as_ref().is_some_and(|gpu| gpu.resident(m.data)))
@@ -115,11 +147,16 @@ impl<'a> DsModel<'a> {
             }).reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
         } else { (0, 0) };
         let start = std::time::Instant::now();
+        if std::env::var_os("STRATA_DS_TRACE_ROUTES").is_some() {
+            eprintln!("ROUTE {il} {nt} {}", routed.iter().map(|(e, c)| format!("{e},{c}")).collect::<Vec<_>>().join(" "));
+        }
         let mut lookup = self.lookup.as_ref().map(|table| table.lock().unwrap());
         let target = lookup.as_mut().and_then(|table| table.observe(il, nt, &routed));
         let Some(gpu) = dev::get() else {
+            drop(lookup);
             let n = mats.len();
-            return (mats, vec![None; n], 0, start);
+            let pins = self.host_copies(&mut mats, &keep);
+            return (mats, vec![None; n], 0, start, pins);
         };
         let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
         let mut gpu = gpu.lock().unwrap();
@@ -129,7 +166,42 @@ impl<'a> DsModel<'a> {
         let reserve = self.small_cache.filter(|_| target.is_none()).map(|bytes| bytes / self.cfg.n_layer * (self.cfg.n_layer - il - 1));
         let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve, target.as_deref());
         if let Some(table) = &mut lookup { table.note_slots(il, &routed, &mats); }
-        (mats, cards, missed, start)
+        drop((gpu, lookup));
+        let pins = self.host_copies(&mut mats, &keep);
+        (mats, cards, missed, start, pins)
+    }
+
+    /// Point the host-side matrices of `mats` at host cache copies.
+    /// `keep[i]`: whether expert `i` of `mats` should stay cached as recently used.
+    fn host_copies<'s>(&'s self, mats: &mut [[Mat<'s>; 3]], keep: &[bool]) -> Option<Copies<'s>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = self.host.as_deref()?;
+        // Read every gate and up before any down: a down is needed only after its expert's activation.
+        let mut at = mats.iter().enumerate().flat_map(|(i, g)| g.iter().enumerate().filter(|(_, m)| m.host_only()).map(move |(j, _)| (i, j))).collect::<Vec<_>>();
+        at.sort_by_key(|&(i, j)| (j == 2, i));
+        let data = at.iter().map(|&(i, j)| mats[i][j].data).collect::<Vec<_>>();
+        let (hits, misses) = (host.hits.load(Relaxed), host.misses.load(Relaxed));
+        let keep = at.iter().map(|&(i, _)| keep[i]).collect::<Vec<_>>();
+        let (local, pins) = host.fetch(&data, &keep);
+        let mut pending = vec![[None; 3]; mats.len()];
+        for (&(i, j), (d, p)) in at.iter().zip(local) {
+            mats[i][j].data = d;
+            pending[i][j] = p;
+        }
+        if let Some(gpu) = dev::get() {
+            let mut gpu = gpu.lock().unwrap();
+            gpu.traffic.ram_hits += host.hits.load(Relaxed) - hits;
+            gpu.traffic.cold += host.misses.load(Relaxed) - misses;
+        }
+        Some(Copies { pins, pending })
+    }
+
+    /// Host cache copies of the experts in `on_cpu` (id, matrices, counts), by expert id, for the fused CPU banks.
+    fn local_banks<'s>(&self, on_cpu: impl Iterator<Item = (usize, [&'s [u8]; 3], Pending<'s>)>) -> Option<Vec<Option<Local<'s>>>> {
+        self.host.as_ref()?;
+        let mut local = vec![None; self.cfg.n_expert];
+        for (e, data, pending) in on_cpu { local[e] = Some(Local { data, pending }); }
+        Some(local)
     }
 
     // Prefill and decode have different CPU/GPU break-even points. A large
@@ -161,13 +233,18 @@ impl<'a> DsModel<'a> {
         if self.small_cache.is_some() {
             ids.sort_unstable_by_key(|&e| (std::cmp::Reverse(by_e[e].len()), e));
         }
-        let (mats, cards, n_miss, t1) = self.dispatch(il, ids.iter().map(|&e| (e, by_e[e].len())), nt);
+        let (mats, cards, n_miss, t1, copies) = self.dispatch(il, ids.iter().map(|&e| (e, by_e[e].len())), nt);
         let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
         let mut on_cpu = Vec::new();
-        for ((e, m), card) in ids.into_iter().zip(mats).zip(cards) {
+        let mut cpu_pending = Vec::new();
+        for (i, ((e, m), card)) in ids.into_iter().zip(mats).zip(cards).enumerate() {
             if let Some(device) = card { on_gpu.entry(device).or_default().push((e, m)); }
-            else { on_cpu.push((e, m)); }
+            else {
+                on_cpu.push((e, m));
+                cpu_pending.push(copies.as_ref().map_or([None; 3], |c| c.pending[i]));
+            }
         }
+        if let Some(c) = &copies && (l.banks.is_none() || on_gpu.values().flatten().any(|x| x.1.iter().any(|m| m.host_only()))) { c.wait(); }
         if let Some(device) = shared {
             on_gpu.entry(device).or_default().push((ne, [l.gsh, l.ush, l.dsh]));
             by_e[ne] = (0..nt).map(|t| (t, k - 1, 1.0)).collect();
@@ -197,9 +274,11 @@ impl<'a> DsModel<'a> {
             (out, sum, t.elapsed().as_secs_f32())
         };
         let prefill_cpu = &self.prefill_cpu;
+        let local = self.local_banks(on_cpu.iter().zip(&cpu_pending).map(|((e, m), p)| (*e, [m[0].data, m[1].data, m[2].data], *p)));
         let cpu = || {
             let t = std::time::Instant::now();
             let out = if let Some(banks) = l.banks.filter(|_| !on_cpu.is_empty()) {
+                let banks = if let Some(local) = &local { banks.with_local(local) } else { banks };
                 let pairs = on_cpu.iter().flat_map(|&(e, _)| by_e[e].iter().map(move |&(t, _, w)| (t, e, w))).collect::<Vec<_>>();
                 prefill_cpu.lock().unwrap().grouped_banks(banks, curs, &pairs)
             } else { on_cpu.par_iter().map(expert).collect::<Vec<_>>() };
@@ -236,7 +315,7 @@ impl<'a> DsModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cpu_moe::{DecodeExpertScratch, ExpertBanks, MultiExpertScratch}, quant::GgmlType, weights::Tensor};
+    use crate::{cpu_moe::{DecodeExpertScratch, ExpertBanks, Local, MultiExpertScratch}, quant::GgmlType, weights::Tensor};
 
     #[test]
     fn fused_routed_experts_keep_cpu_bits_and_token_order() {
@@ -296,6 +375,36 @@ mod tests {
                     let rows = pairs.iter().filter(|p| p.1 == e).map(|p| &xs[p.0][..]).collect::<Vec<_>>();
                     let want = swiglu_rows(&g, &u, &d, &rows, clamp);
                     assert_eq!(got, want, "prefill {gty:?}/{dty:?} expert {e}");
+                }
+                // Copies elsewhere in memory, some still "arriving": the kernels
+                // wait for them and keep the same bits whatever arrives first.
+                let copies: Vec<[Vec<u8>; 3]> = (0..count).map(|e| expert(e).map(|m| m.data.to_vec())).collect();
+                for late in [vec![], vec![0], vec![2, 3], vec![0, 1, 2, 3]] {
+                    let pending: Vec<[std::sync::atomic::AtomicU32; 3]> = (0..count).map(|e| std::array::from_fn(|m| std::sync::atomic::AtomicU32::new((late.contains(&e) && m != 1) as u32))).collect();
+                    let local: Vec<Option<Local>> = (0..count).map(|e| Some(Local {
+                        data: copies[e].each_ref().map(|v| &v[..]),
+                        pending: pending[e].each_ref().map(Some),
+                    })).collect();
+                    let release = || {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        for p in pending.iter().flatten() { p.store(0, std::sync::atomic::Ordering::Release); }
+                    };
+                    let banks = banks.with_local(&local);
+                    for sel in [&[(2, 0.4), (0, 0.5), (3, 0.1)][..], &[(1, 0.2)]] {
+                        let jobs = sel.iter().map(|&(e, w)| { let [g, u, d] = expert(e); (g, u, d, w) }).collect::<Vec<_>>();
+                        let want = crate::hy4::forward::run_experts(&jobs, &xs[0], clamp, width);
+                        for p in pending.iter().flatten() { p.store(1, std::sync::atomic::Ordering::Relaxed); }
+                        for (e, ps) in pending.iter().enumerate() { if !late.contains(&e) { for p in ps { p.store(0, std::sync::atomic::Ordering::Relaxed); } } }
+                        let got = std::thread::scope(|sc| { sc.spawn(release); decode.run_banks(banks, &xs[0], sel).to_vec() });
+                        assert_eq!(got, want, "decode copies {gty:?}/{dty:?} late {late:?}");
+                    }
+                    for (e, ps) in pending.iter().enumerate() { for p in ps { p.store(late.contains(&e) as u32, std::sync::atomic::Ordering::Relaxed); } }
+                    let out = std::thread::scope(|sc| { sc.spawn(release); prefill.grouped_banks(banks, &xs, &pairs) });
+                    for (e, got) in out {
+                        let [g, u, d] = expert(e);
+                        let rows = pairs.iter().filter(|p| p.1 == e).map(|p| &xs[p.0][..]).collect::<Vec<_>>();
+                        assert_eq!(got, swiglu_rows(&g, &u, &d, &rows, clamp), "prefill copies {gty:?}/{dty:?} expert {e}");
+                    }
                 }
             });
         }

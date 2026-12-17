@@ -825,6 +825,12 @@ static CTX: std::sync::Mutex<Vec<(u64, u64, usize, usize)>> = std::sync::Mutex::
 static KPROF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
 static KPROF_T: std::sync::Mutex<BTreeMap<String, (f64, u64)>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// Print the STRATA_KPROF kernel totals so far and start again (a device that is never dropped).
+pub fn kprof_flush() {
+    kprof_dump();
+    KPROF_T.lock().unwrap().clear();
+}
+
 fn kprof_dump() {
     let t = KPROF_T.lock().unwrap();
     let mut v: Vec<_> = t.iter().collect();
@@ -1310,10 +1316,20 @@ impl Gpu {
     /// rpw > 1, partial sums through shared memory): 16.2 -> 13.4 us a call. Opt-in, because the sum order differs
     /// from one warp a row (rounding only) and the default output stays bit for bit: `STRATA_SK=1` or `4` takes
     /// 4 warps a row, `STRATA_SK=2|8` sets them; unset or anything else keeps the one-warp-a-row kernel.
+    ///
+    /// An F32 matrix of at most 64 rows of 8192 columns or more (DeepSeek-V4's hyper-connection mixes, 24 rows of
+    /// 16384) takes 16 warps a row by default: one warp a row there was 24 warps on the whole card (24 us a call, 80
+    /// calls a decode step). That changes its rounding only; `STRATA_SK=0` keeps one warp a row.
     fn gemv_cfg_sk(ty: GgmlType, rows: usize, cols: usize) -> Option<(LaunchConfig, i32)> {
-        if ty != GgmlType::BF16 || rows >= 4096 || cols < 4096 || cols % 256 != 0 { return None; }
-        let s: usize = match std::env::var("STRATA_SK").ok()?.parse().ok()? { 1 => 4, s => s };
-        if ![2, 4, 8].contains(&s) { return None; }
+        if !matches!(ty, GgmlType::BF16 | GgmlType::F32) || rows >= 4096 || cols < 4096 || cols % 256 != 0 { return None; }
+        let wide_f32 = ty == GgmlType::F32 && rows <= 64 && cols >= 8192;
+        let s: usize = match std::env::var("STRATA_SK").ok().and_then(|v| v.parse().ok()) {
+            Some(1) => 4,
+            Some(s) => s,
+            None if wide_f32 => 16,
+            None => return None,
+        };
+        if ![2, 4, 8, 16].contains(&s) || (ty == GgmlType::BF16 && s > 8) { return None; }
         Some((cfg((rows as u32, 1), 32 * s as u32, 0), s as i32))
     }
 
@@ -2637,9 +2653,12 @@ impl Backend for Gpu {
         let hb = if tc { tc_heads } else { 4 };
         let smem = if tc { tc_mem(hb) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
-        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
+        // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split; 32 (one
+        // tile) for the one-warp-a-head kernel at 4 queries or fewer, where a warp walked up to 128 keys alone
+        // (DeepSeek-V4 decode on a 2080 SUPER: 65 us a layer). Empty splits are skipped by `mla_combine`.
         let blocks = nt * nh / hb;
-        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        let keys = if !tc && nt <= 4 { 32 } else { 128 };
+        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(keys)).max(1);
         // Every split writes its whole partial row, so the reused buffer needs no clearing.
         let mut part = self.mla_part.lock().unwrap();
         let need = nt * nh * nsp * (vd + 2) * 4;

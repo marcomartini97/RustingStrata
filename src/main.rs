@@ -4127,6 +4127,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
+        let forced = if std::env::var_os("STRATA_BENCH_FORCED").is_some() { Some(prose(&tok, n + tg)?) } else { None };
         let (mut p, mut d) = (Vec::new(), Vec::new());
         let mut traffic = ExpertTraffic::default();
         let mut count = 0u64;
@@ -4139,7 +4140,11 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
             mat::take_ds_traffic(); // discard warm-up and prefill
             let before = disk_read();
             let t = Instant::now();
-            let k = bench_decode_steps(|token| m.step(token), logits, &eos, tg);
+            // STRATA_BENCH_FORCED: decode the prose's continuation instead of
+            // the argmax, so configurations whose rounding differs still route
+            // the same tokens (a model larger than RAM depends on which).
+            let k = if let Some(f) = &forced { for &tok in &f[n..] { m.step(tok); } tg }
+                else { bench_decode_steps(|token| m.step(token), logits, &eos, tg) };
             d.push(k as f64 / t.elapsed().as_secs_f64());
             read = read.zip(before).zip(disk_read()).map(|((acc, start), end)| acc + end.saturating_sub(start));
             traffic += mat::take_ds_traffic();

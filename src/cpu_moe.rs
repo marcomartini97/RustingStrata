@@ -1873,14 +1873,19 @@ mod avx2 {
     #[inline(always)]
     pub(super) fn dotn_iq1m<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
         unsafe {
-            let (t, nine) = (&**IQ1M_W, _mm256_set1_epi8(9));
+            let t = &**IQ1M_W;
             let mut acc = [_mm256_setzero_ps(); N];
             for (i, b) in row.chunks_exact(56).enumerate() {
                 // Weights 8 * grid + delta (-9..=9), so one 0.125 at the end gives grid + delta / 8. The table holds
-                // them plus 9 (unsigned for maddubs), taken off the pair sums again with 9 * q8.
+                // them plus 9 (unsigned for maddubs). The 9 * q8 that adds is taken off once per block from the
+                // activations' 16-value sums: the integer totals are the same.
                 let sc = u64::from_le_bytes(b[48..56].try_into().unwrap());
                 let ls: [i16; 16] = std::array::from_fn(|i| 2 * ((sc >> (16 * (i / 4) + 3 * (i % 4))) & 7) as i16 + 1);
-                let mut sumi = [_mm256_setzero_si256(); N];
+                let lsall = _mm256_loadu_si256(ls.as_ptr() as *const __m256i);
+                let mut sumi: [__m256i; N] = std::array::from_fn(|k| {
+                    let off = _mm256_madd_epi16(lsall, _mm256_loadu_si256(xq[k][i].bs.as_ptr() as *const __m256i));
+                    _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_add_epi32(_mm256_slli_epi32(off, 3), off))
+                });
                 for ib in 0..8 {
                     let lsv = _mm256_set_m128i(_mm_set1_epi16(ls[2 * ib + 1]), _mm_set1_epi16(ls[2 * ib]));
                     let qh = u16::from_le_bytes([b[32 + 2 * ib], b[33 + 2 * ib]]) as usize;
@@ -1889,8 +1894,7 @@ mod avx2 {
                     let grid = _mm256_set_epi64x(g(3), g(2), g(1), g(0));
                     for k in 0..N {
                         let q = q8(&xq[k][i], 32 * ib);
-                        let p = _mm256_sub_epi16(_mm256_maddubs_epi16(grid, q), _mm256_maddubs_epi16(nine, q));
-                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(p, lsv));
+                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(_mm256_maddubs_epi16(grid, q), lsv));
                     }
                 }
                 let d = iq1m_d(b);
@@ -4925,13 +4929,37 @@ pub(crate) struct ExpertBanks<'a> {
     gate: Tensor<'a>, up: Tensor<'a>, down: Tensor<'a>,
     count: usize,
     clamp: f32,
+    /// Per expert, copies of its gate, up and down bytes to read instead of the banks (a host cache).
+    local: Option<&'a [Option<Local<'a>>]>,
+}
+
+/// A copy of one expert's gate, up and down bytes. While a matrix is still
+/// being read its count is nonzero; the kernels wait for zero before use.
+#[derive(Clone, Copy)]
+pub(crate) struct Local<'a> {
+    pub(crate) data: [&'a [u8]; 3],
+    pub(crate) pending: [Option<&'a std::sync::atomic::AtomicU32>; 3],
+}
+
+impl Local<'_> {
+    fn ready(&self, which: std::ops::Range<usize>) -> bool {
+        self.pending[which].iter().flatten().all(|p| p.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+
+    fn wait(&self, which: std::ops::Range<usize>) {
+        let mut spins = 0u32;
+        while !self.ready(which.clone()) {
+            spins += 1;
+            if spins < 128 { std::hint::spin_loop() } else { std::thread::yield_now() }
+        }
+    }
 }
 
 impl<'a> ExpertBanks<'a> {
     fn model(m: &'a Model, il: usize) -> Self {
         let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
         Self { gate: t("ffn_gate_exps.weight"), up: t("ffn_up_exps.weight"), down: t("ffn_down_exps.weight"),
-               count: m.cfg.n_expert, clamp: 0.0 }
+               count: m.cfg.n_expert, clamp: 0.0, local: None }
     }
 
     pub(crate) fn checked([gate, up, down]: [Tensor<'a>; 3], count: usize, clamp: f32) -> Option<Self> {
@@ -4943,7 +4971,46 @@ impl<'a> ExpertBanks<'a> {
             if !t.cols.is_multiple_of(t.ty.block_elems()) || t.data.len() != t.rows.checked_mul(t.row_bytes())?
                 || int_dot(t.ty).is_none() || float_dot(t.ty).is_some() { return None; }
         }
-        Some(Self { gate, up, down, count, clamp })
+        Some(Self { gate, up, down, count, clamp, local: None })
+    }
+
+    /// These banks, reading expert `e` from `local[e]` when set. Each copy
+    /// must have exactly the bytes of that expert's slice of each bank.
+    pub(crate) fn with_local<'b>(self, local: &'b [Option<Local<'b>>]) -> ExpertBanks<'b> where 'a: 'b {
+        assert_eq!(local.len(), self.count);
+        for (e, l) in local.iter().enumerate() {
+            if let Some(l) = l {
+                for (t, d) in [self.gate, self.up, self.down].iter().zip(l.data) { assert_eq!(t.expert(e, self.count).data.len(), d.len()); }
+            }
+        }
+        ExpertBanks { local: Some(local), ..self }
+    }
+
+    /// Gate, up and down of expert `e`.
+    #[inline]
+    fn matrices(&self, e: usize) -> [Tensor<'a>; 3] {
+        let n = self.count;
+        let mut m = [self.gate.expert(e, n), self.up.expert(e, n), self.down.expert(e, n)];
+        if let Some(Some(l)) = self.local.map(|l| &l[e]) {
+            for (t, d) in m.iter_mut().zip(l.data) { t.data = d; }
+        }
+        m
+    }
+
+    /// Whether gate and up of expert `e` can be read now.
+    fn gate_up_ready(&self, e: usize) -> bool { self.local.and_then(|l| l[e]).is_none_or(|l| l.ready(0..2)) }
+
+    /// Wait until matrices `which` (0 gate, 1 up, 2 down) of expert `e` are in place.
+    #[inline]
+    fn wait(&self, e: usize, which: std::ops::Range<usize>) {
+        if let Some(Some(l)) = self.local.map(|l| &l[e]) { l.wait(which); }
+    }
+
+    /// Work order over `experts`: those ready now first, else as given.
+    fn ready_first(&self, experts: impl Iterator<Item = usize>) -> Vec<usize> {
+        let mut order: Vec<(bool, usize)> = experts.enumerate().map(|(j, e)| (!self.gate_up_ready(e), j)).collect();
+        if self.local.is_some() { order.sort(); }
+        order.into_iter().map(|(_, j)| j).collect()
     }
 
     #[inline]
@@ -5003,7 +5070,7 @@ impl DecodeExpertScratch {
 
     fn run_inner(&mut self, banks: ExpertBanks, h: &[f32], sel: &[(usize, f32)], model: Option<(&Model, usize)>) -> &[f32] {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
-        let ExpertBanks { gate, up, down, count: n, .. } = banks;
+        let ExpertBanks { gate, down, .. } = banks;
         let (ff, ne, k) = (down.cols, gate.cols, sel.len());
         self.combined.resize(ne, 0.0);
         self.combined.fill(0.0);
@@ -5035,14 +5102,17 @@ impl DecodeExpertScratch {
         } else { None };
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
+        // Copies still being read go last; the sum below keeps the router's order.
+        let order = banks.ready_first(sel.iter().map(|s| s.0));
         ExpertBanks::workers(model.is_none(), || {
             let (ap, op, aq) = (ap, op, aq);
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
                 if i >= k * ga { break; }
-                let (j, ch) = (i / ga, i % ga);
+                let (j, ch) = (order[i / ga], i % ga);
                 let e = sel[j].0;
-                let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
+                banks.wait(e, 0..2);
+                let [ge, ue, _] = banks.matrices(e);
                 let r_start = ch * gu_rows;
                 let r_end = ((ch + 1) * gu_rows).min(2 * ff);
                 #[cfg(target_feature = "avx2")]
@@ -5095,7 +5165,8 @@ impl DecodeExpertScratch {
             }
             let mut cursor = 0;
             while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
-                let de = down.expert(sel[j].0, n);
+                banks.wait(sel[j].0, 2..3);
+                let [_, _, de] = banks.matrices(sel[j].0);
                 let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
                 let r_start = ch * down_rows;
                 let r_end = ((ch + 1) * down_rows).min(ne);
@@ -5296,7 +5367,7 @@ impl MultiExpertScratch {
 
     fn run_bank_pairs(&mut self, banks: ExpertBanks, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)], joined: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
-        let ExpertBanks { gate, up, down, count: n, .. } = banks;
+        let ExpertBanks { gate, down, .. } = banks;
         let (ff, ne, k) = (down.cols, gate.cols, pairs.len());
 
         self.order.clear();
@@ -5396,15 +5467,17 @@ impl MultiExpertScratch {
         #[cfg(target_feature = "avx2")]
         let xq_iq4xs = if pack_iq4xs { &self.xq_iq4xs[..hs.len()] } else { &[] };
 
+        let order = banks.ready_first(g_exp.iter().copied());
         ExpertBanks::workers(joined, || {
             let (tp, dp, aq) = (tp, dp, aq);
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
                 if i >= ng * ga { break; }
-                let (gi, ch) = (i / ga, i % ga);
+                let (gi, ch) = (order[i / ga], i % ga);
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
                 let gtoks = &toks_flat[at..at + gl];
-                let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
+                banks.wait(e, 0..2);
+                let [ge, ue, _] = banks.matrices(e);
                 let r_start = ch * ch_gu;
                 let r_end = ((ch + 1) * ch_gu).min(2 * ff);
 
@@ -5501,7 +5574,8 @@ impl MultiExpertScratch {
             let mut cursor = 0;
             while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
-                let de = down.expert(e, n);
+                banks.wait(e, 2..3);
+                let [_, _, de] = banks.matrices(e);
                 let act = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), gl * act_blocks) };
                 let r_start = ch * ch_dn;
                 let r_end = ((ch + 1) * ch_dn).min(ne);

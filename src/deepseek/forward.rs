@@ -2,6 +2,7 @@
 //! keys and per-query sparse selections for CSA and HCA.
 mod index;
 mod kv;
+mod host;
 mod moe;
 mod pages;
 mod placement;
@@ -151,6 +152,8 @@ pub struct DsModel<'a> {
     // each layer a share and avoid cycling those slots on every token.
     small_cache: Option<usize>,
     lookup: Option<Arc<Mutex<placement::Lookup>>>,
+    /// Host copies of the routed experts that miss VRAM, when the model exceeds RAM (`host`).
+    host: Option<Arc<host::HostCache>>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
 }
@@ -242,7 +245,7 @@ impl<'a> DsModel<'a> {
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
-            chunk: None, turbo4, small_cache: None, lookup: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
+            chunk: None, turbo4, small_cache: None, lookup: None, host: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
@@ -254,6 +257,8 @@ impl<'a> DsModel<'a> {
         let budget = super::mat::budget_left();
         m.lookup = placement::Lookup::for_model(g, &m.layers, m.cfg.n_expert, budget, remember);
         m.prime_lookup();
+        m.host = m.host_cache(g);
+        m.warm_host();
         let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
         if budget < active && super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_LFU").is_none()
             && std::env::var_os("STRATA_DS_LRU").is_none() {
@@ -279,6 +284,27 @@ impl<'a> DsModel<'a> {
         Ok(m)
     }
 
+    /// The host expert cache: available RAM less STRATA_DS_HOST_RESERVE_MIB
+    /// (6 GiB), or STRATA_DS_HOST_CACHE_MIB; STRATA_DS_HOST_CACHE=0 disables.
+    fn host_cache(&self, g: &Gguf) -> Option<Arc<host::HostCache>> {
+        if crate::weights::fits_ram() || std::env::var("STRATA_DS_HOST_CACHE").as_deref() == Ok("0") { return None; }
+        let mib = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
+        let free = crate::weights::ram_budget()? as usize;
+        let bytes = match mib("STRATA_DS_HOST_CACHE_MIB") {
+            Some(b) => b,
+            None => free.saturating_sub(mib("STRATA_DS_HOST_RESERVE_MIB").unwrap_or(6 << 30)),
+        };
+        // Too little RAM for a useful cache: keep the page cache path.
+        if bytes < 1 << 30 && std::env::var_os("STRATA_DS_HOST_CACHE_MIB").is_none() { return None; }
+        let n = self.cfg.n_expert;
+        let lens = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps].map(|m| m.data.len() / n))
+            .flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
+        let cache = host::HostCache::new(g, &lens, bytes)?;
+        crate::say!("DeepSeek host expert cache: {} MiB of {} MiB routed experts{}", cache.capacity() >> 20,
+            lens.iter().sum::<usize>() >> 20, if cache.direct() { ", direct reads" } else { "" });
+        Some(Arc::new(cache))
+    }
+
     /// Share the mmap and uploaded matrices, never the KV rows or their device
     /// cache keys (the stable address of each boxed Gkv).
     pub fn new_slot(&self) -> Self {
@@ -290,7 +316,7 @@ impl<'a> DsModel<'a> {
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, small_cache: self.small_cache, lookup: self.lookup.clone(), cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
+            trace: self.trace, small_cache: self.small_cache, lookup: self.lookup.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -403,7 +429,9 @@ impl<'a> DsModel<'a> {
             if let Some(dev) = gpu {
                 for row in normalized { x.extend_from_slice(row); }
                 let jobs = mats.iter().enumerate().map(|(i, &m)| (m, count, if i == 0 { 0 } else { sw * count })).collect::<Vec<_>>();
+                let tg = std::time::Instant::now();
                 let projected = dev.lock().unwrap().rows_at(&jobs, &x);
+                prof(8, tg);
                 if let Some(y) = projected {
                     let mut at = 0;
                     for (dst, m) in ys.iter_mut().zip(&mats) {
@@ -453,6 +481,7 @@ impl<'a> DsModel<'a> {
         // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let t_attn = std::time::Instant::now();
         for (t, kv0_pre) in ys[1].chunks_exact(hd).enumerate() {
             let mut kv = vec![0f32; hd];
             rms_norm_w(&kv0_pre[..hd], &self.layers[il].kv_a_norm, self.cfg.eps, &mut kv);
@@ -488,6 +517,7 @@ impl<'a> DsModel<'a> {
             self.cache[il].raw.push_back(kv);
         }
         if l.index.is_some() { self.index(il, p0, ratio, x, &qr, angles); }
+        prof(10, t_attn);
         // Keep the expanded queries and heads on the attention GPU.
         if !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, angles) { return y; }
         let l = &self.layers[il];
@@ -600,7 +630,10 @@ impl<'a> DsModel<'a> {
         let g = &mut self.gkv[d];
         // Only the device call can grow KV and evict an in-flight expert.
         let _lock = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
-        let y = super::mat::ds_attn_chunk_on(d, g.view(il, p0, cnt.len()), &idx, &cnt, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        let tg = std::time::Instant::now();
+        let y = super::mat::ds_attn_chunk_on(d, g.view(il, p0, cnt.len()), &idx, &cnt, qr, &l.wq_b, &subs, &l.wo_b, cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt());
+        prof(9, tg);
+        let y = y?;
         g.uploaded();
         Some(y)
     }
@@ -690,6 +723,8 @@ impl<'a> DsModel<'a> {
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
     fn forward<'b>(&mut self, toks: &[u32], want: bool, features: &mut dyn Iterator<Item = &'b [f32]>) -> Vec<f32> {
         let t_all = std::time::Instant::now();
+        let host = self.host.clone();
+        let _busy = host.as_ref().map(|h| h.busy());
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
@@ -788,9 +823,15 @@ impl<'a> DsModel<'a> {
             if let Some(d) = super::mat::dev::get() {
                 d.lock().unwrap().profile_parts(if self.gkv.is_empty() { &[] } else { &self.card });
             }
+            if nt == 1 && p0 % 16 == 15 && std::env::var_os("STRATA_KPROF").is_some() { crate::cuda::kprof_flush(); }
+            eprintln!("detail ms: mix-gpu {:.1} attn-gpu {:.1} attn-host {:.1} experts-gpu {:.1}", g(8), g(9), g(10), g(11));
+            if let Some(h) = &self.host {
+                let (read, copied) = h.traffic();
+                eprintln!("host cache: {} MiB read, {} MiB copied from the page cache in total", read >> 20, copied >> 20);
+            }
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
-            eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
-                rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
+            eprintln!("{nt} tok at {p0}: missing_MB {} disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
+                pages::MISSING.swap(0, Relaxed) >> 20, rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
                 super::mat::EX_LOOKUPS[0].swap(0, Relaxed), super::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
         }
         logits
@@ -820,8 +861,10 @@ fn swiglu_rows(gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]], lim: f32) -> Vec<
 /// Add the microseconds since `t` to timer `i` of STRATA_DS_PROF.
 fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
 
-/// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
-static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head;
+/// then GPU calls of the hyper-connection mixes, of the attention chain, the attention's host work before it, and
+/// the routed experts' GPU side.
+static PROF: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 #[test]
 fn split_compressed_sources() {

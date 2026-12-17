@@ -414,6 +414,11 @@ impl Gguf {
     }
 
 
+    /// (address, length, path) of each shard mapped from its file: a mapping starts at file offset 0.
+    pub fn file_spans(&self) -> Vec<(usize, usize, PathBuf)> {
+        self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::File(f) => Some((f.as_ptr() as usize, f.len(), m.1.clone())), _ => None }).collect()
+    }
+
     /// (address, length) of the files held in anonymous memory (`arena`): memory a backend may pin for its kernels.
     pub fn anon_spans(&self) -> Vec<(usize, usize)> {
         self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()

@@ -203,6 +203,32 @@ impl DsModel<'_> {
         crate::say!("DeepSeek routing profile restored {count} experts ({} MiB) to GPU in {:.2}s", loaded >> 20, t.elapsed().as_secs_f32());
     }
 
+    /// Fill the host expert cache with the most used experts that live
+    /// outside VRAM, in the background, ranked by the saved routing profile.
+    pub(super) fn warm_host(&self) {
+        let (Some(table), Some(host)) = (&self.lookup, &self.host) else { return };
+        let table = table.lock().unwrap();
+        if !table.ranked || std::env::var_os("STRATA_DS_NOPREFETCH").is_some() { return; }
+        let n = table.per_layer;
+        let budget = host.capacity() / 10 * 9;
+        let device = dev::get().map(|d| d.lock().unwrap());
+        let (mut mats, mut bytes) = (Vec::new(), 0);
+        for &(i, _) in &table.order {
+            if bytes >= budget { break; }
+            let l = &self.layers[i / n];
+            for m in [l.gexps, l.uexps, l.dexps] {
+                let data = m.expert_host(i % n, n).data;
+                if device.as_ref().is_some_and(|d| d.resident(data)) { continue; }
+                bytes += data.len();
+                mats.push((data.as_ptr() as usize, data.len()));
+            }
+        }
+        drop((device, table));
+        if mats.is_empty() { return; }
+        crate::say!("DeepSeek host expert cache: warming {} MiB of the most used experts in the background", bytes >> 20);
+        host.warm(mats.into_iter());
+    }
+
     /// Save a short turn before returning to the input loop. A long
     /// generation also checkpoints at regular re-ranking boundaries.
     pub fn save_lookup(&self) {
@@ -230,7 +256,8 @@ impl DsModel<'_> {
             let mut gpu = gpu.lock().unwrap();
             for &i in &changes.retire { gpu.retire_expert(group(i)); }
         }
-        if !crate::weights::fits_ram() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+        // The host cache, when present, decides what stays in RAM itself.
+        if !crate::weights::fits_ram() && self.host.is_none() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             changes.warm.par_iter().for_each(|&i| {
                 for data in group(i) { pages::prefetch(data); }
             });
