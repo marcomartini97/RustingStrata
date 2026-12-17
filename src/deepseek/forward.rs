@@ -164,7 +164,7 @@ impl<'a> DsModel<'a> {
 
     /// Interactive and served sessions can reuse aggregate routing counts.
     /// Benchmarks and direct library users start fresh unless opted in.
-    pub(super) fn for_inference(g: &'a Gguf) -> Result<Self> { Self::load(g, true) }
+    pub fn for_inference(g: &'a Gguf) -> Result<Self> { Self::load(g, true) }
 
     fn load(g: &'a Gguf, remember: bool) -> Result<Self> {
         let cfg = DsConfig::from_gguf(g)?;

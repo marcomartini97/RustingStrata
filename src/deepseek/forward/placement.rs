@@ -75,8 +75,12 @@ impl Lookup {
             layers.len(), budget >> 20, ram >> 20);
         let mut table = Self::new(bytes, n, budget, ram);
         let persist = std::env::var("STRATA_DS_LUT_PROFILE").map_or(remember, |s| s == "1");
-        if persist && let Some(profile) = profile::Profile::for_model(g, &table.bytes, n) {
-            table.attach(profile);
+        if persist {
+            if let Some(profile) = profile::Profile::for_model(g) {
+                table.attach(profile);
+            } else {
+                crate::say!("DeepSeek routing profile unavailable, learning in memory");
+            }
         }
         Some(Arc::new(Mutex::new(table)))
     }
@@ -108,7 +112,9 @@ impl Lookup {
 
     /// Re-rank across all layers, not just within a layer. Prefer the
     /// current tier at close scores to avoid repeated PCIe transfers.
-    fn rank(&mut self) -> Changes {
+    fn rank(&mut self) -> Changes { self.plan(true) }
+
+    fn plan(&mut self, age: bool) -> Changes {
         let mut changes = Changes::default();
         self.order.clear();
         for (i, item) in self.entries.iter().enumerate() {
@@ -144,8 +150,10 @@ impl Lookup {
             }
             item.touched = false;
             item.tier = target;
-            item.recent *= 0.75;
-            item.history *= 0.984375;
+            if age {
+                item.recent *= 0.75;
+                item.history *= 0.984375;
+            }
         }
         self.ranked = true;
         self.steps = 0;
@@ -154,6 +162,12 @@ impl Lookup {
 }
 
 impl DsModel<'_> {
+    /// Save a short turn before returning to the input loop. A long
+    /// generation also checkpoints at regular re-ranking boundaries.
+    pub fn save_lookup(&self) {
+        if let Some(table) = &self.lookup { table.lock().unwrap().checkpoint(true); }
+    }
+
     /// Called only between batches under the shared slot's expert guard.
     /// No in-flight batch may still hold one of the retired tensor ids.
     pub(super) fn place_experts(&self, nt: usize) {

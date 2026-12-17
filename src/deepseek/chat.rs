@@ -150,6 +150,7 @@ fn print_reply(m: &mut DsModel, tok: &Tokenizer, ids: &[u32], features: &[Vec<f3
         if i + 1 < n { logits = m.step(next); } else { pending = Some(next); }
     }
     println!("{}", pieces.finish());
+    m.save_lookup();
     Ok(pending)
 }
 
@@ -292,6 +293,7 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
                 slot.n_ctx_processed = model.toks.len();
             }
             let result = respond(&mut model, tok, name, ctx, c, q, &ids, &features);
+            model.save_lookup();
             if result.is_err() || !images.is_empty() { model.reset(); }
             {
                 let mut st = stats.lock().unwrap();
