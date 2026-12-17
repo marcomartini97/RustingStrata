@@ -66,7 +66,8 @@ impl Dev {
                     && reserve.is_none_or(|left| self.budget_left() >= need + left) {
                     for m in &mut *mats {
                         if m.gpu.is_some() { continue; }
-                        let Some(id) = self.upload_on(d, m.data, m.ty, m.rows, m.cols, m.scale) else { break };
+                        let t = Tensor { data: m.data, ty: m.ty, rows: m.rows, cols: m.cols, scale: m.scale };
+                        let Some(id) = self.upload_tensor(d, t, true) else { break };
                         let key = m.data.as_ptr() as usize;
                         self.traffic.upload_bytes += m.data.len() as u64;
                         self.parts[d].fills += 1;

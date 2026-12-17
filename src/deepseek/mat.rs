@@ -677,12 +677,18 @@ pub(crate) mod dev {
             self.cur
         }
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_tensor(d, Tensor { ty, cols, rows, data, scale }, false)
+        }
+        fn upload_tensor(&mut self, d: usize, t: Tensor, reuse: bool) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
-            let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
-            p.bytes += data.len();
-            let i = take_ts(&mut p.ts, &mut p.free_ts, t);
-            crate::weights::cold(data);
+            let gpu = p.be.upload(&t).ok()?;
+            p.bytes += t.data.len();
+            // Dense projections in load_groups require consecutive ids.
+            // Only independent expert uploads can fill recycled positions.
+            let i = if reuse { take_ts(&mut p.ts, &mut p.free_ts, gpu) }
+                else { p.ts.push(gpu); p.ts.len() - 1 };
+            crate::weights::cold(t.data);
             Some((d as u32) << SHIFT | i as u32)
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
@@ -1234,8 +1240,14 @@ pub(crate) mod dev {
                 be.ds_rope(x, vd, y, hd, n * nh, nh, hd, hd, n_rot, a(3, n_rot), true, 1.0, 0).ok()?;
                 // Each group reads its slice of heads and writes its slice of
                 // the row consumed by wo_b. No host or device transpose.
-                for g in 0..og {
-                    run(&ts[1 + g], y + (4 * g * gsz) as u64, nh * hd, x + (4 * g * r) as u64, og * r).ok()?;
+                // For short tiles, use one launch for all (token, group)
+                // products. The ids share the tail of the de-roped input.
+                let grouped = n <= 4 && og > 1 && n * nh * hd + IDS <= p.y.len() / 4
+                    && p.gemv_many(&ts[1..=og].iter().cycle().take(n * og).collect::<Vec<_>>(), y, gsz, 1, x).is_some();
+                if !grouped {
+                    for g in 0..og {
+                        run(&ts[1 + g], y + (4 * g * gsz) as u64, nh * hd, x + (4 * g * r) as u64, og * r).ok()?;
+                    }
                 }
                 run(&ts[1 + og], x, og * r, a(4, wo_b.rows), wo_b.rows).ok()?;
             }
