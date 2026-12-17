@@ -59,6 +59,8 @@ pub struct Model<'a> {
     rope_freqs: Vec<f32>,
     /// Precomputed 1-D RoPE inverse frequencies `base^(-2i / n_rot)` for `i in 0..n_rot/2`.
     rope_inv_freq: Vec<f64>,
+    /// Host copies of the routed experts the fused CPU kernels read, when the model exceeds RAM (`host_cache`).
+    host: std::sync::OnceLock<Option<crate::host_cache::HostCache>>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -81,6 +83,25 @@ fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -
 }
 
 impl Model<'_> {
+    /// The host expert cache of a MoE model larger than RAM (`HostCache::for_model`), made on first use. It holds
+    /// the routed experts of the layers the fused CPU kernels run (`cpu_moe::fused_experts_supported`).
+    pub(crate) fn host_cache(&self) -> Option<&crate::host_cache::HostCache> {
+        self.host.get_or_init(|| {
+            let (c, n) = (&self.cfg, self.cfg.n_expert);
+            if n == 0 || self.w.g.moe.no_fused { return None; }
+            let lens = (0..=c.n_layer).filter(|&il| c.is_moe_layer(il) && cpu_moe::fused_experts_supported(self, il))
+                .flat_map(|il| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| self.w.layer(il, s).map_or(0, |t| t.data.len() / n)))
+                .filter(|&len| len > 0).flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
+            crate::host_cache::HostCache::for_model(self.w.g, &lens, "MoE")
+        }).as_ref()
+    }
+
+    /// Use `cache` as the host expert cache (tests: a model that fits in RAM never makes one).
+    #[cfg(test)]
+    pub(crate) fn set_host_cache(&self, cache: crate::host_cache::HostCache) {
+        assert!(self.host.set(Some(cache)).is_ok(), "host cache already set");
+    }
+
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
     /// evictable page cache and is not counted, so models larger than RAM still load.
     pub fn ram_estimate(&self) -> usize {
@@ -720,7 +741,7 @@ impl<'a> Model<'a> {
             cpu_moe::packed::Cache::load(&w, cfg.n_layer)
         } else { Default::default() };
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
-            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq };
+            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq, host: Default::default() };
         m.apply_lora_inner(loras, gpu_rt_lora && m.cfg.hadamard.is_none())?;
         Ok(m)
     }

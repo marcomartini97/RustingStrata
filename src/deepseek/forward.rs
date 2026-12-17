@@ -2,7 +2,6 @@
 //! keys and per-query sparse selections for CSA and HCA.
 mod index;
 mod kv;
-mod host;
 mod moe;
 mod pages;
 mod placement;
@@ -153,7 +152,7 @@ pub struct DsModel<'a> {
     small_cache: Option<usize>,
     lookup: Option<Arc<Mutex<placement::Lookup>>>,
     /// Host copies of the routed experts that miss VRAM, when the model exceeds RAM (`host`).
-    host: Option<Arc<host::HostCache>>,
+    host: Option<Arc<crate::host_cache::HostCache>>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
 }
@@ -284,25 +283,12 @@ impl<'a> DsModel<'a> {
         Ok(m)
     }
 
-    /// The host expert cache: available RAM less STRATA_DS_HOST_RESERVE_MIB
-    /// (6 GiB), or STRATA_DS_HOST_CACHE_MIB; STRATA_DS_HOST_CACHE=0 disables.
-    fn host_cache(&self, g: &Gguf) -> Option<Arc<host::HostCache>> {
-        if crate::weights::fits_ram() || std::env::var("STRATA_DS_HOST_CACHE").as_deref() == Ok("0") { return None; }
-        let mib = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
-        let free = crate::weights::ram_budget()? as usize;
-        let bytes = match mib("STRATA_DS_HOST_CACHE_MIB") {
-            Some(b) => b,
-            None => free.saturating_sub(mib("STRATA_DS_HOST_RESERVE_MIB").unwrap_or(6 << 30)),
-        };
-        // Too little RAM for a useful cache: keep the page cache path.
-        if bytes < 1 << 30 && std::env::var_os("STRATA_DS_HOST_CACHE_MIB").is_none() { return None; }
+    /// The host expert cache (`HostCache::for_model`).
+    fn host_cache(&self, g: &Gguf) -> Option<Arc<crate::host_cache::HostCache>> {
         let n = self.cfg.n_expert;
         let lens = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps].map(|m| m.data.len() / n))
             .flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
-        let cache = host::HostCache::new(g, &lens, bytes)?;
-        crate::say!("DeepSeek host expert cache: {} MiB of {} MiB routed experts{}", cache.capacity() >> 20,
-            lens.iter().sum::<usize>() >> 20, if cache.direct() { ", direct reads" } else { "" });
-        Some(Arc::new(cache))
+        crate::host_cache::HostCache::for_model(g, &lens, "DeepSeek").map(Arc::new)
     }
 
     /// Share the mmap and uploaded matrices, never the KV rows or their device

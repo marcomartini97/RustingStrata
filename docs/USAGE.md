@@ -739,6 +739,10 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_HOST_CACHE=0` | Turns off the host expert cache. When the model files do not fit in RAM, the routed experts that miss VRAM are copied into a RAM cache of their own (direct reads on Linux, an LRU per matrix size) instead of being read through the page cache: on a 64 GB desktop decoding a 132 GB model, the page cache held about 53 GB of experts but hit like an LRU of 20 to 28 GB. It covers DeepSeek and the layers the fused CPU expert kernels run on other MoE models. While nothing runs it reads the experts the routing profile used most. |
+| `STRATA_HOST_CACHE_MIB` | Size of the host expert cache. Defaults to available RAM less `STRATA_HOST_RESERVE_MIB` (6144), and none below 1 GiB. |
+| `STRATA_READ_THREADS` | Threads reading the host expert cache's misses (16). A second drive may want 24 to 32. |
+| `STRATA_HOST_VERIFY=1` | Checks every host expert cache copy against the file (testing). |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |

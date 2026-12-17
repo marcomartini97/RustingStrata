@@ -5029,6 +5029,31 @@ impl<'a> ExpertBanks<'a> {
     }
 }
 
+/// Host cache copies (`Model::host_cache`) of the routed experts (id, tokens routed to it) of layer `il` that missed
+/// VRAM, for `ExpertBanks::with_local`, and the pins that keep them. Reads are queued gate and up of every expert
+/// first, then the downs. Of a prompt (`nt` over 16 tokens) only the experts at least twice as popular as average
+/// among its tokens are kept as recent, so one prompt cannot flush the experts decode keeps using. None without a cache.
+fn host_copies<'m>(m: &'m Model, il: usize, experts: impl Iterator<Item = (usize, usize)>, nt: usize)
+    -> Option<(Vec<Option<Local<'m>>>, crate::host_cache::Pins<'m>)> {
+    let host = m.host_cache()?;
+    let (n, used) = (m.cfg.n_expert, m.cfg.n_expert_used.max(1));
+    let banks = ExpertBanks::model(m, il);
+    let experts = experts.collect::<Vec<_>>();
+    let mut local = experts.iter().map(|&(e, _)| Local { data: banks.matrices(e).map(|t| t.data), pending: [None; 3] }).collect::<Vec<_>>();
+    let mut at = (0..experts.len()).flat_map(|i| (0..3).map(move |j| (i, j))).collect::<Vec<_>>();
+    at.sort_by_key(|&(i, j)| (j == 2, i));
+    let data = at.iter().map(|&(i, j)| local[i].data[j]).collect::<Vec<_>>();
+    let keep = at.iter().map(|&(i, _)| nt <= 16 || experts[i].1 * n >= 2 * nt * used).collect::<Vec<_>>();
+    let (copies, pins) = host.fetch(&data, &keep);
+    for (&(i, j), (d, p)) in at.iter().zip(copies) {
+        local[i].data[j] = d;
+        local[i].pending[j] = p;
+    }
+    let mut table = vec![None; n];
+    for (&(e, _), l) in experts.iter().zip(local) { table[e] = Some(l); }
+    Some((table, pins))
+}
+
 /// Buffers owned by one decode worker and reused across MoE layers.
 pub struct DecodeExpertScratch {
     gate_up: Vec<f32>,
@@ -5059,7 +5084,12 @@ impl DecodeExpertScratch {
             self.combined.fill(0.0);
             return &self.combined;
         }
-        self.run_inner(ExpertBanks::model(m, il), h, sel, Some((m, il)))
+        let copies = host_copies(m, il, sel.iter().map(|&(e, _)| (e, 1)), 1);
+        let banks = ExpertBanks::model(m, il);
+        match &copies {
+            Some((local, _)) => self.run_inner(banks.with_local(local), h, sel, Some((m, il))),
+            None => self.run_inner(banks, h, sel, Some((m, il))),
+        }
     }
 
     pub(crate) fn run_banks(&mut self, banks: ExpertBanks, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
@@ -5342,7 +5372,14 @@ impl MultiExpertScratch {
     /// Execute the grouped fused gate/up -> SwiGLU+Q8K -> down pass for `pairs` into `self.gate_up`,
     /// `self.down_out`, and `self.loc[..pairs.len()]`. Shared by `expert_rows_fused` and `Self::run`.
     fn run_fused_pairs(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) {
-        self.run_bank_pairs(ExpertBanks::model(m, il), hs, pairs, false);
+        let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+        for &(_, e, _) in pairs { *counts.entry(e).or_default() += 1; }
+        let copies = host_copies(m, il, counts.into_iter(), hs.len());
+        let banks = ExpertBanks::model(m, il);
+        match &copies {
+            Some((local, _)) => self.run_bank_pairs(banks.with_local(local), hs, pairs, false),
+            None => self.run_bank_pairs(banks, hs, pairs, false),
+        }
     }
 
     /// One group per expert, preserving its original token order. Keep
@@ -6867,6 +6904,44 @@ mod tests {
         while gg.len() % 32 != 0 { gg.push(0); }
         gg.extend(body);
         std::fs::write(path, &gg).unwrap();
+    }
+
+    /// The fused kernels reading host cache copies (`host_copies`) give the bits of the mapped experts, with a cache
+    /// too small for the layer so that every round evicts and reads again.
+    #[test]
+    fn host_cache_copies_keep_fused_bits() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("strata-host-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q5k_q6k.gguf");
+        make_quant_moe_gguf(&path, GgmlType::Q5K, 13, GgmlType::Q6K, 14);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let (plain, m) = (Model::load(&g).unwrap(), Model::load(&g).unwrap());
+        let n = m.cfg.n_expert;
+        let lens = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+            .flat_map(|s| std::iter::repeat_n(m.w.layer(0, s).unwrap().data.len() / n, n)).collect::<Vec<_>>();
+        // A third of the matrices fit.
+        let bytes = lens.iter().map(|&l| (l + 4095).next_multiple_of(4096)).sum::<usize>() / 3;
+        m.set_host_cache(crate::host_cache::HostCache::new(&g, &lens, bytes).unwrap());
+        let ne = m.cfg.n_embd;
+        let hs: Vec<Vec<f32>> = (0..4).map(|t| (0..ne).map(|i| ((i * 23 + t * 41 + 3) % 97) as f32 / 48.0 - 1.0).collect()).collect();
+        let (mut d0, mut d1, mut m0, mut m1) = (DecodeExpertScratch::new(), DecodeExpertScratch::new(), MultiExpertScratch::new(), MultiExpertScratch::new());
+        for round in 0..6 {
+            let sel = [(round % n, 0.6f32), ((round + 1) % n, 0.4)];
+            let want = d0.run(&plain, 0, &hs[0], &sel).to_vec();
+            assert_eq!(d1.run(&m, 0, &hs[0], &sel).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "decode round {round}");
+            let sels = (0..4).map(|t| vec![((round + t) % n, 0.3f32), ((round + 2 * t + 1) % n, 0.7)]).collect::<Vec<_>>();
+            let want = m0.run(&plain, 0, &hs, &sels).unwrap().to_vec();
+            assert_eq!(m1.run(&m, 0, &hs, &sels).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "verify round {round}");
+            let pairs = sels.iter().enumerate().flat_map(|(t, s)| s.iter().map(move |&(e, w)| (t, e, w))).collect::<Vec<_>>();
+            assert_eq!(expert_rows(&m, 0, &hs, &pairs), expert_rows(&plain, 0, &hs, &pairs), "prompt rows round {round}");
+        }
+        let host = m.host_cache().unwrap();
+        assert!(host.hits.load(Relaxed) > 0 && host.misses.load(Relaxed) > 0);
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

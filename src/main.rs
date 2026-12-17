@@ -3134,18 +3134,31 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut results = Vec::with_capacity(pp.len());
             for n in pp {
                 let ids = prose(&tok, n)?;
+                // STRATA_BENCH_FORCED: decode the prose's continuation instead of the argmax, one token a step, so
+                // runs whose rounding differs still route the same tokens (a model larger than RAM depends on which).
+                let forced = if std::env::var_os("STRATA_BENCH_FORCED").is_some() { Some(prose(&tok, n + tg)?) } else { None };
                 let (mut p, mut d) = (Vec::new(), Vec::new());
+                let (mut read, mut count) = (Some(0u64), 0u64);
                 for _ in 0..reps {
                     r.reset()?;
                     let t = Instant::now();
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
+                    let before = disk_read();
                     let t = Instant::now();
-                    let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
+                    let k = if let Some(f) = &forced {
+                        for &tok in &f[n..] { r.step(tok)?; }
+                        tg
+                    } else { decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len() };
                     d.push(k as f64 / t.elapsed().as_secs_f64());
+                    read = read.zip(before).zip(disk_read()).map(|((acc, start), end)| acc + end.saturating_sub(start));
+                    count += k as u64;
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+                if let Some(bytes) = read.filter(|&b| b > 0 && count > 0) {
+                    say!("decode I/O: {:.1} MiB/token from disk", bytes as f64 / count as f64 / 1048576.0);
+                }
                 // R3: the attained expert-read bandwidth (bytes per token x tokens per second), against the ~900 GB/s
                 // of the V100, for the prefetch decision the window records.
                 let eb = r.expert_bytes_per_token();
@@ -4021,6 +4034,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
 /// `bench --prompt-file`: the text `prose` repeats instead of its paragraph.
 static BENCH_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Bytes this process has read from drives so far (Linux), for the benches' MiB read per decoded token.
+fn disk_read() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/io").ok()?.lines()
+        .find_map(|s| s.strip_prefix("read_bytes: ")?.trim().parse().ok())
+}
+
 fn prose(tok: &Tokenizer, n: usize) -> anyhow::Result<Vec<u32>> {
     if let Some(text) = BENCH_TEXT.get() {
         let mut ids = tok.encode(text)?;
@@ -4117,10 +4136,6 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let mut total = ExpertTraffic::default();
     let mut steps = 0u64;
     let mut details = Vec::new();
-    let disk_read = || -> Option<u64> {
-        std::fs::read_to_string("/proc/self/io").ok()?.lines()
-            .find_map(|s| s.strip_prefix("read_bytes: ")?.trim().parse().ok())
-    };
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
     // which is load time, not prefill speed.

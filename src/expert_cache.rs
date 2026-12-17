@@ -808,6 +808,18 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// (layer, expert) of the experts outside VRAM that the saved profile routed to, the most used first: what the
+    /// host expert cache reads while idle (`Model::host_cache`).
+    pub fn host_warm_order(&self) -> Vec<(usize, usize)> {
+        let n = self.n_expert;
+        let mut order = (0..self.layers.len()).filter(|&il| self.layers[il].is_some())
+            .flat_map(|il| (0..n).map(move |e| (il, e)))
+            .filter(|&(il, e)| !self.resident(il, e) && self.long.get(il * n + e).is_some_and(|&c| c > 0.0))
+            .collect::<Vec<_>>();
+        order.sort_by(|&(a, x), &(b, y)| self.long[b * n + y].total_cmp(&self.long[a * n + x]).then((a, x).cmp(&(b, y))));
+        order
+    }
+
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing

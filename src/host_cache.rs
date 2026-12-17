@@ -1,4 +1,5 @@
-//! A host-memory cache of routed expert matrices for models larger than RAM.
+//! A host-memory cache of routed expert matrices for models larger than RAM
+//! (DeepSeek's own forward pass and the CPU expert worker of the others).
 //!
 //! The kernel's page cache is a poor cache for this access pattern. On a
 //! 64 GB desktop decoding a 132 GB DeepSeek, about 53 GB of expert pages
@@ -96,7 +97,7 @@ struct Chunk { pool: u8, slot: u32, src: u32, off: usize, len: usize, dst: usize
 struct Queue { urgent: VecDeque<Chunk>, warm: VecDeque<Chunk> }
 
 /// The cache proper, shared with its read pool.
-pub(super) struct Cache {
+pub(crate) struct Cache {
     sources: Vec<Source>,
     pools: Vec<Pool>,
     state: Mutex<State>,
@@ -110,8 +111,8 @@ pub(super) struct Cache {
     warm: Mutex<VecDeque<(usize, usize)>>,
     read: AtomicU64,
     copied: AtomicU64,
-    pub(super) hits: AtomicU64,
-    pub(super) misses: AtomicU64,
+    pub(crate) hits: AtomicU64,
+    pub(crate) misses: AtomicU64,
     /// Milliseconds since `epoch` at the last fetch.
     last: AtomicU64,
     /// Forward passes running (`busy`).
@@ -161,7 +162,7 @@ impl Cache {
         let dst = unsafe { std::slice::from_raw_parts_mut(c.dst as *mut u8, c.len) };
         // SAFETY: the mapping outlives the model and so this pool.
         let from = unsafe { std::slice::from_raw_parts((src.start + c.off) as *const u8, n) };
-        if super::pages::cached(from) == Some(true) {
+        if cached(from) == Some(true) {
             dst[..n].copy_from_slice(from);
             self.copied.fetch_add(n as u64, Relaxed);
             crate::weights::drop_cached(from);
@@ -178,15 +179,19 @@ impl Cache {
 struct State { map: HashMap<usize, (u8, u32)>, lru: Vec<Lru> }
 
 /// The cache and its read pool, joined on drop.
-pub(super) struct HostCache { cache: Arc<Cache>, threads: Vec<std::thread::JoinHandle<()>> }
+pub(crate) struct HostCache { cache: Arc<Cache>, threads: Vec<std::thread::JoinHandle<()>> }
 
 impl std::ops::Deref for HostCache {
     type Target = Cache;
     fn deref(&self) -> &Cache { &self.cache }
 }
 
+/// Bytes of all live caches.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for HostCache {
     fn drop(&mut self) {
+        LIVE.fetch_sub(self.cache.capacity(), Relaxed);
         {
             let _q = self.cache.queue.lock().unwrap();
             self.cache.closed.store(true, Relaxed);
@@ -197,11 +202,11 @@ impl Drop for HostCache {
 }
 
 /// Copies handed out by `fetch`: none is reused until this is dropped.
-pub(super) struct Pins<'c> { cache: &'c Cache, slots: Vec<(u8, u32)> }
+pub(crate) struct Pins<'c> { cache: &'c Cache, slots: Vec<(u8, u32)> }
 
 impl Pins<'_> {
     /// Wait until every pinned copy is complete.
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         for &(p, s) in &self.slots { wait(&self.cache.pending[p as usize][s as usize]); }
     }
 }
@@ -217,7 +222,7 @@ impl Drop for Pins<'_> {
 }
 
 /// Spin briefly, then yield, until `pending` is zero.
-pub(super) fn wait(pending: &AtomicU32) {
+pub(crate) fn wait(pending: &AtomicU32) {
     let mut spins = 0u32;
     while pending.load(Acquire) != 0 {
         spins += 1;
@@ -226,12 +231,34 @@ pub(super) fn wait(pending: &AtomicU32) {
 }
 
 /// A matrix from `fetch`: its bytes and, while they are still arriving, the count to wait on.
-pub(super) type Copy<'m> = (&'m [u8], Option<&'m AtomicU32>);
+pub(crate) type Copy<'m> = (&'m [u8], Option<&'m AtomicU32>);
 
 impl HostCache {
+    /// The cache for a model larger than RAM whose routed matrices have the
+    /// given lengths (one entry per matrix): available RAM less
+    /// STRATA_HOST_RESERVE_MIB (6 GiB), or STRATA_HOST_CACHE_MIB.
+    /// None when the model fits in RAM, with less than 1 GiB to give, or
+    /// under STRATA_HOST_CACHE=0. `what` names the model in the log line.
+    pub(crate) fn for_model(g: &crate::gguf::Gguf, lens: &[usize], what: &str) -> Option<Self> {
+        if crate::weights::fits_ram() || std::env::var("STRATA_HOST_CACHE").as_deref() == Ok("0") || lens.is_empty() { return None; }
+        let mib = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
+        // Another live cache (a draft model's, or a model being replaced) has not touched all of its memory yet.
+        let bytes = match mib("STRATA_HOST_CACHE_MIB") {
+            Some(b) => b,
+            None => (crate::weights::ram_budget()? as usize).saturating_sub(mib("STRATA_HOST_RESERVE_MIB").unwrap_or(6 << 30))
+                .saturating_sub(LIVE.load(Relaxed)),
+        };
+        // Too little RAM for a useful cache: keep the page cache path.
+        if bytes < 1 << 30 && std::env::var_os("STRATA_HOST_CACHE_MIB").is_none() { return None; }
+        let cache = Self::new(g, lens, bytes)?;
+        crate::say!("{what} host expert cache: {} MiB of {} MiB routed experts{}", cache.capacity() >> 20,
+            lens.iter().sum::<usize>() >> 20, if cache.direct() { ", direct reads" } else { "" });
+        Some(cache)
+    }
+
     /// A cache of `bytes` for matrices of the given lengths, each class
     /// sized by its share of `lens` (one entry per matrix in the model).
-    pub(super) fn new(g: &crate::gguf::Gguf, lens: &[usize], bytes: usize) -> Option<Self> {
+    pub(crate) fn new(g: &crate::gguf::Gguf, lens: &[usize], bytes: usize) -> Option<Self> {
         let mut sources = Vec::new();
         for (start, len, path) in g.file_spans() {
             let file = File::open(&path).ok()?;
@@ -256,34 +283,35 @@ impl HostCache {
         }
         if pools.is_empty() { return None; }
         let lru = pools.iter().map(|p| Lru::new(p.count)).collect();
-        let n = std::env::var("STRATA_DS_READ_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).max(1);
+        let n = std::env::var("STRATA_READ_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).max(1);
         let cache = Arc::new(Cache {
             sources, pending: pools.iter().map(|p| (0..p.count).map(|_| AtomicU32::new(0)).collect()).collect(), pools,
             state: Mutex::new(State { map: HashMap::new(), lru }),
             queue: Mutex::new(Queue::default()), wake: Condvar::new(), closed: AtomicBool::new(false), threads: n,
             warm: Mutex::new(VecDeque::new()), read: AtomicU64::new(0), copied: AtomicU64::new(0),
             hits: AtomicU64::new(0), misses: AtomicU64::new(0), last: AtomicU64::new(0), active: AtomicU32::new(0), epoch: std::time::Instant::now(),
-            verify: std::env::var_os("STRATA_DS_HOST_VERIFY").is_some(),
+            verify: std::env::var_os("STRATA_HOST_VERIFY").is_some(),
         });
         let threads = (0..n).filter_map(|i| {
             let cache = cache.clone();
-            std::thread::Builder::new().name(format!("ds-read-{i}")).spawn(move || cache.run()).ok()
+            std::thread::Builder::new().name(format!("strata-read-{i}")).spawn(move || cache.run()).ok()
         }).collect::<Vec<_>>();
         if threads.is_empty() { return None; }
+        LIVE.fetch_add(cache.capacity(), Relaxed);
         Some(HostCache { cache, threads })
     }
 }
 
 impl Cache {
-    pub(super) fn capacity(&self) -> usize { self.pools.iter().map(|p| p.count * p.slot).sum() }
+    pub(crate) fn capacity(&self) -> usize { self.pools.iter().map(|p| p.count * p.slot).sum() }
 
-    pub(super) fn direct(&self) -> bool { self.sources.iter().all(|s| s.direct.is_some()) }
+    pub(crate) fn direct(&self) -> bool { self.sources.iter().all(|s| s.direct.is_some()) }
 
     /// Bytes read from the drive and copied from the page cache so far.
-    pub(super) fn traffic(&self) -> (u64, u64) { (self.read.load(Relaxed), self.copied.load(Relaxed)) }
+    pub(crate) fn traffic(&self) -> (u64, u64) { (self.read.load(Relaxed), self.copied.load(Relaxed)) }
 
     /// Mark a forward pass as running until the guard drops: no warming meanwhile.
-    pub(super) fn busy(&self) -> impl Drop + '_ {
+    pub(crate) fn busy(&self) -> impl Drop + '_ {
         struct Busy<'c>(&'c Cache);
         impl Drop for Busy<'_> {
             fn drop(&mut self) {
@@ -297,7 +325,7 @@ impl Cache {
     }
 
     /// Read `mats` (address, length) in this order whenever no request runs, never dropping them.
-    pub(super) fn warm(&self, mats: impl Iterator<Item = (usize, usize)>) {
+    pub(crate) fn warm(&self, mats: impl Iterator<Item = (usize, usize)>) {
         self.warm.lock().unwrap().extend(mats);
         self.wake.notify_all();
     }
@@ -324,7 +352,7 @@ impl Cache {
     /// `keep` is false (used by few tokens of a long prompt) is cached as
     /// the next to evict, so one prompt cannot flush the experts decode
     /// keeps using. A matrix the cache cannot hold comes back as given.
-    pub(super) fn fetch<'m>(&'m self, mats: &[&'m [u8]], keep: &[bool]) -> (Vec<Copy<'m>>, Pins<'m>) {
+    pub(crate) fn fetch<'m>(&'m self, mats: &[&'m [u8]], keep: &[bool]) -> (Vec<Copy<'m>>, Pins<'m>) {
         let mut pins = Pins { cache: self, slots: Vec::with_capacity(mats.len()) };
         self.last.store(self.epoch.elapsed().as_millis() as u64, Relaxed);
         let out = self.request(mats, Some((&mut pins, keep)));
@@ -400,6 +428,27 @@ impl Cache {
         out
     }
 }
+
+/// Whether every page of `data` is in the page cache, without requesting any.
+#[cfg(target_os = "linux")]
+fn cached(data: &[u8]) -> Option<bool> {
+    unsafe extern "C" { fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32; }
+    let a = data.as_ptr() as usize;
+    let (mut start, end) = (a / PAGE * PAGE, a + data.len());
+    let mut flags = [0u8; 1024];
+    while start < end {
+        let bytes = (end - start).min(PAGE * flags.len());
+        // SAFETY: mincore only reads page metadata; `start` is page aligned and
+        // `flags` has a byte for each page it covers.
+        if unsafe { mincore(start as *mut std::ffi::c_void, bytes, flags.as_mut_ptr()) } != 0 { return None; }
+        if flags[..bytes.div_ceil(PAGE)].iter().any(|&v| v & 1 == 0) { return Some(false); }
+        start += bytes;
+    }
+    Some(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cached(_: &[u8]) -> Option<bool> { None }
 
 /// Slot bytes for a matrix of `len` bytes at any offset within its page.
 fn slot_for(len: usize) -> usize { (len + PAGE - 1).next_multiple_of(PAGE) }

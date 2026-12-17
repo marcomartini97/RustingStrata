@@ -715,6 +715,9 @@ impl GpuModel<'_> {
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
+        // The host expert cache warms nothing while a prompt reads experts.
+        let m = self.m;
+        let _busy = m.host_cache().map(|h| h.busy());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {

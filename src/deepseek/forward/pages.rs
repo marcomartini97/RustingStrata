@@ -17,22 +17,6 @@ mod linux {
     // only its first page leaves long gaps that fault in the dot products.
     pub(super) fn prefetch(data: &[u8]) -> Option<bool> { scan(data.as_ptr() as usize, data.len()) }
 
-    /// Whether every page of `data` is cached, without requesting any.
-    pub(super) fn cached(data: &[u8]) -> Option<bool> {
-        let page = *PAGE;
-        let a = data.as_ptr() as usize;
-        let (mut start, end) = (a / page * page, a + data.len());
-        let mut flags = [0u8; 1024];
-        while start < end {
-            let bytes = (end - start).min(page * flags.len());
-            // SAFETY: as in `scan`.
-            if unsafe { mincore(start as *mut c_void, bytes, flags.as_mut_ptr()) } != 0 { return None; }
-            if flags[..bytes.div_ceil(page)].iter().any(|&v| v & 1 == 0) { return Some(false); }
-            start += bytes;
-        }
-        Some(true)
-    }
-
     fn scan(a: usize, len: usize) -> Option<bool> {
         use rayon::prelude::*;
         let page = *PAGE;
@@ -102,19 +86,6 @@ pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         linux::prefetch(data)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = data;
-        None
-    }
-}
-
-/// Whether all of `data` is in the page cache, when known. Requests nothing.
-pub(super) fn cached(data: &[u8]) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::cached(data)
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -157,7 +157,11 @@ impl CpuWorker {
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
+            // The host expert cache serves the fused layers' misses with its own reads (`cpu_moe::host_copies`).
+            let host = m.host_cache();
             while let Ok(seq) = rx.recv() {
+                // No warming reads while a token runs.
+                let _busy = host.map(|h| h.busy());
                 for &il in &moe_layers {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
@@ -185,7 +189,7 @@ impl CpuWorker {
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
-                    if let Some(pre) = &pre {
+                    if let Some(pre) = pre.as_ref().filter(|_| !(fused[il] && host.is_some())) {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
                         missed.sort_unstable();
                         missed.dedup();

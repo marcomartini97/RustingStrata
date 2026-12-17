@@ -8,7 +8,7 @@ type Pending<'c> = [Option<&'c std::sync::atomic::AtomicU32>; 3];
 
 /// The host cache copies a dispatch handed out: held until dropped, and each
 /// routed expert's counts to wait on while its matrices are still arriving.
-pub(super) struct Copies<'c> { pins: super::host::Pins<'c>, pending: Vec<Pending<'c>> }
+pub(super) struct Copies<'c> { pins: crate::host_cache::Pins<'c>, pending: Vec<Pending<'c>> }
 
 /// Each routed expert's matrices, its GPU (None: the host), the VRAM misses, the dispatch end, the host copies.
 type Dispatched<'s> = (Vec<[Mat<'s>; 3]>, Vec<Option<usize>>, usize, std::time::Instant, Option<Copies<'s>>);

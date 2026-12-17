@@ -1988,6 +1988,17 @@ impl<'a> GpuModel<'a> {
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        // While idle, the host expert cache reads the profile's hottest experts outside VRAM.
+        if let (Some(host), Some(cache), Some(_)) = (m.host_cache(), cache.as_ref(), worker.as_ref()) {
+            let order = cache.host_warm_order().into_iter().filter(|&(il, _)| crate::cpu_moe::fused_experts_supported(m, il));
+            let mats = order.flat_map(|(il, e)| crate::expert_cache::MATS.iter().filter_map(move |s| m.w.layer(il, s).ok())
+                .map(move |t| { let d = t.expert(e, c.n_expert).data; (d.as_ptr() as usize, d.len()) })).collect::<Vec<_>>();
+            if !mats.is_empty() {
+                let bytes = mats.iter().map(|&(_, n)| n).sum::<usize>().min(host.capacity());
+                crate::say!("host expert cache: warming up to {} MiB from the routing profile while idle", bytes >> 20);
+                host.warm(mats.into_iter());
+            }
+        }
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
