@@ -4917,6 +4917,51 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
     DecodeExpertScratch::new().run(m, il, h, sel).to_vec()
 }
 
+/// A layer of compatible gate, up and down expert banks. The native
+/// model path supplies validated banks directly. Other model families
+/// can opt into the same integer kernels after checking their layouts.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpertBanks<'a> {
+    gate: Tensor<'a>, up: Tensor<'a>, down: Tensor<'a>,
+    count: usize,
+    clamp: f32,
+}
+
+impl<'a> ExpertBanks<'a> {
+    fn model(m: &'a Model, il: usize) -> Self {
+        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+        Self { gate: t("ffn_gate_exps.weight"), up: t("ffn_up_exps.weight"), down: t("ffn_down_exps.weight"),
+               count: m.cfg.n_expert, clamp: 0.0 }
+    }
+
+    pub(crate) fn checked([gate, up, down]: [Tensor<'a>; 3], count: usize, clamp: f32) -> Option<Self> {
+        if count == 0 || gate.cols == 0 || down.cols == 0 || gate.ty != up.ty || gate.cols != up.cols
+            || gate.rows != up.rows || down.cols.checked_mul(count)? != gate.rows || gate.cols.checked_mul(count)? != down.rows {
+            return None;
+        }
+        for t in [gate, up, down] {
+            if !t.cols.is_multiple_of(t.ty.block_elems()) || t.data.len() != t.rows.checked_mul(t.row_bytes())?
+                || int_dot(t.ty).is_none() || float_dot(t.ty).is_some() { return None; }
+        }
+        Some(Self { gate, up, down, count, clamp })
+    }
+
+    #[inline]
+    fn activate(self, gate: f32, up: f32) -> f32 {
+        if self.clamp > 1e-6 {
+            ops::silu(gate.min(self.clamp)) * up.clamp(-self.clamp, self.clamp)
+        } else { ops::silu(gate) * up }
+    }
+
+    // DeepSeek calls this from a Rayon join, concurrently with copies and
+    // kernels on the GPU. A broadcast would wait for that GPU worker.
+    fn workers(joined: bool, f: impl Fn() + Sync) {
+        if joined {
+            (0..rayon::current_num_threads()).into_par_iter().for_each(|_| f());
+        } else { on_pool(f); }
+    }
+}
+
 /// Buffers owned by one decode worker and reused across MoE layers.
 pub struct DecodeExpertScratch {
     gate_up: Vec<f32>,
@@ -4942,14 +4987,27 @@ impl DecodeExpertScratch {
     }
 
     pub fn run(&mut self, m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
+        if sel.is_empty() {
+            self.combined.resize(m.cfg.n_embd, 0.0);
+            self.combined.fill(0.0);
+            return &self.combined;
+        }
+        self.run_inner(ExpertBanks::model(m, il), h, sel, Some((m, il)))
+    }
+
+    pub(crate) fn run_banks(&mut self, banks: ExpertBanks, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
+        assert_eq!(h.len(), banks.gate.cols);
+        assert!(sel.iter().all(|&(i, _)| i < banks.count));
+        self.run_inner(banks, h, sel, None)
+    }
+
+    fn run_inner(&mut self, banks: ExpertBanks, h: &[f32], sel: &[(usize, f32)], model: Option<(&Model, usize)>) -> &[f32] {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
-        let c = &m.cfg;
-        let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, sel.len());
+        let ExpertBanks { gate, up, down, count: n, .. } = banks;
+        let (ff, ne, k) = (down.cols, gate.cols, sel.len());
         self.combined.resize(ne, 0.0);
         self.combined.fill(0.0);
         if k == 0 { return &self.combined; }
-        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
         let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
         self.input.clear();
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
@@ -4977,7 +5035,7 @@ impl DecodeExpertScratch {
         } else { None };
         #[cfg(target_feature = "avx2")]
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
-        on_pool(|| {
+        ExpertBanks::workers(model.is_none(), || {
             let (ap, op, aq) = (ap, op, aq);
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
@@ -5029,7 +5087,7 @@ impl DecodeExpertScratch {
                     let (gate, up) = g.split_at(ff);
                     for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
                         let mut values = [0.0; 256];
-                        for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
+                        for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = banks.activate(g, u); }
                         *dst = quantize_q8k_block(&values[..gate.len()]);
                     }
                     down_chunks[j].store(da, Release);
@@ -5064,7 +5122,7 @@ impl DecodeExpertScratch {
                 for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
             }
         });
-        if !m.loras.is_empty() {
+        if let Some((m, il)) = model && !m.loras.is_empty() {
             let name = format!("blk.{il}.ffn_down_exps.weight");
             for (j, &(e, _)) in sel.iter().enumerate() {
                 let g = &self.gate_up[2 * j * ff..2 * (j + 1) * ff];
@@ -5213,11 +5271,33 @@ impl MultiExpertScratch {
     /// Execute the grouped fused gate/up -> SwiGLU+Q8K -> down pass for `pairs` into `self.gate_up`,
     /// `self.down_out`, and `self.loc[..pairs.len()]`. Shared by `expert_rows_fused` and `Self::run`.
     fn run_fused_pairs(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) {
+        self.run_bank_pairs(ExpertBanks::model(m, il), hs, pairs, false);
+    }
+
+    /// One group per expert, preserving its original token order. Keep
+    /// the row transpose here so the caller can still mix CPU and device
+    /// contributions in the router's order.
+    pub(crate) fn grouped_banks(&mut self, banks: ExpertBanks, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<(usize, Vec<f32>)> {
+        if pairs.is_empty() { return vec![]; }
+        assert!(hs.iter().all(|h| h.len() == banks.gate.cols));
+        assert!(pairs.iter().all(|&(t, e, _)| t < hs.len() && e < banks.count));
+        self.run_bank_pairs(banks, hs, pairs, true);
+        let width = banks.gate.cols;
+        self.g_exp.par_iter().enumerate().map(|(i, &e)| {
+            let (at, n) = (self.g_start[i], self.g_len[i]);
+            let rows = &self.down_out[width * at..width * (at + n)];
+            let mut out = vec![0.0; rows.len()];
+            for (j, dst) in out.chunks_exact_mut(width).enumerate() {
+                for (v, &x) in dst.iter_mut().zip(rows[j..].iter().step_by(n)) { *v = x; }
+            }
+            (e, out)
+        }).collect()
+    }
+
+    fn run_bank_pairs(&mut self, banks: ExpertBanks, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)], joined: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
-        let c = &m.cfg;
-        let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, pairs.len());
-        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+        let ExpertBanks { gate, up, down, count: n, .. } = banks;
+        let (ff, ne, k) = (down.cols, gate.cols, pairs.len());
 
         self.order.clear();
         self.order.extend(0..k);
@@ -5316,7 +5396,7 @@ impl MultiExpertScratch {
         #[cfg(target_feature = "avx2")]
         let xq_iq4xs = if pack_iq4xs { &self.xq_iq4xs[..hs.len()] } else { &[] };
 
-        on_pool(|| {
+        ExpertBanks::workers(joined, || {
             let (tp, dp, aq) = (tp, dp, aq);
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
@@ -5410,7 +5490,7 @@ impl MultiExpertScratch {
                             let mut values = [0.0f32; 256];
                             for ii in 0..len {
                                 let row_i = i0 + ii;
-                                values[ii] = ops::silu(b[row_i * gl + j]) * b[(ff + row_i) * gl + j];
+                                values[ii] = banks.activate(b[row_i * gl + j], b[(ff + row_i) * gl + j]);
                             }
                             *dst = quantize_q8k_block(&values[..len]);
                         }

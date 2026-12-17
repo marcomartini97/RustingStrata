@@ -11,7 +11,7 @@ impl Dev {
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
-    pub(crate) fn ds_experts(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool) -> (Vec<Option<usize>>, usize) {
+    pub(crate) fn ds_experts(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>) -> (Vec<Option<usize>>, usize) {
         self.reclaim();
         let start = self.now;
         let mut hits = 0;
@@ -48,7 +48,7 @@ impl Dev {
                 card = Some(d);
                 // Don't strand a partial triplet when another card can hold
                 // the entire expert, or when the budget is exhausted.
-                if room(d) >= need {
+                if room(d) >= need && reserve.is_none_or(|left| self.budget_left() >= need + left) {
                     for m in &mut *mats {
                         if m.gpu.is_some() { continue; }
                         let Some(id) = self.upload_on(d, m.data, m.ty, m.rows, m.cols, m.scale) else { break };
@@ -74,7 +74,7 @@ impl Dev {
 
         // A broad prefill touches most of a layer. Stream its excess through
         // reusable slots instead of cycling the entire cache on every chunk.
-        let evict = !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
+        let evict = reserve.is_none() && !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
         let lfu = evict && std::env::var_os("STRATA_DS_LFU").is_some();
         let mut cpu = (misses as f32 * share).round() as usize;
         let mut next_stage = preferred;

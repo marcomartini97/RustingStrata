@@ -3,6 +3,7 @@
 mod index;
 mod kv;
 mod moe;
+mod pages;
 use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
@@ -44,6 +45,7 @@ struct Layer<'a> {
     gexps: Mat<'a>,
     uexps: Mat<'a>,
     dexps: Mat<'a>,
+    banks: Option<crate::cpu_moe::ExpertBanks<'a>>,
     gsh: Mat<'a>,
     ush: Mat<'a>,
     dsh: Mat<'a>,
@@ -131,6 +133,8 @@ pub struct DsModel<'a> {
     // Expert handles must stay valid through the whole FFN. Attention can
     // also evict experts when growing device KV, so both take this lock.
     expert_guard: Arc<Mutex<()>>,
+    decode_cpu: Mutex<crate::cpu_moe::DecodeExpertScratch>,
+    prefill_cpu: Mutex<crate::cpu_moe::MultiExpertScratch>,
     cache: Vec<Cache>,
     /// The keys on each GPU (`mla_attn`), a layer's on the GPU of its matrices; empty: attention on the CPU (no
     /// GPU, or `STRATA_DS_CPU_ATTN`).
@@ -142,6 +146,9 @@ pub struct DsModel<'a> {
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: [std::cell::Cell<f32>; 2],
     fixed_share: Option<f32>,
+    // When the routed cache cannot hold a single decode step, give
+    // each layer a share and avoid cycling those slots on every token.
+    small_cache: Option<usize>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
 }
@@ -190,13 +197,22 @@ impl<'a> DsModel<'a> {
                 Some(index::Query { q: m("indexer.attn_q_b.weight")?, weights: m("indexer.proj.weight")? })
             } else { None };
             let engram = if cfg.engram_index(il).is_some() { Some((m("engram_kv.weight")?, v("engram_gate.weight")?)) } else { None };
+            let gexps = m("ffn_gate_exps.weight")?;
+            let uexps = m("ffn_up_exps.weight")?;
+            let dexps = m("ffn_down_exps.weight")?;
+            let banks = if g.moe.no_fused || std::env::var_os("STRATA_CPU_REF").is_some() { None } else {
+                let ts = [gexps, uexps, dexps].map(|m| crate::weights::Tensor {
+                    ty: m.ty, rows: m.rows, cols: m.cols, data: m.data, scale: m.scale,
+                });
+                crate::cpu_moe::ExpertBanks::checked(ts, cfg.n_expert, cfg.clamp_exp[il])
+            };
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?, sinks: v("attn_sinks.weight")?, q_a_norm: v("attn_q_a_norm.weight")?, kv_a_norm: v("attn_kv_a_norm.weight")?,
                 wq_a: m("attn_q_a.weight")?, wq_b: m("attn_q_b.weight")?, wkv: m("attn_kv.weight")?, wo_a: Mat::load_groups(g, &format!("blk.{il}.attn_output_a.weight"), cfg.o_groups)?, wo_b: m("attn_output_b.weight")?,
                 hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, ffn_norm: v("ffn_norm.weight")?, gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
                 vision_bias: g.tensors.contains_key(&format!("blk.{il}.exp_probs_b_vl.bias"))
                     .then(|| v("exp_probs_b_vl.bias")).transpose()?,
-                gexps: m("ffn_gate_exps.weight")?, uexps: m("ffn_up_exps.weight")?, dexps: m("ffn_down_exps.weight")?,
+                gexps, uexps, dexps, banks,
                 gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
                 comp, index, engram, rope: rope_for(cfg.attn[il]),
             });
@@ -211,10 +227,12 @@ impl<'a> DsModel<'a> {
         let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
             .map(|d| Box::new(Gkv::new(readers(&card, &cfg.kv_src, d), vd, vd + cfg.n_head, turbo4))).collect();
-        let m = DsModel {
+        let mut m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-            chunk: None, turbo4, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
+            decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
+            prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
+            chunk: None, turbo4, small_cache: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
@@ -223,6 +241,14 @@ impl<'a> DsModel<'a> {
             (l.gexps.data.as_ptr() as usize, l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len(), local)
         }).collect();
         super::mat::plan_deepseek(&groups);
+        let budget = super::mat::budget_left();
+        let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
+        if budget < active && super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_LFU").is_none()
+            && std::env::var_os("STRATA_DS_LRU").is_none() {
+            m.small_cache = Some(budget);
+            for share in &m.cpu_share { share.set(0.8); }
+            crate::say!("DeepSeek routed experts: {} MiB cache for {} MiB per step, reserving slots across layers", budget >> 20, active >> 20);
+        }
         if turbo4 {
             crate::say!("DeepSeek KV: turbo4, {} bytes per shared key/value row", m.kv_row_bytes());
         }
@@ -236,9 +262,11 @@ impl<'a> DsModel<'a> {
         Self {
             cfg: self.cfg.clone(), chunk: self.chunk, turbo4: self.turbo4, tok_embd: self.tok_embd,
             out_norm: self.out_norm.clone(), out_w: self.out_w, engram_tab: self.engram_tab,
+            decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
+            prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
+            trace: self.trace, small_cache: self.small_cache, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -280,13 +308,15 @@ impl<'a> DsModel<'a> {
     }
 
     /// The hashed Engram table rows of the token at `pos` (layer slot `e`): the input of `engram_kv`.
-    fn engram_rows(en: &super::EngramConfig, tab: Mat, tokens: &[u32], e: usize, pos: usize, rows: &mut [f32]) {
+    fn engram_rows(en: &super::EngramConfig, tab: Mat, tokens: &[u32], e: usize, pos: usize, rows: &mut [f32], parallel: bool) {
+        use rayon::prelude::*;
         let (ng, nh) = (en.ngram, en.heads_per_ngram);
         let ncol = (ng - 1) * nh;
         let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
         let pad = en.token_map[en.pad_id] as u64;
         let mut blocked = false;
         let mut rolling = 0u64;
+        let mut ids = Vec::with_capacity(ncol);
         for o in 0..ng {
             let c = pos.checked_sub(o).map_or(-1, |i| cid(tokens[i]));
             blocked |= c < 0;
@@ -296,8 +326,14 @@ impl<'a> DsModel<'a> {
             for h in 0..nh {
                 let col = (o - 1) * nh + h;
                 let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
-                tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
+                ids.push(id as usize);
             }
+        }
+        let read = |(row, id): (&mut [f32], usize)| tab.row_into(id, row);
+        if parallel {
+            rows.par_chunks_exact_mut(en.head_dim).zip(ids).for_each(read);
+        } else {
+            rows.chunks_exact_mut(en.head_dim).zip(ids).for_each(read);
         }
     }
 
@@ -659,7 +695,8 @@ impl<'a> DsModel<'a> {
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
                 let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.toks);
                 let mut rs = vec![0.0; text.len() * kvw.cols];
-                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + text[i], r);
+                let parallel = text.len() == 1;
+                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + text[i], r, parallel);
                 if text.len() == 1 { fill((0, &mut rs[..])); }
                 else { rs.par_chunks_mut(kvw.cols).enumerate().for_each(fill); }
                 let kv = rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>()).swap_remove(0);
@@ -819,7 +856,9 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
     let mut out = [0.; 2];
     let tokens = [1, 2, 1, 3, 2];
     for (pos, expected) in [[1., 17.], [0., 16.], [5., 17.], [0., 16.], [2., 18.]].into_iter().enumerate() {
-        DsModel::engram_rows(&en, tab, &tokens, 0, pos, &mut out);
-        assert_eq!(out, expected);
+        for parallel in [false, true] {
+            DsModel::engram_rows(&en, tab, &tokens, 0, pos, &mut out, parallel);
+            assert_eq!(out, expected);
+        }
     }
 }

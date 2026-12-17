@@ -226,7 +226,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 /// work chunk, so a chunk covers the end of one matrix and the start of the next.
 #[test]
 fn matvec_many_cpu_matches_matvec() {
-    use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu};
+    use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared};
     let cols = 64;
     let mut seed = 7u32;
     let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as u8 };
@@ -241,6 +241,12 @@ fn matvec_many_cpu_matches_matvec() {
     let want: Vec<f32> = ms.iter().zip(&xs).flat_map(|(m, x)| { let mut y = vec![0f32; m.rows]; m.matvec(x, &mut y); y }).collect();
     assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     assert!(want.iter().any(|&v| v != 0.0));
+    // The shared path also handles several matrices in one chunk and
+    // skips zero-row matrices without reading past a boundary.
+    let ms = [ms[0], Mat { rows: 0, data: &[], ..ms[0] }, ms[0], ms[1], ms[2]];
+    let got = matvec_many_cpu_shared(&ms, &xs[1]).unwrap();
+    let want: Vec<f32> = ms.iter().flat_map(|m| { let mut y = vec![0.0; m.rows]; m.matvec(&xs[1], &mut y); y }).collect();
+    assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 }
 
 /// Ternary Bonsai is published as PTQ1_0 and as Q2_0 with the same ternary weights and one scale per 128: every row of

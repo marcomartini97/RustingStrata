@@ -1565,60 +1565,51 @@ pub fn matvec_many(ms: &[Mat], x: &[f32], xs: usize) -> Vec<f32> {
 
 /// Host integer dot of several matrices sharing ONE activation `x`, in a single `quantize_q8k` + single Rayon pass.
 /// Supports mixed `GgmlType`s across `ms` as long as every matrix is host-only and has an integer dot kernel.
-pub fn matvec_many_cpu_shared<'a>(ms: &[Mat<'a>], x: &[f32]) -> Option<Vec<f32>> {
-    if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
-    let cols = x.len();
-    let mut dots = Vec::with_capacity(ms.len());
-    let mut starts = Vec::with_capacity(ms.len());
-    let mut off = 0;
-    for m in ms {
-        if m.gpu.is_some() || m.cols != cols || (!m.cpu && m.rows < 512) || cols % m.ty.block_elems() != 0 {
-            return None;
-        }
-        let dot = crate::cpu_moe::int_dot(m.ty)?;
-        let rb = m.ty.row_bytes(cols as u64);
-        starts.push((off, *m, rb));
-        dots.push(dot);
-        off += m.rows;
-    }
-    let xq = crate::cpu_moe::quantize_q8k(x);
-    let mut y = vec![0f32; off];
-    y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
-        for (k, o) in ys.iter_mut().enumerate() {
-            let r = c * 32 + k;
-            let i = starts.partition_point(|(s, ..)| *s <= r) - 1;
-            let (s, m, rb) = starts[i];
-            *o = dots[i](&m.data[(r - s) * rb..(r - s + 1) * rb], &xq) * m.scale;
-        }
-    });
-    Some(y)
+pub fn matvec_many_cpu_shared(ms: &[Mat], x: &[f32]) -> Option<Vec<f32>> {
+    matvec_int_jobs(ms, &[x], true)
 }
 
 /// Host integer dot of several matrices, one activation each, in a single Rayon pass: the rows of all matrices, in
 /// order. Supports mixed `GgmlType`s. None when a matrix is on the GPU or `Mat::matvec` would not take the integer dot.
-pub fn matvec_many_cpu<'a>(ms: &[Mat<'a>], xs: &[&[f32]]) -> Option<Vec<f32>> {
-    if ms.is_empty() || ms.len() != xs.len() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
-    let mut dots = Vec::with_capacity(ms.len());
-    let mut starts = Vec::with_capacity(ms.len());
+pub fn matvec_many_cpu(ms: &[Mat], xs: &[&[f32]]) -> Option<Vec<f32>> {
+    if ms.len() != xs.len() { return None; }
+    matvec_int_jobs(ms, xs, false)
+}
+
+fn matvec_int_jobs(ms: &[Mat], xs: &[&[f32]], shared: bool) -> Option<Vec<f32>> {
+    if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
+    let mut jobs = Vec::with_capacity(ms.len());
     let mut off = 0;
-    for (m, x) in ms.iter().zip(xs) {
-        if m.gpu.is_some() || m.cols != x.len() || (!m.cpu && m.rows < 512) || m.cols % m.ty.block_elems() != 0 {
+    for (i, m) in ms.iter().enumerate() {
+        let input = if shared { 0 } else { i };
+        if m.gpu.is_some() || m.cols == 0 || m.cols != xs[input].len() || (!m.cpu && m.rows < 512) || m.cols % m.ty.block_elems() != 0 {
             return None;
         }
         let dot = crate::cpu_moe::int_dot(m.ty)?;
-        let rb = m.ty.row_bytes(m.cols as u64);
-        starts.push((off, *m, rb));
-        dots.push(dot);
+        jobs.push((off, m, m.ty.row_bytes(m.cols as u64), dot, input));
         off += m.rows;
     }
-    let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
+    let xq = if shared { vec![crate::cpu_moe::quantize_q8k(xs[0])] }
+        else { xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect() };
     let mut y = vec![0f32; off];
-    y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
-        for (k, o) in ys.iter_mut().enumerate() {
-            let r = c * 32 + k;
-            let i = starts.partition_point(|(s, ..)| *s <= r) - 1;
-            let (s, m, rb) = starts[i];
-            *o = dots[i](&m.data[(r - s) * rb..(r - s + 1) * rb], &xq[i]) * m.scale;
+    // Locate the matrix once per run. A chunk may span several small
+    // matrices or start immediately after any number of zero-length jobs.
+    const ROWS: usize = 32;
+    y.par_chunks_mut(ROWS).enumerate().for_each(|(c, mut dst)| {
+        let mut r = c * ROWS;
+        while !dst.is_empty() {
+            let i = jobs.partition_point(|(start, ..)| *start <= r) - 1;
+            let (start, m, rb, dot, input) = jobs[i];
+            let j = r - start;
+            let count = dst.len().min(m.rows - j);
+            let (run, rest) = dst.split_at_mut(count);
+            let q = &xq[input];
+            let weights = &m.data[j * rb..(j + count) * rb];
+            for (out, w) in run.iter_mut().zip(weights.chunks_exact(rb)) {
+                *out = dot(w, q) * m.scale;
+            }
+            dst = rest;
+            r += count;
         }
     });
     Some(y)
