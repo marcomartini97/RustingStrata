@@ -23,6 +23,7 @@ struct Usage {
     // Any device matrix in this group needs to be retired together
     // with its siblings. The device remains authoritative for hits.
     loaded: bool,
+    touched: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +90,7 @@ impl Lookup {
             let item = &mut self.entries[start + e];
             item.recent += weight * count as f32;
             item.history += count as f32;
+            item.touched = true;
         }
         self.ranked.then(|| routed.iter().map(|&(e, _)| self.entries[start + e].tier == Tier::Gpu).collect())
     }
@@ -135,7 +137,12 @@ impl Lookup {
                 changes.warm.push(i);
                 warm -= cost;
             }
-            if target == Tier::Disk && item.tier != Tier::Disk { changes.cool.push(i); }
+            // The broad prompt also touches one-off experts that never
+            // earned a RAM slot. Lower their reclaim priority once used.
+            if self.ram > 0 && target == Tier::Disk && (item.tier != Tier::Disk || item.touched) {
+                changes.cool.push(i);
+            }
+            item.touched = false;
             item.tier = target;
             item.recent *= 0.75;
             item.history *= 0.984375;

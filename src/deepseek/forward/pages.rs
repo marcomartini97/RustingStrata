@@ -15,34 +15,57 @@ mod linux {
 
     // A matrix can be partly resident, especially after reclaim. Sampling
     // only its first page leaves long gaps that fault in the dot products.
-    pub(super) fn ready(data: &[u8]) -> Option<bool> {
+    pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
+        use rayon::prelude::*;
         let page = *PAGE;
         let a = data.as_ptr() as usize;
         let mut start = a / page * page;
         let end = a + data.len();
         let mut flags = [0u8; 1024];
+        let mut all = true;
         while start < end {
             let bytes = (end - start).min(page * flags.len());
             // SAFETY: mincore only inspects page metadata. The start is
             // page aligned and flags has one byte per covered page.
-            if unsafe { mincore(start as *mut c_void, bytes, flags.as_mut_ptr()) } != 0 { return None; }
-            if flags[..bytes.div_ceil(page)].iter().any(|&v| v & 1 == 0) { return Some(false); }
+            if unsafe { mincore(start as *mut c_void, bytes, flags.as_mut_ptr()) } != 0 {
+                request(data);
+                return None;
+            }
+            let flags = &flags[..bytes.div_ceil(page)];
+            if flags.iter().any(|&v| v & 1 == 0) {
+                all = false;
+                // A typical decode layer has only a few misses. Spread
+                // the missing ranges across workers, and avoid submitting
+                // the already resident prefix and suffix of each range.
+                let pages = ((512 << 10) / page).max(1);
+                flags.par_chunks(pages).enumerate().for_each(|(i, part)| {
+                    if let Some(first) = part.iter().position(|v| v & 1 == 0) {
+                        let base = start + i * pages * page;
+                        let last = part.iter().rposition(|v| v & 1 == 0).unwrap();
+                        let lo = (base + first * page).max(a) - a;
+                        let hi = (base + (last + 1) * page).min(end) - a;
+                        request(&data[lo..hi]);
+                    }
+                });
+            }
             start += bytes;
         }
-        Some(true)
+        Some(all)
     }
 
-    pub(super) fn cool(data: &[u8]) {
-        const COLD: i32 = 20;
+    fn advise_inner(data: &[u8], advice: i32) {
         let a = data.as_ptr() as usize;
         let start = a.next_multiple_of(*PAGE);
         let end = (a + data.len()) / *PAGE * *PAGE;
         if end > start {
-            // SAFETY: COLD only lowers reclaim priority. Never discard
-            // anonymous pages or include pages shared with a neighbor.
-            unsafe { madvise(start as *mut c_void, end - start, COLD) };
+            // SAFETY: COLD and RANDOM are hints. Neither discards data.
+            // Only include pages entirely contained in this tensor.
+            unsafe { madvise(start as *mut c_void, end - start, advice) };
         }
     }
+
+    pub(super) fn cool(data: &[u8]) { advise_inner(data, 20); } // MADV_COLD
+    pub(super) fn random_access(data: &[u8]) { advise_inner(data, 1); } // MADV_RANDOM
 
     pub(super) fn request(data: &[u8]) {
         const WILLNEED: i32 = 3;
@@ -57,9 +80,7 @@ mod linux {
 pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        let ready = linux::ready(data);
-        if ready != Some(true) { linux::request(data); }
-        ready
+        linux::prefetch(data)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -71,6 +92,13 @@ pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
 pub(super) fn cool(data: &[u8]) {
     #[cfg(target_os = "linux")]
     linux::cool(data);
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
+}
+
+pub(super) fn random_access(data: &[u8]) {
+    #[cfg(target_os = "linux")]
+    linux::random_access(data);
     #[cfg(not(target_os = "linux"))]
     let _ = data;
 }

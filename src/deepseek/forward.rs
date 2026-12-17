@@ -228,7 +228,9 @@ impl<'a> DsModel<'a> {
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load_host(g, "per_layer_token_embd.weight")?) } else { None };
         // A token reads a few scattered rows of this table: MADV_RANDOM, so a page fault reads its page and not a
         // readahead window around it (as the n-gram table in `model.rs`). Nothing when the model fits in RAM.
-        if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
+        // A separate n-gram shard is excluded from the weight budget and
+        // may remain on disk even when every expert fits in RAM.
+        if let Some(t) = &engram_tab { pages::random_access(t.data); }
         let n = cfg.n_layer;
         let vd = cfg.head_dim.next_multiple_of(64);
         let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
