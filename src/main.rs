@@ -4054,9 +4054,15 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
 }
 
 fn write_bench_json(path: Option<PathBuf>, meta: &BenchMeta, results: &[BenchResult], expert: Option<&ExpertStats>) -> anyhow::Result<()> {
+    write_bench_json_with(path, meta, results, expert, |_| {})
+}
+
+fn write_bench_json_with(path: Option<PathBuf>, meta: &BenchMeta, results: &[BenchResult], expert: Option<&ExpertStats>,
+                         extra: impl FnOnce(&mut serde_json::Value)) -> anyhow::Result<()> {
     let Some(path) = path else { return Ok(()) };
     let unix_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let record = bench_record(meta, results, expert, unix_time);
+    let mut record = bench_record(meta, results, expert, unix_time);
+    extra(&mut record);
     let mut line = serde_json::to_string(&record)?;
     line.push('\n');
     std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -4110,6 +4116,11 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let eos = tok.eos_ids();
     let mut total = ExpertTraffic::default();
     let mut steps = 0u64;
+    let mut details = Vec::new();
+    let disk_read = || -> Option<u64> {
+        std::fs::read_to_string("/proc/self/io").ok()?.lines()
+            .find_map(|s| s.strip_prefix("read_bytes: ")?.trim().parse().ok())
+    };
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
     // which is load time, not prefill speed.
@@ -4119,15 +4130,18 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         let (mut p, mut d) = (Vec::new(), Vec::new());
         let mut traffic = ExpertTraffic::default();
         let mut count = 0u64;
+        let mut read = Some(0u64);
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             mat::take_ds_traffic(); // discard warm-up and prefill
+            let before = disk_read();
             let t = Instant::now();
             let k = bench_decode_steps(|token| m.step(token), logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
+            read = read.zip(before).zip(disk_read()).map(|((acc, start), end)| acc + end.saturating_sub(start));
             traffic += mat::take_ds_traffic();
             count += k as u64;
         }
@@ -4142,6 +4156,18 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
                 per(traffic.bytes), per(traffic.cpu_bytes), per(traffic.upload_bytes),
                 100.0 * traffic.hits as f64 / (traffic.hits + traffic.misses).max(1) as f64);
         }
+        let io = read.and_then(|v| v.checked_div(count));
+        if let Some(io) = io {
+            say!("decode I/O: {:.1} MiB/step from disk, {} fully resident host matrices, {} partially or fully cold",
+                io as f64 / 1048576.0, traffic.ram_hits, traffic.cold);
+        }
+        details.push(serde_json::json!({
+            "steps": count, "gpu_hits": traffic.hits, "ram_hits": traffic.ram_hits, "cold": traffic.cold,
+            "unmeasured": traffic.misses.saturating_sub(traffic.ram_hits + traffic.cold),
+            "cpu_bytes_per_token": traffic.cpu_bytes.checked_div(count),
+            "upload_bytes_per_token": traffic.upload_bytes.checked_div(count),
+            "process_disk_bytes_per_token": io,
+        }));
         total += traffic;
         steps += count;
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token, decode_median });
@@ -4167,7 +4193,11 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         tg,
         reps,
     };
-    write_bench_json(json_out, &meta, &results, expert.as_ref())
+    write_bench_json_with(json_out, &meta, &results, expert.as_ref(), |v| {
+        if let Some(rows) = v["results"].as_array_mut() {
+            for (row, reads) in rows.iter_mut().zip(details) { row["decode_traffic"] = reads; }
+        }
+    })
 }
 
 /// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and

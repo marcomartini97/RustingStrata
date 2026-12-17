@@ -32,6 +32,18 @@ mod linux {
         Some(true)
     }
 
+    pub(super) fn cool(data: &[u8]) {
+        const COLD: i32 = 20;
+        let a = data.as_ptr() as usize;
+        let start = a.next_multiple_of(*PAGE);
+        let end = (a + data.len()) / *PAGE * *PAGE;
+        if end > start {
+            // SAFETY: COLD only lowers reclaim priority. Never discard
+            // anonymous pages or include pages shared with a neighbor.
+            unsafe { madvise(start as *mut c_void, end - start, COLD) };
+        }
+    }
+
     pub(super) fn request(data: &[u8]) {
         const WILLNEED: i32 = 3;
         let a = data.as_ptr() as usize;
@@ -54,4 +66,11 @@ pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
         let _ = data;
         None
     }
+}
+
+pub(super) fn cool(data: &[u8]) {
+    #[cfg(target_os = "linux")]
+    linux::cool(data);
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
 }

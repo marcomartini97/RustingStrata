@@ -8,10 +8,24 @@ impl Dev {
         self.aff.get(&group).copied().unwrap_or(fallback)
     }
 
+    /// KV growth can reduce the available budget between ranking passes.
+    pub(in crate::deepseek) fn expert_capacity(&self) -> usize {
+        self.budget_left() + self.exs.iter().filter(|e| !self.pinned.contains(&e.1))
+            .map(|e| self.tensor(e.0).bytes()).sum::<usize>()
+    }
+
+    /// Return a complete cold expert to the pool at a safe batch boundary.
+    /// No replacement bytes are written into an in-flight allocation.
+    pub(in crate::deepseek) fn retire_expert(&mut self, data: [&[u8]; 3]) {
+        for m in data {
+            if self.remove_expert(m.as_ptr() as usize) != 0 { self.traffic.swaps += 1; }
+        }
+    }
+
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
-    pub(crate) fn ds_experts(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>) -> (Vec<Option<usize>>, usize) {
+    pub(crate) fn ds_experts(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>, target: Option<&[bool]>) -> (Vec<Option<usize>>, usize) {
         self.reclaim();
         let start = self.now;
         let mut hits = 0;
@@ -19,12 +33,12 @@ impl Dev {
         let mut misses = 0;
         let affinity = std::env::var_os("STRATA_DS_NO_AFFINITY").is_none();
         let old = self.lookups;
-        for mats in &mut *weights {
+        for (index, mats) in weights.iter_mut().enumerate() {
             let mut card = None;
             let mut need = 0;
+            self.now += 1; // one eviction timestamp for all three projections
             for m in &mut *mats {
                 self.traffic.bytes += m.data.len() as u64;
-                self.now += 1;
                 self.lookups += 1;
                 let key = m.data.as_ptr() as usize;
                 if let Some(&slot) = self.ex.get(&key) {
@@ -48,7 +62,8 @@ impl Dev {
                 card = Some(d);
                 // Don't strand a partial triplet when another card can hold
                 // the entire expert, or when the budget is exhausted.
-                if room(d) >= need && reserve.is_none_or(|left| self.budget_left() >= need + left) {
+                if room(d) >= need && target.is_none_or(|hot| hot[index])
+                    && reserve.is_none_or(|left| self.budget_left() >= need + left) {
                     for m in &mut *mats {
                         if m.gpu.is_some() { continue; }
                         let Some(id) = self.upload_on(d, m.data, m.ty, m.rows, m.cols, m.scale) else { break };
@@ -58,6 +73,13 @@ impl Dev {
                         self.ex.insert(key, self.exs.len());
                         self.exs.push((id, key, self.now, 1.0));
                         m.gpu = Some(id);
+                    }
+                    if mats.iter().any(|m| m.gpu.is_none()) {
+                        // The live allocator can run out before the planned
+                        // budget. Roll back so a CPU fallback cannot hide an
+                        // untracked fragment from the next placement pass.
+                        self.retire_expert(mats.each_ref().map(|m| m.data));
+                        for m in &mut *mats { m.gpu = None; }
                     }
                 }
                 if mats.iter().any(|m| m.gpu.is_none()) { misses += 1; }
@@ -74,11 +96,11 @@ impl Dev {
 
         // A broad prefill touches most of a layer. Stream its excess through
         // reusable slots instead of cycling the entire cache on every chunk.
-        let evict = reserve.is_none() && !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
+        let evict = target.is_none() && reserve.is_none() && !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
         let lfu = evict && std::env::var_os("STRATA_DS_LFU").is_some();
         let mut cpu = (misses as f32 * share).round() as usize;
         let mut next_stage = preferred;
-        for (mats, card) in weights.iter_mut().zip(&mut cards) {
+        for (index, (mats, card)) in weights.iter_mut().zip(&mut cards).enumerate() {
             if mats.iter().all(|m| m.gpu.is_some()) { continue; }
             if cpu > 0 {
                 cpu -= 1;
@@ -117,7 +139,7 @@ impl Dev {
                 self.traffic.swaps += 1;
                 self.ex.remove(&old);
                 self.ex.insert(key, slot);
-                self.exs[slot] = (id, key, self.now, 1.0);
+                self.exs[slot] = (id, key, start + index as u64 + 1, 1.0);
                 m.gpu = Some(id);
             }
         }

@@ -4,6 +4,7 @@ mod index;
 mod kv;
 mod moe;
 mod pages;
+mod placement;
 use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
@@ -149,6 +150,7 @@ pub struct DsModel<'a> {
     // When the routed cache cannot hold a single decode step, give
     // each layer a share and avoid cycling those slots on every token.
     small_cache: Option<usize>,
+    lookup: Option<Arc<Mutex<placement::Lookup>>>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
 }
@@ -158,7 +160,13 @@ fn act(gate: f32, up: f32, limit: f32) -> f32 {
 }
 
 impl<'a> DsModel<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::load(g, false) }
+
+    /// Interactive and served sessions can reuse aggregate routing counts.
+    /// Benchmarks and direct library users start fresh unless opted in.
+    pub(super) fn for_inference(g: &'a Gguf) -> Result<Self> { Self::load(g, true) }
+
+    fn load(g: &'a Gguf, remember: bool) -> Result<Self> {
         let cfg = DsConfig::from_gguf(g)?;
         let mode = crate::cuda::kv_mode();
         let turbo4 = mode == 4;
@@ -232,7 +240,7 @@ impl<'a> DsModel<'a> {
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
-            chunk: None, turbo4, small_cache: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
+            chunk: None, turbo4, small_cache: None, lookup: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
         };
@@ -242,6 +250,7 @@ impl<'a> DsModel<'a> {
         }).collect();
         super::mat::plan_deepseek(&groups);
         let budget = super::mat::budget_left();
+        m.lookup = placement::Lookup::for_model(g, &m.layers, m.cfg.n_expert, budget, remember);
         let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
         if budget < active && super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_LFU").is_none()
             && std::env::var_os("STRATA_DS_LRU").is_none() {
@@ -266,7 +275,7 @@ impl<'a> DsModel<'a> {
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, small_cache: self.small_cache, cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
+            trace: self.trace, small_cache: self.small_cache, lookup: self.lookup.clone(), cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -734,6 +743,7 @@ impl<'a> DsModel<'a> {
             let lg = lg.swap_remove(0);
             let lock = shared.then(|| self.expert_guard.lock().unwrap());
             let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg) };
+            if il + 1 == self.cfg.n_layer { self.place_experts(nt); }
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();

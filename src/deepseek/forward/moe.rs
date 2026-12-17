@@ -27,23 +27,8 @@ impl<'a> DsModel<'a> {
         self.tr("ffn_moe_topk", il as i32, &ids);
         let n = cfg.n_embd;
         let mut out = vec![0f32; n];
-        if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-            use rayon::prelude::*;
-            let mut work = Vec::with_capacity(sel.len() * 3);
-            {
-                let dev = dev::get().map(|d| d.lock().unwrap());
-                for &(e, _) in &sel {
-                    for m in [l.gexps, l.uexps, l.dexps] {
-                        let data = m.expert_host(e, cfg.n_expert).data;
-                        if !dev.as_ref().is_some_and(|gpu| gpu.resident(data)) { work.push(data); }
-                    }
-                }
-            }
-            work.into_par_iter().for_each(|data| { pages::prefetch(data); });
-        }
-        let t1 = std::time::Instant::now();
         let lim = cfg.clamp_exp[il];
-        let (mats, cards, n_miss) = self.dispatch(il, sel.iter().map(|s| s.0), false);
+        let (mats, cards, n_miss, t1) = self.dispatch(il, sel.iter().map(|s| (s.0, 1)), 1);
         let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
         let mut on_cpu = Vec::new();
         let mut cpu_sel = Vec::new();
@@ -110,19 +95,41 @@ impl<'a> DsModel<'a> {
         [l.gsh, l.ush, l.dsh].iter().all(|m| !m.host_only() && m.gpu.map(dev::gpu_of) == Some(d)).then_some(d)
     }
 
-    fn dispatch(&self, il: usize, ids: impl Iterator<Item = usize>, prompt: bool) -> (Vec<[Mat<'a>; 3]>, Vec<Option<usize>>, usize) {
+    fn dispatch(&self, il: usize, routed: impl Iterator<Item = (usize, usize)>, nt: usize)
+        -> (Vec<[Mat<'a>; 3]>, Vec<Option<usize>>, usize, std::time::Instant) {
+        use rayon::prelude::*;
         let l = &self.layers[il];
-        let mut mats = ids.map(|e| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, self.cfg.n_expert))).collect::<Vec<_>>();
+        let prompt = nt > 1;
+        let routed = routed.collect::<Vec<_>>();
+        let mut mats = routed.iter().map(|&(e, _)| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, self.cfg.n_expert))).collect::<Vec<_>>();
+        // Snapshot the hit map once. Never hold the device or placement
+        // lock while the kernel queues reads or while Rayon workers wait.
+        let (resident, cold) = if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+            let work = {
+                let dev = dev::get().map(|d| d.lock().unwrap());
+                mats.iter().flatten().filter(|m| !dev.as_ref().is_some_and(|gpu| gpu.resident(m.data)))
+                    .map(|m| m.data).collect::<Vec<_>>()
+            };
+            work.into_par_iter().map(|data| match pages::prefetch(data) {
+                Some(true) => (1, 0), Some(false) => (0, 1), None => (0, 0),
+            }).reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
+        } else { (0, 0) };
+        let start = std::time::Instant::now();
+        let mut lookup = self.lookup.as_ref().map(|table| table.lock().unwrap());
+        let target = lookup.as_mut().and_then(|table| table.observe(il, nt, &routed));
         let Some(gpu) = dev::get() else {
             let n = mats.len();
-            return (mats, vec![None; n], 0);
+            return (mats, vec![None; n], 0, start);
         };
         let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
         let mut gpu = gpu.lock().unwrap();
+        gpu.traffic.ram_hits += resident;
+        gpu.traffic.cold += cold;
         let card = gpu.preferred(l.gexps.data.as_ptr() as usize, self.card[il]);
-        let reserve = self.small_cache.map(|bytes| bytes / self.cfg.n_layer * (self.cfg.n_layer - il - 1));
-        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve);
-        (mats, cards, missed)
+        let reserve = self.small_cache.filter(|_| target.is_none()).map(|bytes| bytes / self.cfg.n_layer * (self.cfg.n_layer - il - 1));
+        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve, target.as_deref());
+        if let Some(table) = &mut lookup { table.note_slots(il, &routed, &mats); }
+        (mats, cards, missed, start)
     }
 
     // Prefill and decode have different CPU/GPU break-even points. A large
@@ -154,13 +161,7 @@ impl<'a> DsModel<'a> {
         if self.small_cache.is_some() {
             ids.sort_unstable_by_key(|&e| (std::cmp::Reverse(by_e[e].len()), e));
         }
-        if !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-            ids.par_iter().for_each(|&e| {
-                for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, ne); }
-            });
-        }
-        let t1 = std::time::Instant::now();
-        let (mats, cards, n_miss) = self.dispatch(il, ids.iter().copied(), true);
+        let (mats, cards, n_miss, t1) = self.dispatch(il, ids.iter().map(|&e| (e, by_e[e].len())), nt);
         let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
         let mut on_cpu = Vec::new();
         for ((e, m), card) in ids.into_iter().zip(mats).zip(cards) {

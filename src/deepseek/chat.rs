@@ -161,7 +161,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, chunk: Option<usize>) -> anyho
 pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj: Option<&std::path::Path>, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = DsModel::new(g)?;
+    let mut m = DsModel::for_inference(g)?;
     m.chunk = chunk;
     let sources: Vec<_> = images.iter().map(String::as_str).collect();
     let (ids, features) = prompt(m.supports_images(), m.cfg.n_embd, &tok, &with_images(text, images.len()), &sources, mmproj, ctx_limit(g))?;
@@ -176,7 +176,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, chunk: Opti
 pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, images: &[String], mmproj: Option<&std::path::Path>, chunk: Option<usize>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = DsModel::new(g)?;
+    let mut m = DsModel::for_inference(g)?;
     m.chunk = chunk;
     let mut pending = None;
     let tpl = Template::Ds;
@@ -253,7 +253,7 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
     count: usize, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>, mmproj: Option<std::path::PathBuf>) -> anyhow::Result<Vec<Worker<'a>>> {
     use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
     ds_defaults();
-    let mut m = DsModel::new(g)?;
+    let mut m = DsModel::for_inference(g)?;
     m.chunk = chunk;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let ctx = ctx_limit(g);

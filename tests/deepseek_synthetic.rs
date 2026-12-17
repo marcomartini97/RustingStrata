@@ -382,7 +382,7 @@ fn parallel_http(model: &std::path::Path, room: &str) {
     let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--gpu", "--parallel", "2", "--threads", "4", "--no-webui", "--addr"])
         .arg(addr.to_string()).arg("--model").arg(model).arg("--models-dir").arg(model.parent().unwrap())
-        .env("STRATA_NO_UPDATE_CHECK", "1").env("STRATA_WARMUP", "0").env_remove("STRATA_API_KEY")
+        .env("STRATA_DS_LUT_PROFILE", "0").env("STRATA_NO_UPDATE_CHECK", "1").env("STRATA_WARMUP", "0").env_remove("STRATA_API_KEY")
         .env("STRATA_DS_GPU", "1").env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_ROOM_GB", room).spawn().unwrap());
     // Compiling CUDA from a cold NVRTC cache can take more than a minute.
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -858,12 +858,26 @@ fn many_experts(path: &std::path::Path) {
     set("STRATA_DS_GPU", Some("1"));
     let plain = sizes(&g).0;
     let mut expected = Vec::new();
+    let mut decode = Vec::new();
+    // Keep the selected ids identical for the mixed-precision comparison.
+    // A close sixth and seventh logit can otherwise swap when a CPU pass
+    // quantizes its activations. Move the hot set to disjoint experts
+    // partway through and keep using them after the next re-ranking.
+    let routes = path.with_extension("routes");
+    std::fs::create_dir_all(&routes).unwrap();
+    for layer in 0..2 {
+        let ids = (0..35).flat_map(|t| (0..6).map(move |k| {
+            ((t + k * 3) % 8 + 8 * layer + if t < 19 { 0i32 } else { 32 }).to_le_bytes()
+        })).flatten().collect::<Vec<_>>();
+        std::fs::write(routes.join(format!("ffn_moe_topk-{layer}.f32")), ids).unwrap();
+    }
     for (count, devices, share) in [(128, "0", "0"), (16, "0", "0"), (16, "0,0", "0"), (16, "0,0", "0.5")] {
         set("STRATA_DS_DEVICES", Some(devices));
         set("STRATA_DS_CPU_SHARE", Some(share));
         set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
         let mut m = DsModel::new(&g).unwrap();
         if mat::dev_info().is_none() { break; }
+        let ceiling = mat::gpu_bytes() + mat::budget_left();
         m.chunk = Some(128);
         for pass in 0..2 {
             m.reset();
@@ -876,9 +890,32 @@ fn many_experts(path: &std::path::Path) {
             // all experts run on GPUs only reduction order can differ.
             assert!(err < if share == "0" { 1e-4 } else { 0.04 }, "a prompt's in-flight expert matrices were overwritten");
         }
+        // Cross two re-ranking boundaries. A new slot shares the hot
+        // expert table and device weights, but starts with its own KV.
+        let mut slot = m.new_slot();
+        mat::take_ds_traffic();
+        let mut rows = Vec::new();
+        set("STRATA_DS_FORCE_TOPK", Some(routes.to_str().unwrap()));
+        for &token in &input[..35] {
+            rows.push(slot.step(token));
+            let (_, matrices, bytes) = mat::dev_info().unwrap();
+            assert!(bytes <= ceiling, "expert cache exceeded its budget");
+            assert_eq!(matrices % 3, 0, "partially resident expert");
+        }
+        set("STRATA_DS_FORCE_TOPK", None);
+        let traffic = mat::take_ds_traffic();
+        assert!(traffic.hits > 0);
+        if count == 16 { assert!(traffic.swaps > 0, "the stale expert set was never replaced"); }
+        assert_eq!(traffic.hits + traffic.misses, (35 * m.cfg.n_layer * m.cfg.n_used * 3) as u64);
+        if decode.is_empty() { decode = rows.clone(); }
+        let err = rel_l2(&rows, &decode);
+        eprintln!("35 decode steps, budget {count}, devices={devices}, CPU={share}: rel L2 {err:.2e}, retired {} matrices", traffic.swaps);
+        assert!(err < if share == "0" { 1e-4 } else { 0.04 });
+        drop(slot);
         drop(m);
         mat::dev_free();
     }
     mat::dev_free();
+    std::fs::remove_dir_all(routes).unwrap();
     for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_CPU_SHARE"] { set(k, None); }
 }

@@ -43,6 +43,10 @@ pub struct ExpertTraffic {
     pub bytes: u64,
     pub cpu_bytes: u64,
     pub upload_bytes: u64,
+    /// Host requests fully resident at lookup, or missing at least one
+    /// page. Unmeasured requests are in neither counter.
+    pub ram_hits: u64,
+    pub cold: u64,
 }
 
 impl std::ops::AddAssign for ExpertTraffic {
@@ -53,6 +57,8 @@ impl std::ops::AddAssign for ExpertTraffic {
         self.bytes += rhs.bytes;
         self.cpu_bytes += rhs.cpu_bytes;
         self.upload_bytes += rhs.upload_bytes;
+        self.ram_hits += rhs.ram_hits;
+        self.cold += rhs.cold;
     }
 }
 
@@ -155,7 +161,7 @@ pub(crate) mod dev {
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
         deepseek: bool,
-        pub(super) traffic: ExpertTraffic,
+        pub(in crate::deepseek) traffic: ExpertTraffic,
         /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
@@ -675,9 +681,9 @@ pub(crate) mod dev {
             let p = &mut self.parts[d];
             let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
             p.bytes += data.len();
-            p.ts.push(t);
+            let i = take_ts(&mut p.ts, &mut p.free_ts, t);
             crate::weights::cold(data);
-            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+            Some((d as u32) << SHIFT | i as u32)
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             let key = (data.as_ptr() as usize, data.len());
@@ -690,6 +696,25 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// Remove one cache-owned matrix when the caller has excluded
+        /// in-flight users. Keep the two directions of the slot map in sync.
+        fn remove_expert(&mut self, key: usize) -> usize {
+            if self.pinned.contains(&key) { return 0; }
+            let Some(slot) = self.ex.remove(&key) else { return 0 };
+            let (id, ..) = self.exs.swap_remove(slot);
+            if slot < self.exs.len() { self.ex.insert(self.exs[slot].1, slot); }
+            let p = &mut self.parts[gpu_of(id)];
+            let i = (id & ((1 << SHIFT) - 1)) as usize;
+            let bytes = p.ts[i].bytes();
+            p.bytes -= bytes;
+            if self.deepseek {
+                give_ts(&mut p.ts, &mut p.free_ts, i);
+            } else {
+                // Other families may keep tensor ids outside the cache.
+                p.ts[i] = GpuTensor::new(p.ts[i].ty, 0, 0, Buf::new(0, 0, ()));
+            }
+            bytes
+        }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
@@ -698,18 +723,15 @@ pub(crate) mod dev {
             let mut old: Vec<(u64, usize)> = self.exs.iter().filter(|e| gpu_of(e.0) == d && !self.pinned.contains(&e.1)).map(|e| (e.2, e.1)).collect();
             old.sort_unstable();
             let mut freed = 0;
-            for (_, k) in old {
-                if freed >= bytes { break; }
-                let p = self.ex.remove(&k).unwrap();
-                let (i, ..) = self.exs.swap_remove(p);
-                if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
-                // The slot index stays taken: tensor ids are positions in `ts`.
-                let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
-                freed += t.bytes();
-                *t = GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ()));
+            let mut last = None;
+            for (stamp, k) in old {
+                // DeepSeek stamps each expert as a unit. Finish the triplet
+                // even when one matrix would have made enough room for KV.
+                if freed >= bytes && !(self.deepseek && last == Some(stamp)) { break; }
+                freed += self.remove_expert(k);
+                last = Some(stamp);
             }
             let p = &mut self.parts[d];
-            p.bytes -= freed;
             p.budget = p.budget.saturating_sub(freed);
             freed
         }

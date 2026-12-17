@@ -1,0 +1,224 @@
+//! Shared routing history for DeepSeek. The resident dense matrices are
+//! assigned first. Each remaining entry identifies one routed expert of
+//! one layer, including all three projections. Engram is never a candidate.
+mod profile;
+use super::{DsModel, Layer, Mat, pages};
+use super::super::mat::{self, dev};
+use rayon::prelude::*;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Tier {
+    Gpu,
+    Ram,
+    #[default]
+    Disk,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Usage {
+    recent: f32,
+    history: f32,
+    tier: Tier,
+    // Any device matrix in this group needs to be retired together
+    // with its siblings. The device remains authoritative for hits.
+    loaded: bool,
+}
+
+#[derive(Default)]
+struct Changes {
+    retire: Vec<usize>,
+    warm: Vec<usize>,
+    cool: Vec<usize>,
+    bytes: [usize; 2],
+}
+
+pub(super) struct Lookup {
+    entries: Vec<Usage>,
+    per_layer: usize,
+    bytes: Vec<usize>,
+    gpu: usize,
+    ram: usize,
+    steps: usize,
+    ranked: bool,
+    order: Vec<(usize, f32)>,
+    profile: Option<profile::Profile>,
+}
+
+impl Lookup {
+    fn new(bytes: Vec<usize>, per_layer: usize, gpu: usize, ram: usize) -> Self {
+        Self {
+            entries: vec![Usage::default(); bytes.len() * per_layer],
+            per_layer, bytes, gpu, ram, steps: 0, ranked: false, order: vec![], profile: None,
+        }
+    }
+
+    pub(super) fn for_model(g: &crate::gguf::Gguf, layers: &[Layer], n: usize, budget: usize, remember: bool) -> Option<Arc<Mutex<Self>>> {
+        if n == 0 || std::env::var("STRATA_DS_LUT").as_deref() == Ok("0")
+            || ["STRATA_FIXED_EXPERTS", "STRATA_DS_LFU", "STRATA_DS_LRU", "STRATA_DS_NOEVICT"].iter().any(|key| std::env::var_os(key).is_some()) {
+            return None;
+        }
+        let bytes: Vec<_> = layers.iter().map(|l| (l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len()) / n).collect();
+        let size = bytes.iter().sum::<usize>() * n;
+        if budget >= size || (budget == 0 && crate::weights::fits_ram()) { return None; }
+        // This is a soft target for the file cache, never an anonymous
+        // allocation. Leave space for the OS, scratch buffers, KV growth
+        // and a changing set of previously unseen experts.
+        let free = crate::weights::ram_budget().unwrap_or(0) as usize;
+        let ceiling = free.saturating_sub(6 << 30);
+        let ram = if crate::weights::fits_ram() { size } else {
+            std::env::var("STRATA_DS_RAM_MIB").ok().and_then(|v| v.parse::<usize>().ok())
+                .map_or(ceiling / 4 * 3, |m| m.saturating_mul(1 << 20).min(ceiling))
+        }.min(size - budget);
+        crate::say!("DeepSeek expert lookup: {} layers x {n} experts, {} MiB GPU, {} MiB file-backed RAM target, remaining weights on demand",
+            layers.len(), budget >> 20, ram >> 20);
+        let mut table = Self::new(bytes, n, budget, ram);
+        let persist = std::env::var("STRATA_DS_LUT_PROFILE").map_or(remember, |s| s == "1");
+        if persist && let Some(profile) = profile::Profile::for_model(g, &table.bytes, n) {
+            table.attach(profile);
+        }
+        Some(Arc::new(Mutex::new(table)))
+    }
+
+    /// Count all routed tokens, including GPU hits and repeated prompt
+    /// selections. Bound a long prompt's influence on subsequent decode.
+    pub(super) fn observe(&mut self, il: usize, nt: usize, routed: &[(usize, usize)]) -> Option<Vec<bool>> {
+        let start = il * self.per_layer;
+        let weight = 1.0f32.min(32.0 / nt.max(1) as f32);
+        for &(e, count) in routed {
+            let item = &mut self.entries[start + e];
+            item.recent += weight * count as f32;
+            item.history += count as f32;
+        }
+        self.ranked.then(|| routed.iter().map(|&(e, _)| self.entries[start + e].tier == Tier::Gpu).collect())
+    }
+
+    pub(super) fn note_slots(&mut self, il: usize, routed: &[(usize, usize)], mats: &[[Mat; 3]]) {
+        for (&(e, _), group) in routed.iter().zip(mats) {
+            if group.iter().any(|m| !m.host_only()) { self.entries[il * self.per_layer + e].loaded = true; }
+        }
+    }
+
+    fn due(&mut self, nt: usize) -> bool {
+        self.steps += nt;
+        nt > 1 || self.steps >= 16
+    }
+
+    /// Re-rank across all layers, not just within a layer. Prefer the
+    /// current tier at close scores to avoid repeated PCIe transfers.
+    fn rank(&mut self) -> Changes {
+        let mut changes = Changes::default();
+        self.order.clear();
+        for (i, item) in self.entries.iter().enumerate() {
+            if item.history == 0.0 { continue; }
+            let cost = self.bytes[i / self.per_layer].max(1) as f32;
+            let keep = if item.tier == Tier::Gpu { 1.2 } else { 1.0 };
+            self.order.push((i, (item.recent + 0.01 * item.history) * keep / cost));
+        }
+        self.order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut warm = 64 << 20;
+        for &(i, _) in &self.order {
+            let cost = self.bytes[i / self.per_layer];
+            let item = &mut self.entries[i];
+            let target = if cost <= self.gpu - changes.bytes[0] {
+                changes.bytes[0] += cost;
+                Tier::Gpu
+            } else if cost <= self.ram - changes.bytes[1] {
+                changes.bytes[1] += cost;
+                Tier::Ram
+            } else { Tier::Disk };
+            if item.loaded && target != Tier::Gpu {
+                changes.retire.push(i);
+                item.loaded = false;
+            }
+            if target == Tier::Ram && item.tier != Tier::Ram && self.ranked && cost <= warm {
+                changes.warm.push(i);
+                warm -= cost;
+            }
+            if target == Tier::Disk && item.tier != Tier::Disk { changes.cool.push(i); }
+            item.tier = target;
+            item.recent *= 0.75;
+            item.history *= 0.984375;
+        }
+        self.ranked = true;
+        self.steps = 0;
+        changes
+    }
+}
+
+impl DsModel<'_> {
+    /// Called only between batches under the shared slot's expert guard.
+    /// No in-flight batch may still hold one of the retired tensor ids.
+    pub(super) fn place_experts(&self, nt: usize) {
+        let Some(table) = &self.lookup else { return };
+        let mut lookup = table.lock().unwrap();
+        lookup.changed(nt);
+        if !lookup.due(nt) { return; }
+        if let Some(gpu) = dev::get() { lookup.gpu = gpu.lock().unwrap().expert_capacity(); }
+        let changes = lookup.rank();
+        lookup.checkpoint(false);
+        drop(lookup);
+        let n = self.cfg.n_expert;
+        let layers = &self.layers;
+        let group = |i: usize| {
+            let l = &layers[i / n];
+            [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(i % n, n).data)
+        };
+        if !changes.retire.is_empty() && let Some(gpu) = dev::get() {
+            let mut gpu = gpu.lock().unwrap();
+            for &i in &changes.retire { gpu.retire_expert(group(i)); }
+        }
+        if !crate::weights::fits_ram() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+            changes.warm.par_iter().for_each(|&i| {
+                for data in group(i) { pages::prefetch(data); }
+            });
+            changes.cool.par_iter().for_each(|&i| {
+                for data in group(i) { pages::cool(data); }
+            });
+        }
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            eprintln!("DeepSeek placement: GPU target {} MiB, RAM target {} MiB, retired {} experts, warmed {}, cooled {}, resident {} matrices",
+                changes.bytes[0] >> 20, changes.bytes[1] >> 20, changes.retire.len(), changes.warm.len(), changes.cool.len(),
+                mat::dev_info().map_or(0, |info| info.1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequent_groups_move_across_layers_and_tiers() {
+        let mut l = Lookup::new(vec![10, 10], 3, 10, 20);
+        assert!(l.observe(0, 4, &[(0, 3), (2, 1)]).is_none());
+        l.observe(1, 4, &[(1, 4), (0, 2)]);
+        let changes = l.rank();
+        assert_eq!(changes.bytes, [10, 20]);
+        assert_eq!(l.entries[4].tier, Tier::Gpu);
+        assert_eq!(l.entries[0].tier, Tier::Ram);
+        assert_eq!(l.entries[3].tier, Tier::Ram);
+        assert_eq!(l.entries[2].tier, Tier::Disk);
+        l.entries[4].loaded = true;
+        for _ in 0..16 { l.observe(0, 1, &[(2, 1)]); }
+        let changes = l.rank();
+        assert_eq!(changes.retire, [4]);
+        assert_eq!(l.entries[2].tier, Tier::Gpu);
+        assert_eq!(l.entries[4].tier, Tier::Ram);
+        assert_eq!(l.entries[3].tier, Tier::Disk);
+        assert_eq!(changes.cool, [3]);
+        assert_eq!(l.observe(0, 1, &[(2, 1), (0, 1)]), Some(vec![true, false]));
+    }
+
+    #[test]
+    fn whole_groups_fit_mixed_byte_budgets_and_no_device() {
+        let mut l = Lookup::new(vec![11, 5], 2, 10, 11);
+        l.observe(0, 64, &[(0, 64), (1, 2)]);
+        l.observe(1, 64, &[(0, 3), (1, 1)]);
+        assert_eq!(l.rank().bytes, [10, 11]);
+        assert_eq!(l.entries[0].tier, Tier::Ram);
+        l.gpu = 0;
+        assert_eq!(l.rank().bytes, [0, 11]);
+        assert!(l.entries.iter().all(|e| e.tier != Tier::Gpu));
+    }
+}
