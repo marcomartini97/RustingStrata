@@ -162,6 +162,47 @@ impl Lookup {
 }
 
 impl DsModel<'_> {
+    /// Restore the hottest groups before accepting requests. Bound startup
+    /// I/O on multi-GPU servers and leave further promotion demand-driven.
+    pub(super) fn prime_lookup(&self) {
+        let (Some(table), Some(device)) = (&self.lookup, dev::get()) else { return };
+        let mut table = table.lock().unwrap();
+        if !table.ranked || std::env::var_os("STRATA_DS_NOPREFETCH").is_some() { return; }
+        let limit = std::env::var("STRATA_DS_LUT_WARM_MIB").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1024).saturating_mul(1 << 20);
+        let n = table.per_layer;
+        let mut selected = Vec::new();
+        let mut bytes = 0;
+        for &(i, _) in &table.order {
+            if table.entries[i].tier != Tier::Gpu { continue; }
+            let cost = table.bytes[i / n];
+            if cost > limit - bytes { continue; }
+            bytes += cost;
+            let l = &self.layers[i / n];
+            selected.push((i, [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(i % n, n))));
+        }
+        if selected.is_empty() { return; }
+        let t = std::time::Instant::now();
+        if !crate::weights::preloaded() {
+            selected.par_iter().for_each(|(_, group)| {
+                for m in group { pages::prefetch(m.data); }
+            });
+        }
+        let mut gpu = device.lock().unwrap();
+        let (mut count, mut loaded) = (0, 0);
+        for (i, group) in selected {
+            let il = i / n;
+            let key = self.layers[il].gexps.data.as_ptr() as usize;
+            let card = gpu.preferred(key, self.card[il]);
+            if gpu.prime_expert(group, card) {
+                table.entries[i].loaded = true;
+                count += 1;
+                loaded += table.bytes[il];
+            }
+        }
+        crate::say!("DeepSeek routing profile restored {count} experts ({} MiB) to GPU in {:.2}s", loaded >> 20, t.elapsed().as_secs_f32());
+    }
+
     /// Save a short turn before returning to the input loop. A long
     /// generation also checkpoints at regular re-ranking boundaries.
     pub fn save_lookup(&self) {

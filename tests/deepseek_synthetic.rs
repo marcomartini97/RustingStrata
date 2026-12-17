@@ -916,6 +916,36 @@ fn many_experts(path: &std::path::Path) {
         mat::dev_free();
     }
     mat::dev_free();
+    if !expected.is_empty() {
+        // A short request must publish its profile before the worker is
+        // dropped. Reopen with a different GPU budget and fresh handles.
+        let state = path.with_extension("state");
+        set("STRATA_DS_LUT_DIR", Some(state.to_str().unwrap()));
+        set("STRATA_DS_DEVICES", Some("0"));
+        set("STRATA_DS_CPU_SHARE", Some("0"));
+        let budget = |count: usize| format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9);
+        set("STRATA_DS_GPU_EXPERTS", Some(&budget(16)));
+        let mut m = DsModel::for_inference(&g).unwrap();
+        m.prefill(&input[..24]);
+        m.step(input[24]);
+        m.save_lookup();
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
+        drop(m);
+        mat::dev_free();
+        set("STRATA_DS_GPU_EXPERTS", Some(&budget(8)));
+        let mut m = DsModel::for_inference(&g).unwrap();
+        let (_, matrices, bytes) = mat::dev_info().unwrap();
+        assert!(matrices > 0 && matrices % 3 == 0);
+        assert!(bytes <= plain + 8 * 3 * 256 * 272);
+        let before = mat::take_ds_traffic();
+        assert_eq!(before.hits + before.misses, 0, "restoring the LUT is not a router selection");
+        m.chunk = Some(128);
+        assert!(rel_l2(&[m.prefill(&input)], &expected) < 1e-4);
+        assert!(mat::take_ds_traffic().hits > 0, "restored slots should be used by the first prompt");
+        drop(m);
+        mat::dev_free();
+        set("STRATA_DS_LUT_DIR", None);
+    }
     std::fs::remove_dir_all(routes).unwrap();
     for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_CPU_SHARE"] { set(k, None); }
 }

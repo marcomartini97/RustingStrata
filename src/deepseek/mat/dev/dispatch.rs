@@ -22,6 +22,47 @@ impl Dev {
         }
     }
 
+    /// One allocation decision for the whole expert. Only independent
+    /// groups can spill to a less full card.
+    fn ds_fill(&mut self, mats: &mut [Mat; 3], card: Option<usize>, preferred: usize, need: usize, affinity: bool, admit: bool) -> usize {
+        let room = |d: usize| self.parts[d].budget.saturating_sub(self.parts[d].bytes);
+        let d = card.unwrap_or_else(|| {
+            if affinity && room(preferred) >= need { return preferred; }
+            (0..self.parts.len()).filter(|&i| room(i) >= need).max_by_key(|&i| room(i)).unwrap_or(preferred)
+        });
+        if !admit || room(d) < need { return d; }
+        for m in &mut *mats {
+            if m.gpu.is_some() { continue; }
+            let t = Tensor { data: m.data, ty: m.ty, rows: m.rows, cols: m.cols, scale: m.scale };
+            let Some(id) = self.upload_tensor(d, t, true) else { break };
+            let key = m.data.as_ptr() as usize;
+            self.traffic.upload_bytes += m.data.len() as u64;
+            self.parts[d].fills += 1;
+            self.ex.insert(key, self.exs.len());
+            self.exs.push((id, key, self.now, 1.0));
+            m.gpu = Some(id);
+        }
+        if mats.iter().any(|m| m.gpu.is_none()) {
+            // The live allocator can run out before the planned budget.
+            // Roll back before falling back to CPU or streaming.
+            self.retire_expert(mats.each_ref().map(|m| m.data));
+            for m in &mut *mats { m.gpu = None; }
+        }
+        d
+    }
+
+    /// Restore a prior target without fabricating any router lookups.
+    pub(in crate::deepseek) fn prime_expert(&mut self, mut mats: [Mat; 3], preferred: usize) -> bool {
+        if mats.iter().any(|m| self.resident(m.data)) {
+            return mats.iter().all(|m| self.resident(m.data));
+        }
+        self.now += 1;
+        let need = mats.iter().map(|m| m.data.len()).sum();
+        let affinity = std::env::var_os("STRATA_DS_NO_AFFINITY").is_none();
+        self.ds_fill(&mut mats, None, preferred, need, affinity, true);
+        mats.iter().all(|m| !m.host_only())
+    }
+
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
@@ -54,35 +95,9 @@ impl Dev {
                 }
             }
             if need > 0 {
-                let room = |d: usize| self.parts[d].budget.saturating_sub(self.parts[d].bytes);
-                let d = card.unwrap_or_else(|| {
-                    if affinity && room(preferred) >= need { return preferred; }
-                    (0..self.parts.len()).filter(|&i| room(i) >= need).max_by_key(|&i| room(i)).unwrap_or(preferred)
-                });
-                card = Some(d);
-                // Don't strand a partial triplet when another card can hold
-                // the entire expert, or when the budget is exhausted.
-                if room(d) >= need && target.is_none_or(|hot| hot[index])
-                    && reserve.is_none_or(|left| self.budget_left() >= need + left) {
-                    for m in &mut *mats {
-                        if m.gpu.is_some() { continue; }
-                        let t = Tensor { data: m.data, ty: m.ty, rows: m.rows, cols: m.cols, scale: m.scale };
-                        let Some(id) = self.upload_tensor(d, t, true) else { break };
-                        let key = m.data.as_ptr() as usize;
-                        self.traffic.upload_bytes += m.data.len() as u64;
-                        self.parts[d].fills += 1;
-                        self.ex.insert(key, self.exs.len());
-                        self.exs.push((id, key, self.now, 1.0));
-                        m.gpu = Some(id);
-                    }
-                    if mats.iter().any(|m| m.gpu.is_none()) {
-                        // The live allocator can run out before the planned
-                        // budget. Roll back so a CPU fallback cannot hide an
-                        // untracked fragment from the next placement pass.
-                        self.retire_expert(mats.each_ref().map(|m| m.data));
-                        for m in &mut *mats { m.gpu = None; }
-                    }
-                }
+                let admit = target.is_none_or(|hot| hot[index])
+                    && reserve.is_none_or(|left| self.budget_left() >= need + left);
+                card = Some(self.ds_fill(mats, card, preferred, need, affinity, admit));
                 if mats.iter().any(|m| m.gpu.is_none()) { misses += 1; }
             }
             cards.push(card);

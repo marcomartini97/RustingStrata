@@ -606,6 +606,10 @@ in [MODELS.md](MODELS.md).
   Its workers issue separate forwards. Other models in this group answer one request at a time.
   A streamed chat that waits gets its response head after 10 s in the queue, then
   `: keep-alive` every 15 s. A refusal after that head is one `data: {"error": ...}` line.
+- DeepSeek uses one shared row for keys and values. The default is f16 on the GPU and
+  f32 on the CPU. Use `--kv turbo4` to pack the row on both paths. Other KV settings
+  fall back to the default. See [expert placement and saved profiles](MODELS.md#expert-lookup-table)
+  for tuning small GPUs and benchmarking with a fresh or restored table.
 - Greedy. `logit_bias` and `grammar` work. Inkling 2 also samples (`temperature`, `top_k`, `top_p`, `min_p`, `seed`).
   A seed repeats its text only with `STRATA_FIXED_EXPERTS=1`.
 - `/v1/chat/completions` only, no `/v1/messages`. Tool calls are sent at the end.

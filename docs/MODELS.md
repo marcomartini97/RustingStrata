@@ -44,7 +44,8 @@ VRAM variables of these models:
 | `STRATA_DS_GPU` | `1` | `0` runs everything on the CPU |
 
 `STRATA_DS_GPU_FRACTION` defaults to 0.9 for Gemma 4, GLM and Inkling 2, and to 0.95 for DeepSeek and GigaChat 4. On
-a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and GigaChat 4. A pair such as
+a card with less than 8 GB free it is 0.6 for Inkling 2, 0.8 for GigaChat 4 and 0.8 to 0.9 for DeepSeek
+depending on the space left for KV and scratch. A pair such as
 `0.6,0.9` sets both values.
 
 ## GGUF types
@@ -347,9 +348,71 @@ into one forward pass. Start with two slots and measure throughput on your cards
 Dynamic prefill targets 64 MiB for attention indices, with bounds of 16 and 512 tokens
 (`STRATA_CHUNK_MIN` and `STRATA_CHUNK_MAX`). A numeric `--chunk` overrides
 `STRATA_DS_CHUNK`, which in turn overrides automatic sizing.
-Raw keys are retained for the sliding window and active batch. Compressed history still
-grows with context. The runner attends to all available compressed rows and lacks
-the model's sparse indexer and candidate pruning, so long prompts can diverge from reference output.
+The sliding window retains raw rows for the active batch. Compressed history grows with
+context. The sparse indexer selects causal top-k rows, reuses selections across layers and
+prunes candidate blocks where specified by the model.
+
+#### Flash 1214 on a small GPU
+
+The IQ2_XXS release with Q3_K Engram also has seven parts. Keep all seven in the
+same directory and pass only `00001-of-00007`. The loader finds the remaining files,
+including the n-gram shard. For a single GPU, omit `--device` or pass `--device 0`.
+
+```bash
+M=/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf
+./run-deepseek-1214.sh "$M" --kv turbo4 --ctx 4096 --parallel 2
+```
+
+`--kv turbo4` packs the shared MLA key/value row in groups of 128 values with one
+scale per group. The 512-wide row uses 264 bytes plus separate attention metadata.
+The CUDA and HIP paths unpack the selected rows on the device. Check the
+`DeepSeek KV` startup line to verify the format. Quantization can change generation.
+
+#### Expert lookup table
+
+Each token visits every layer but selects only a few routed experts per layer.
+The table counts those selections across all slots, including prefill and cache hits.
+It ranks whole gate, up and down groups by recent and longer-term usage per byte
+after a prompt chunk and every 16 decode steps. Dense weights get GPU space first.
+The highest-ranked groups move to VRAM on their next use. When a saved profile
+exists, startup loads up to 1 GiB of these groups immediately. Linux file-cache hints
+favor the next tier in RAM. The OS can reclaim these pages under pressure.
+Other experts and scattered Engram rows are read on demand from the mapped GGUF.
+
+Chat, generation and serving save a per-model file named `deepseek-lookup-*.bin` in
+`$XDG_STATE_HOME/rusting_strata` (normally `~/.local/state/rusting_strata`, or
+`%LOCALAPPDATA%\rusting_strata` on Windows). The startup log prints its location.
+The file contains aggregate scores and target tiers. It excludes text, tokens,
+KV rows and device pointers. Short turns save on completion and long generations
+checkpoint periodically. A restart adapts placement to the current GPU and RAM
+budgets. An invalid profile starts fresh.
+
+| Setting | Effect |
+|---|---|
+| `STRATA_DS_LUT_DIR=/path` | Store the per-model files in this directory. |
+| `STRATA_DS_LUT_WARM_MIB=N` | Limit the initial GPU uploads from a restored profile. Set zero for demand-only uploads. |
+| `STRATA_DS_LUT_PROFILE=0` | Learn in memory only. |
+| `STRATA_DS_LUT_PROFILE=1` | Enable persistence for a benchmark too. By default benchmarks start fresh and do not update a serving profile. |
+| `STRATA_DS_RAM_MIB=N` | Soft file-backed expert target, bounded by the RAM budget. Zero disables tier-specific RAM hints. |
+| `STRATA_DS_LUT=0` | Disable the table. Explicit fixed-expert, LRU, LFU or no-eviction policies also bypass it. |
+
+With one small GPU, at least 16 CPU threads and AVX-512 VNNI, the fused path
+computes VRAM misses on the CPU when the model exceeds RAM and the GPU cache is
+smaller than one decode step. Other configurations adapt the split to timings.
+`STRATA_DS_CPU_SHARE` sets the CPU fraction of misses explicitly.
+
+Use the same prompt, thread count, devices and KV format for comparisons.
+Measure repeated runs separately from first-use performance.
+
+```bash
+rustingstrata bench --gpu --model "$M" --kv turbo4 --ctx 4096 --pp 128,512 \
+    --tg 96 --reps 1 --threads 16 --prompt-file README.md --json-out deepseek.json
+```
+
+In the JSON, `results[].decode_traffic` counts GPU hits, fully resident host matrices,
+partly or fully cold matrices and unmeasured misses across all repetitions. A cold
+matrix can lack just one page. On Linux, `process_disk_bytes_per_token` measures
+actual process reads, including readahead and n-gram lookups.
 
 ### Flash 1017
 

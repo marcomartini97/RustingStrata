@@ -8,12 +8,12 @@ add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
 
 ```bash
 M=/models/DeepSeek-V4.1-Flash-1214.gguf  # for a split GGUF use the first shard
-rustingstrata serve --model "$M" --gpu --device 0,1 --addr 127.0.0.1:18236
+rustingstrata serve --model "$M" --gpu --device 0,1 --kv turbo4 --parallel 2 --addr 127.0.0.1:18236
 ```
 
 ```bash
 # quick speed check with the per-token profile
-STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --pp 512,4096 --tg 128 --reps 3
+STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --kv turbo4 --ctx 8192 --pp 512,4096 --tg 128 --reps 3
 ```
 
 What the model supports is in [MODELS.md](MODELS.md). All flags are in [USAGE.md](USAGE.md).
@@ -29,7 +29,7 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 | `--device 0,1` (`STRATA_DS_DEVICES`) | every CUDA device | The GPUs to use. |
 | `--threads N` | one per physical core | CPU threads for host work, including a share of the experts that miss VRAM. |
 | `--ctx N` (`STRATA_DS_CTX`) | the trained context | Prompt plus reply limit in tokens. |
-| `STRATA_DS_GPU_FRACTION` | `0.95`, or `0.8` on a card with less than 8 GB free | Share of free VRAM for the weight budget. |
+| `STRATA_DS_GPU_FRACTION` | `0.95`, or `0.8` to `0.9` on a card with less than 8 GB free | Share of free VRAM for the weight budget. |
 | `STRATA_DS_GPU_EXPERTS` | unset | The weight budget in GB, split between the GPUs in proportion to their free VRAM. |
 | `STRATA_DS_ROOM_GB` | automatic whole-layer split | GB of plain weights a GPU takes before the layers move on to the next GPU. |
 | `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
@@ -38,7 +38,9 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 - Start with automatic placement. DeepSeek divides whole layers in proportion to the weight budgets.
   Once the plain weights are loaded, it divides the routed layers by remaining cache space and prefers
   the card holding each layer's shared expert. An expert can spill to another card if its preferred card fills.
-- The 1214 Engram table stays in host memory. Include it when sizing RAM. Once the model fits in RAM
+- The 1214 Engram table stays in the mapped GGUF. Separate n-gram shards can stay on SSD.
+  The [expert lookup table](MODELS.md#expert-lookup-table) ranks routed experts across all layers.
+  Each server slot shares this history and has its own KV rows. Once the model fits in RAM
   and preload has queued its reads, DeepSeek skips per-expert readahead. Leave preload on automatic
   for a machine that also runs other workloads.
 - `STRATA_DS_CHUNK`: a larger chunk gives each routed expert more tokens per weight read. With 384 experts and 6 used,

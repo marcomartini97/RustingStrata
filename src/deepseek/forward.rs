@@ -253,12 +253,25 @@ impl<'a> DsModel<'a> {
         super::mat::plan_deepseek(&groups);
         let budget = super::mat::budget_left();
         m.lookup = placement::Lookup::for_model(g, &m.layers, m.cfg.n_expert, budget, remember);
+        m.prime_lookup();
         let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
         if budget < active && super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_LFU").is_none()
             && std::env::var_os("STRATA_DS_LRU").is_none() {
             m.small_cache = Some(budget);
             for share in &m.cpu_share { share.set(0.8); }
             crate::say!("DeepSeek routed experts: {} MiB cache for {} MiB per step, reserving slots across layers", budget >> 20, active >> 20);
+            // With a fast host and one undersized card, streaming a cold
+            // expert over PCIe competes with the CPU for the same pages.
+            // Leave VRAM hits and shared experts on that card. Keep the
+            // adaptive split on multiple cards and slower host paths.
+            #[cfg(target_arch = "x86_64")]
+            if m.fixed_share.is_none() && !crate::weights::fits_ram()
+                && m.layers.iter().all(|l| l.banks.is_some())
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+                && rayon::current_num_threads() >= 16 && super::mat::device_ids().len() == 1 {
+                m.fixed_share = Some(1.0);
+                crate::say!("DeepSeek routed experts: using the fused CPU kernels for VRAM misses (STRATA_DS_CPU_SHARE to override)");
+            }
         }
         if turbo4 {
             crate::say!("DeepSeek KV: turbo4, {} bytes per shared key/value row", m.kv_row_bytes());

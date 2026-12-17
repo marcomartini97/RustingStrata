@@ -244,6 +244,27 @@ pub(crate) mod dev {
     /// Free VRAM GPU 0 keeps after the plain weights for the decode state, the KV growth and the prefill scratch.
     /// Those buffers are allocated outside the weight budget, so the reserve is checked against live free VRAM.
     const STATE_RESERVE: usize = 768 << 20;
+    fn weight_budget(free: usize, deepseek: bool, fractions: Option<&str>) -> usize {
+        let usable = free.saturating_sub(56 << 20);
+        let fraction = |f: f64| (usable as f64 * f) as usize;
+        if let Some(v) = fractions { return fraction(gpu_fraction(v, free)); }
+        if !deepseek { return fraction(0.8); }
+        if free >= 8 << 30 { return fraction(0.95); }
+        // The small-card dense model leaves little room for routed weights
+        // at 80%. Use up to 90% when there is still scratch and KV space.
+        fraction(0.9).min(free.saturating_sub(STATE_RESERVE)).max(fraction(0.8))
+    }
+
+    #[test]
+    fn small_deepseek_card_preserves_scratch_and_explicit_fraction() {
+        let free = 7200 << 20;
+        let small = weight_budget(free, true, None);
+        assert!(small > weight_budget(free, false, None) + (640 << 20));
+        assert!(free - small >= STATE_RESERVE);
+        assert_eq!(weight_budget(free, true, Some("0.8,0.95")), weight_budget(free, false, None));
+        assert_eq!(weight_budget(16 << 30, true, None), weight_budget(16 << 30, true, Some("0.95")));
+        assert_eq!(weight_budget(12, true, None), 0);
+    }
     /// Whether `len` more plain-weight bytes fit GPU 0's budget and still leave `STATE_RESERVE` free there.
     fn plain_first_fits(bytes: usize, len: usize, budget: usize, free: usize) -> bool {
         bytes.saturating_add(len) <= budget && free >= len.saturating_add(STATE_RESERVE)
@@ -540,8 +561,7 @@ pub(crate) mod dev {
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
         let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS").ok().and_then(|v| v.parse().ok());
-        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_else(|_| if layer_bytes.is_some() { "0.8,0.95".into() } else { String::new() });
-        let frac = |free: usize| gpu_fraction(&fracs, free);
+        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").ok();
         let mut bes = vec![];
         for &d in &ids {
             match crate::backend::open(kind.as_deref(), d) {
@@ -559,7 +579,7 @@ pub(crate) mod dev {
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
             let budget = match gb {
                 Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
-                None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
+                None => weight_budget(f, layer_bytes.is_some(), fracs.as_deref()),
             };
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
             // The architecture's reserve (K/V, state, prompt scratch) stays free on top of it.
