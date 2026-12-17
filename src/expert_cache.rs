@@ -158,6 +158,8 @@ pub struct ExpertCache {
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
+    /// When the profile was last written (`checkpoint`).
+    saved: std::time::Instant,
     pub swaps: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
@@ -346,7 +348,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped,
             arena_end: None };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -779,7 +781,17 @@ impl ExpertCache {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
+        self.swap(m, gpu, max_swaps)?;
+        self.checkpoint();
+        Ok(())
+    }
+
+    /// Save the profile once a minute of use, so a server that is stopped without `save_profile` (killed, or
+    /// between short turns) keeps what it learned, as DeepSeek's routing LUT does.
+    fn checkpoint(&mut self) {
+        if !self.recorded || self.saved.elapsed() < std::time::Duration::from_secs(60) { return; }
+        self.saved = std::time::Instant::now();
+        if let Err(e) = self.save_profile() { crate::say!("cannot save the expert profile: {e:#}"); }
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
@@ -831,7 +843,10 @@ impl ExpertCache {
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
         let all = profile_update(&existing, self.n_expert, &self.long, &moe);
-        std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        // Through a new file: a run stopped mid-write leaves the old profile, not a torn one.
+        let tmp = profile.with_extension("tmp");
+        std::fs::write(&tmp, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        std::fs::rename(&tmp, profile)?;
         Ok(())
     }
 }
@@ -1114,7 +1129,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena_end: None };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: false, arena_end: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1148,7 +1163,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena_end: None,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: true, evict: None, arena_end: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

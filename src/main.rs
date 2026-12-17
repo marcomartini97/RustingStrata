@@ -3131,6 +3131,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.runner(&m, &model)?;
+            // STRATA_BENCH_SETTLE=SECS: let the n-gram table's RAM tier fill first, as a server does while it idles.
+            if let Some(secs) = std::env::var("STRATA_BENCH_SETTLE").ok().and_then(|v| v.parse::<u64>().ok()) && let Some(c) = m.ngram_cache() {
+                let t = Instant::now();
+                c.settle(Duration::from_secs(secs));
+                say!("n-gram RAM tier: {} MiB after {:.1} s", c.stats().0 >> 20, t.elapsed().as_secs_f64());
+            }
             let mut results = Vec::with_capacity(pp.len());
             for n in pp {
                 let ids = prose(&tok, n)?;
@@ -3158,6 +3164,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
                 if let Some(bytes) = read.filter(|&b| b > 0 && count > 0) {
                     say!("decode I/O: {:.1} MiB/token from disk", bytes as f64 / count as f64 / 1048576.0);
+                }
+                if let Some(c) = m.ngram_cache() {
+                    let (held, ram, map) = c.stats();
+                    say!("n-gram RAM tier: {} MiB, {:.1}% of row reads so far from RAM", held >> 20, 100.0 * ram as f64 / (ram + map).max(1) as f64);
                 }
                 // R3: the attained expert-read bandwidth (bytes per token x tokens per second), against the ~900 GB/s
                 // of the V100, for the prefetch decision the window records.

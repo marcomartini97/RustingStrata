@@ -1988,6 +1988,8 @@ impl<'a> GpuModel<'a> {
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        // The n-gram table's RAM tier starts reading while the model idles.
+        let _ = m.ngram_cache();
         // While idle, the host expert cache reads the profile's hottest experts outside VRAM.
         if let (Some(host), Some(cache), Some(_)) = (m.host_cache(), cache.as_ref(), worker.as_ref()) {
             let order = cache.host_warm_order().into_iter().filter(|&(il, _)| crate::cpu_moe::fused_experts_supported(m, il));

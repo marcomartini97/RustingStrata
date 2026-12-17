@@ -61,6 +61,8 @@ pub struct Model<'a> {
     rope_inv_freq: Vec<f64>,
     /// Host copies of the routed experts the fused CPU kernels read, when the model exceeds RAM (`host_cache`).
     host: std::sync::OnceLock<Option<crate::host_cache::HostCache>>,
+    /// RAM tier of a file-backed PLE n-gram table (`ngram_cache`).
+    ngram: std::sync::OnceLock<Option<crate::ngram_cache::NgramCache>>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -93,6 +95,24 @@ impl Model<'_> {
                 .flat_map(|il| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| self.w.layer(il, s).map_or(0, |t| t.data.len() / n)))
                 .filter(|&len| len > 0).flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
             crate::host_cache::HostCache::for_model(self.w.g, &lens, "MoE")
+        }).as_ref()
+    }
+
+    /// The RAM tier of the PLE n-gram table (`ngram_cache::NgramCache`), made on first use: when the model has a
+    /// file-backed table. Its LUT is saved beside the expert profiles.
+    pub fn ngram_cache(&self) -> Option<&crate::ngram_cache::NgramCache> {
+        self.ngram.get_or_init(|| {
+            self.ple.as_ref()?;
+            let name = "per_layer_token_embd.weight";
+            let t = self.w.get(name).ok()?;
+            let (path, at) = [Some(self.w.g), self.w.aux_g].into_iter().flatten()
+                .find_map(|g| g.tensors.get(name).map(|i| g.file_of(i)).filter(|(p, at)| {
+                    // The mapped bytes must be this file's: a table read into memory (`--arena`) needs no tier.
+                    std::fs::metadata(p).is_ok_and(|m| m.len() >= at + t.data.len() as u64)
+                }))?;
+            if self.w.g.anon_spans().iter().any(|&(a, n)| { let b = t.data.as_ptr() as usize; b < a + n && a < b + t.data.len() }) { return None; }
+            let lut = crate::expert_cache::cache_dir().join(format!("ngram-{}-{}x{}.f32", self.cfg.arch, t.rows, t.cols));
+            crate::ngram_cache::NgramCache::new(t.data, path, at, Some(lut))
         }).as_ref()
     }
 
@@ -741,7 +761,7 @@ impl<'a> Model<'a> {
             cpu_moe::packed::Cache::load(&w, cfg.n_layer)
         } else { Default::default() };
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
-            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq, host: Default::default() };
+            #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq, host: Default::default(), ngram: Default::default() };
         m.apply_lora_inner(loras, gpu_rt_lora && m.cfg.hadamard.is_none())?;
         Ok(m)
     }
@@ -1158,8 +1178,10 @@ impl<'a> Model<'a> {
         if self.ple.as_ref().is_some_and(|p| p.direct.is_none()) && rows.len() > 1 {
             let t = self.w.get("per_layer_token_embd.weight").unwrap();
             let rb = t.row_bytes();
+            let tier = self.ngram_cache().map(|c| c.rows());
             for &r in rows {
-                if let Some(b) = t.data.get(r as usize * rb..(r as usize + 1) * rb) { crate::weights::will_need(b.as_ptr() as usize, rb); }
+                if let Some(b) = t.data.get(r as usize * rb..(r as usize + 1) * rb)
+                    && !tier.as_ref().is_some_and(|c| c.has(b.as_ptr() as usize)) { crate::weights::will_need(b.as_ptr() as usize, rb); }
             }
         }
         let mut emb = vec![0f32; self.cfg.n_embd];
@@ -1184,9 +1206,16 @@ impl<'a> Model<'a> {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        // Rows in the RAM tier first (`ngram_cache`), the rest from the drive.
+        let tier = self.ngram_cache().map(|c| c.rows());
+        let rb = table.row_bytes();
         let mut buf = Vec::new();
         for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+            let at = table.data.as_ptr() as usize + *r as usize * rb;
+            if let Some(b) = tier.as_ref().filter(|_| (*r as usize + 1) * rb <= table.data.len()).and_then(|c| c.get(at, rb)) {
+                table.row_of(b, e);
+                continue;
+            }
             match direct.map(|f| f.read(*r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
                 Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }

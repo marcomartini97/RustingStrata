@@ -186,8 +186,11 @@ impl std::ops::Deref for HostCache {
     fn deref(&self) -> &Cache { &self.cache }
 }
 
-/// Bytes of all live caches.
+/// Bytes of all live caches (`live`).
 static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes of all live host expert caches, which other RAM users leave to them (`ngram_cache`).
+pub(crate) fn live() -> usize { LIVE.load(Relaxed) }
 
 impl Drop for HostCache {
     fn drop(&mut self) {

@@ -718,6 +718,7 @@ impl GpuModel<'_> {
         // The host expert cache warms nothing while a prompt reads experts.
         let m = self.m;
         let _busy = m.host_cache().map(|h| h.busy());
+        let _ngram = m.ngram_cache().map(|c| c.busy());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {

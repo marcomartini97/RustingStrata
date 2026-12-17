@@ -743,6 +743,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HOST_CACHE_MIB` | Size of the host expert cache. Defaults to available RAM less `STRATA_HOST_RESERVE_MIB` (6144), and none below 1 GiB. |
 | `STRATA_READ_THREADS` | Threads reading the host expert cache's misses (16). A second drive may want 24 to 32. |
 | `STRATA_HOST_VERIFY=1` | Checks every host expert cache copy against the file (testing). |
+| `STRATA_NGRAM_CACHE=0` | Turns off the RAM tier of a file-backed n-gram table (Qwen4's `per_layer_token_embd`). While nothing runs, it reads the 128 KiB chunks a saved frequency LUT ranks highest (`ngram-*.f32` beside the expert profiles), as many as fit above the reserve, and stops when its reads push other memory to swap. It takes the lowest priority of anything in memory. On a 64 GB desktop with the table cold, Qwen4-35B-A3B prefilled 32k tokens 29% faster and 131k tokens 23% faster. |
+| `STRATA_NGRAM_RESERVE_MIB` | RAM the n-gram tier leaves to everything else (14336). 6 GiB left the kernel reclaiming during decode. |
+| `STRATA_NGRAM_TIER=anon` | Copies the n-gram chunks into memory of their own instead of the kernel's file cache: more rows from RAM (89% against an estimated 80%), but with zram and a high swappiness the kernel then compresses other memory, the model's own copy included, and decode lost up to 9%. `STRATA_NGRAM_CACHE_MIB` caps it. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
