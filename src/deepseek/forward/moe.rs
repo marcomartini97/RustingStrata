@@ -279,7 +279,9 @@ impl<'a> DsModel<'a> {
                 cpu_pending.push(copies.as_ref().map_or([None; 3], |c| c.pending[i]));
             }
         }
+        let tw = std::time::Instant::now();
         if let Some(c) = &copies && (l.banks.is_none() || on_gpu.values().flatten().any(|x| x.1.iter().any(|m| m.host_only()))) { c.wait(); }
+        prof(12, tw);
         if let Some(device) = shared {
             on_gpu.entry(device).or_default().push((ne, [l.gsh, l.ush, l.dsh]));
             by_e[ne] = (0..nt).map(|t| (t, k - 1, 1.0)).collect();
@@ -321,6 +323,10 @@ impl<'a> DsModel<'a> {
         };
         let ((a, gsum, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu(), cpu()) } else { rayon::join(gpu, cpu) };
         if n_miss > 0 { self.balance(true, tg, tc); }
+        PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[13].fetch_add((tc * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[14].fetch_add(on_cpu.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[15].fetch_add(on_gpu.values().flatten().filter(|x| x.1.iter().any(|m| m.gpu == Some(dev::STAGED))).count() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut out = gsum.unwrap_or_else(|| vec![0f32; nt * n]);
         if !a.is_empty() || !b.is_empty() {
             // Sum host contributions in the router's order, independent of

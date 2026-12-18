@@ -731,6 +731,7 @@ impl<'a> DsModel<'a> {
         // Window and compressed layers use two distinct RoPE parameter sets.
         let mut angles = [None, None];
         let mut scratch = vec![0.0; 4 * n];
+        let dump = nt == 1 && (self.trace || std::env::var_os("STRATA_DS_DUMP").is_some());
         let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
         for il in 0..self.cfg.n_layer {
             let eps = self.cfg.eps;
@@ -751,9 +752,8 @@ impl<'a> DsModel<'a> {
             }
             if nt == 1 { self.tr("layer_inp", il as i32, &xs[0]); }
             let th = std::time::Instant::now();
-            let curs: Vec<Vec<f32>> = xs.iter().zip(&pre).map(|(x, p)| collapse(x, p)).collect();
-            if nt == 1 { self.tr("hc_attn_pre", il as i32, &curs[0]); }
-            let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].attn_norm, eps)).collect();
+            if dump { self.tr("hc_attn_pre", il as i32, &collapse(&xs[0], &pre[0])); }
+            let nrms = pre_norm(&xs, &pre, &self.layers[il].attn_norm, eps);
             if nt == 1 { self.tr("attn_norm", il as i32, &nrms[0]); }
             let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
             prof(5, th);
@@ -764,14 +764,11 @@ impl<'a> DsModel<'a> {
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
-            for ((x, at), a) in xs.iter_mut().zip(att.chunks_exact(n)).zip(&a) {
-                hc_post(at, x, a, &mut scratch);
-                std::mem::swap(x, &mut scratch);
-            }
+            post_all(&mut xs, &att, &a, &mut scratch);
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
-            let curs: Vec<Vec<f32>> = xs.iter().zip(&a).map(|(x, a)| collapse(x, &a.pre)).collect();
-            if nt == 1 { self.tr("hc_ffn_pre", il as i32, &curs[0]); }
-            let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].ffn_norm, eps)).collect();
+            let pres = a.iter().map(|a| a.pre).collect::<Vec<_>>();
+            if dump { self.tr("hc_ffn_pre", il as i32, &collapse(&xs[0], &pres[0])); }
+            let nrms = pre_norm(&xs, &pres, &self.layers[il].ffn_norm, eps);
             if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
             // The router reads the normed row with the hyper-connection mix: one round trip.
             let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
@@ -783,11 +780,8 @@ impl<'a> DsModel<'a> {
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
-            for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
-                hc_post(ff, x, f, &mut scratch);
-                std::mem::swap(x, &mut scratch);
-                *p = f.pre;
-            }
+            post_all(&mut xs, &ff, &f, &mut scratch);
+            for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
             prof(5, th);
             if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
         }
@@ -810,7 +804,8 @@ impl<'a> DsModel<'a> {
                 d.lock().unwrap().profile_parts(if self.gkv.is_empty() { &[] } else { &self.card });
             }
             if nt == 1 && p0 % 16 == 15 && std::env::var_os("STRATA_KPROF").is_some() { crate::cuda::kprof_flush(); }
-            eprintln!("detail ms: mix-gpu {:.1} attn-gpu {:.1} attn-host {:.1} experts-gpu {:.1}", g(8), g(9), g(10), g(11));
+            eprintln!("detail ms: mix-gpu {:.1} attn-gpu {:.1} attn-host {:.1} experts-gpu {:.1} experts-cpu {:.1} copies-wait {:.1}; experts on cpu {} staged {}",
+                g(8), g(9), g(10), g(11), g(13), g(12), PROF[14].swap(0, Relaxed), PROF[15].swap(0, Relaxed));
             if let Some(h) = &self.host {
                 let (read, copied) = h.traffic();
                 eprintln!("host cache: {} MiB read, {} MiB copied from the page cache in total", read >> 20, copied >> 20);
@@ -823,6 +818,41 @@ impl<'a> DsModel<'a> {
         logits
     }
 
+}
+
+/// Prompts spread the per-token hyper-connection work over the Rayon pool; each row is computed alone, so the bits
+/// match the serial loop.
+const HC_PAR: usize = 32;
+
+/// Each token's collapse of its streams `xs` by its weights `pre`, RMS-normed by `w` with `eps`: the normed rows.
+fn pre_norm(xs: &[Vec<f32>], pre: &[[f32; 4]], w: &[f32], eps: f32) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    let one = |(x, p): (&Vec<f32>, &[f32; 4])| {
+        let mut c = vec![0f32; w.len()];
+        hc_collapse(x, p, &mut c);
+        let mut o = vec![0f32; c.len()];
+        rms_norm_w(&c, w, eps, &mut o);
+        o
+    };
+    if xs.len() >= HC_PAR { xs.par_iter().zip(pre).map(one).collect() } else { xs.iter().zip(pre).map(one).collect() }
+}
+
+/// Replace each token's streams in `xs` by hc_post of its sublayer output row of `out` with its `hc`.
+fn post_all(xs: &mut [Vec<f32>], out: &[f32], hc: &[Hc], scratch: &mut Vec<f32>) {
+    use rayon::prelude::*;
+    let n = scratch.len() / 4;
+    if xs.len() >= HC_PAR {
+        xs.par_iter_mut().zip(out.par_chunks_exact(n)).zip(hc).for_each(|((x, o), h)| {
+            let mut next = vec![0f32; x.len()];
+            hc_post(o, x, h, &mut next);
+            *x = next;
+        });
+    } else {
+        for ((x, o), h) in xs.iter_mut().zip(out.chunks_exact(n)).zip(hc) {
+            hc_post(o, x, h, scratch);
+            std::mem::swap(x, scratch);
+        }
+    }
 }
 
 /// Each matrix of `ms` on every row of `xs`: [matrix][token][rows]. One token is one `matvec_many` (one GPU round
@@ -849,8 +879,9 @@ fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micr
 
 /// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head;
 /// then GPU calls of the hyper-connection mixes, of the attention chain, the attention's host work before it, and
-/// the routed experts' GPU side.
-static PROF: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// the routed experts' GPU side, the prompt's wait for host cache copies, the routed experts' host side, and the
+/// counts of host and staged routed experts.
+static PROF: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 #[test]
 fn split_compressed_sources() {
@@ -914,5 +945,33 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
             DsModel::engram_rows(&en, tab, &tokens, 0, pos, &mut out, parallel);
             assert_eq!(out, expected);
         }
+    }
+}
+
+#[test]
+fn parallel_hyper_connections_keep_serial_bits() {
+    let n = 64;
+    for nt in [1, HC_PAR - 1, HC_PAR + 7] {
+        let xs: Vec<Vec<f32>> = (0..nt).map(|t| (0..4 * n).map(|j| ((t * 31 + j * 17) % 101) as f32 * 0.02 - 1.0).collect()).collect();
+        let pre: Vec<[f32; 4]> = (0..nt).map(|t| [0.1 + t as f32 * 0.01, -0.3, 0.7, 0.2]).collect();
+        let w: Vec<f32> = (0..n).map(|j| 0.5 + j as f32 * 0.01).collect();
+        let got = pre_norm(&xs, &pre, &w, 1e-6);
+        for ((x, p), g) in xs.iter().zip(&pre).zip(&got) {
+            let (mut c, mut o) = (vec![0f32; n], vec![0f32; n]);
+            hc_collapse(x, p, &mut c);
+            rms_norm_w(&c, &w, 1e-6, &mut o);
+            assert_eq!(&o, g);
+        }
+        let hc: Vec<Hc> = (0..nt).map(|t| Hc { pre: [0.0; 4], post: [0.3, -0.1, 0.5, t as f32 * 0.01], comb: std::array::from_fn(|i| i as f32 * 0.05 - 0.4) }).collect();
+        let out: Vec<f32> = (0..nt * n).map(|i| (i % 13) as f32 * 0.1).collect();
+        let mut want = xs.clone();
+        let mut scratch = vec![0f32; 4 * n];
+        for ((x, o), h) in want.iter_mut().zip(out.chunks_exact(n)).zip(&hc) {
+            hc_post(o, x, h, &mut scratch);
+            std::mem::swap(x, &mut scratch);
+        }
+        let mut got = xs.clone();
+        post_all(&mut got, &out, &hc, &mut scratch);
+        assert_eq!(got, want, "{nt} tokens");
     }
 }
