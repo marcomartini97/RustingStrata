@@ -159,39 +159,74 @@ impl<'a> DsModel<'a> {
             return (mats, vec![None; n], 0, start, pins);
         };
         let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
+        // Host copies of every VRAM miss first: a matrix the placement uploads then comes from RAM (the cache's
+        // parallel reads) instead of page faults on the mapped file, one at a time under the device lock.
+        let early = host.map(|_| {
+            let g = gpu.lock().unwrap();
+            mats.iter().map(|ms| ms.each_ref().map(|m| !g.resident(m.data))).collect::<Vec<[bool; 3]>>()
+        });
+        let early = early.and_then(|miss| self.fetch_copies(&mats, &keep, |i, j| miss[i][j]));
+        let src_of = early.as_ref().map(|(at, local, _)| at.iter().zip(local)
+            .map(|(&(i, j), &c)| (mats[i][j].data.as_ptr() as usize, c)).collect::<std::collections::HashMap<_, _>>());
+        let src = |key: usize| -> Option<&[u8]> {
+            let (d, p) = *src_of.as_ref()?.get(&key)?;
+            if let Some(p) = p { crate::host_cache::wait(p); }
+            Some(d)
+        };
         let mut gpu = gpu.lock().unwrap();
         gpu.traffic.ram_hits += resident;
         gpu.traffic.cold += cold;
         let card = gpu.preferred(l.gexps.data.as_ptr() as usize, self.card[il]);
         let reserve = self.small_cache.filter(|_| target.is_none()).map(|bytes| bytes / self.cfg.n_layer * (self.cfg.n_layer - il - 1));
-        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve, target.as_deref());
+        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve, target.as_deref(), &src);
         if let Some(table) = &mut lookup { table.note_slots(il, &routed, &mats); }
         drop((gpu, lookup));
-        let pins = self.host_copies(&mut mats, &keep);
-        (mats, cards, missed, start, pins)
+        let Some((at, local, pins)) = early else {
+            let pins = self.host_copies(&mut mats, &keep);
+            return (mats, cards, missed, start, pins);
+        };
+        // The host side reads the copies; a matrix with a VRAM slot gives its copy up first.
+        let mut pending = vec![[None; 3]; mats.len()];
+        for (&(i, j), (d, p)) in at.iter().zip(local) {
+            if mats[i][j].host_only() {
+                mats[i][j].data = d;
+                pending[i][j] = p;
+            }
+        }
+        if let Some(h) = host {
+            h.demote(mats.iter().flatten().filter(|m| !m.host_only()).map(|m| m.data.as_ptr() as usize));
+        }
+        (mats, cards, missed, start, Some(Copies { pins, pending }))
     }
 
-    /// Point the host-side matrices of `mats` at host cache copies.
-    /// `keep[i]`: whether expert `i` of `mats` should stay cached as recently used.
-    fn host_copies<'s>(&'s self, mats: &mut [[Mat<'s>; 3]], keep: &[bool]) -> Option<Copies<'s>> {
+    /// Host cache copies of the matrices `want(i, j)` picks (expert `i` of `mats`, projection `j`), gates and ups
+    /// before downs: their positions, the copies, and the pins that keep them. Counts the cache's hits and misses.
+    fn fetch_copies<'s>(&'s self, mats: &[[Mat<'s>; 3]], keep: &[bool], want: impl Fn(usize, usize) -> bool)
+        -> Option<(Vec<(usize, usize)>, Vec<crate::host_cache::Copy<'s>>, crate::host_cache::Pins<'s>)> {
         use std::sync::atomic::Ordering::Relaxed;
         let host = self.host.as_deref()?;
-        // Read every gate and up before any down: a down is needed only after its expert's activation.
-        let mut at = mats.iter().enumerate().flat_map(|(i, g)| g.iter().enumerate().filter(|(_, m)| m.host_only()).map(move |(j, _)| (i, j))).collect::<Vec<_>>();
+        let mut at = (0..mats.len()).flat_map(|i| (0..3).map(move |j| (i, j))).filter(|&(i, j)| want(i, j)).collect::<Vec<_>>();
         at.sort_by_key(|&(i, j)| (j == 2, i));
         let data = at.iter().map(|&(i, j)| mats[i][j].data).collect::<Vec<_>>();
         let (hits, misses) = (host.hits.load(Relaxed), host.misses.load(Relaxed));
         let keep = at.iter().map(|&(i, _)| keep[i]).collect::<Vec<_>>();
         let (local, pins) = host.fetch(&data, &keep);
-        let mut pending = vec![[None; 3]; mats.len()];
-        for (&(i, j), (d, p)) in at.iter().zip(local) {
-            mats[i][j].data = d;
-            pending[i][j] = p;
-        }
         if let Some(gpu) = dev::get() {
             let mut gpu = gpu.lock().unwrap();
             gpu.traffic.ram_hits += host.hits.load(Relaxed) - hits;
             gpu.traffic.cold += host.misses.load(Relaxed) - misses;
+        }
+        Some((at, local, pins))
+    }
+
+    /// Point the host-side matrices of `mats` at host cache copies.
+    /// `keep[i]`: whether expert `i` of `mats` should stay cached as recently used.
+    fn host_copies<'s>(&'s self, mats: &mut [[Mat<'s>; 3]], keep: &[bool]) -> Option<Copies<'s>> {
+        let (at, local, pins) = self.fetch_copies(mats, keep, |i, j| mats[i][j].host_only())?;
+        let mut pending = vec![[None; 3]; mats.len()];
+        for (&(i, j), (d, p)) in at.iter().zip(local) {
+            mats[i][j].data = d;
+            pending[i][j] = p;
         }
         Some(Copies { pins, pending })
     }

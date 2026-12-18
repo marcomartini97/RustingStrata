@@ -327,6 +327,16 @@ impl Cache {
         Busy(self)
     }
 
+    /// Make the copies of these matrices (mapped addresses) the next to evict: a VRAM copy now serves them, and a
+    /// second copy here would take the room of an expert only RAM can hold. Kept until then, should VRAM drop them.
+    pub(crate) fn demote(&self, keys: impl Iterator<Item = usize>) {
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        for key in keys {
+            if let Some(&(p, s)) = st.map.get(&key) { st.lru[p as usize].demote(s); }
+        }
+    }
+
     /// Read `mats` (address, length) in this order whenever no request runs, never dropping them.
     pub(crate) fn warm(&self, mats: impl Iterator<Item = (usize, usize)>) {
         self.warm.lock().unwrap().extend(mats);

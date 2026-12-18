@@ -24,7 +24,8 @@ impl Dev {
 
     /// One allocation decision for the whole expert. Only independent
     /// groups can spill to a less full card.
-    fn ds_fill(&mut self, mats: &mut [Mat; 3], card: Option<usize>, preferred: usize, need: usize, affinity: bool, admit: bool) -> usize {
+    fn ds_fill<'s>(&mut self, mats: &mut [Mat; 3], card: Option<usize>, preferred: usize, need: usize, affinity: bool, admit: bool,
+                   src: &dyn Fn(usize) -> Option<&'s [u8]>) -> usize {
         let room = |d: usize| self.parts[d].budget.saturating_sub(self.parts[d].bytes);
         let d = card.unwrap_or_else(|| {
             if affinity && room(preferred) >= need { return preferred; }
@@ -33,7 +34,9 @@ impl Dev {
         if !admit || room(d) < need { return d; }
         for m in &mut *mats {
             if m.gpu.is_some() { continue; }
-            let t = Tensor { data: m.data, ty: m.ty, rows: m.rows, cols: m.cols, scale: m.scale };
+            // The bytes from the host cache when it holds them: read in parallel, not faulted from the drive here.
+            let data = src(m.data.as_ptr() as usize).unwrap_or(m.data);
+            let t = Tensor { data, ty: m.ty, rows: m.rows, cols: m.cols, scale: m.scale };
             let Some(id) = self.upload_tensor(d, t, true) else { break };
             let key = m.data.as_ptr() as usize;
             self.traffic.upload_bytes += m.data.len() as u64;
@@ -59,14 +62,16 @@ impl Dev {
         self.now += 1;
         let need = mats.iter().map(|m| m.data.len()).sum();
         let affinity = std::env::var_os("STRATA_DS_NO_AFFINITY").is_none();
-        self.ds_fill(&mut mats, None, preferred, need, affinity, true);
+        self.ds_fill(&mut mats, None, preferred, need, affinity, true, &|_| None);
         mats.iter().all(|m| !m.host_only())
     }
 
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
-    pub(crate) fn ds_experts(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>, target: Option<&[bool]>) -> (Vec<Option<usize>>, usize) {
+    /// `src(key)`: a host copy of the mapped matrix at `key` to upload from, waited for (`HostCache`).
+    pub(crate) fn ds_experts<'s>(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>, target: Option<&[bool]>,
+                                 src: &dyn Fn(usize) -> Option<&'s [u8]>) -> (Vec<Option<usize>>, usize) {
         self.reclaim();
         let start = self.now;
         let mut hits = 0;
@@ -97,7 +102,7 @@ impl Dev {
             if need > 0 {
                 let admit = target.is_none_or(|hot| hot[index])
                     && reserve.is_none_or(|left| self.budget_left() >= need + left);
-                card = Some(self.ds_fill(mats, card, preferred, need, affinity, admit));
+                card = Some(self.ds_fill(mats, card, preferred, need, affinity, admit, src));
                 if mats.iter().any(|m| m.gpu.is_none()) { misses += 1; }
             }
             cards.push(card);
@@ -147,7 +152,7 @@ impl Dev {
                 let (id, old, ..) = self.exs[slot];
                 let t = &mut self.parts[d].ts[(id & (1 << SHIFT) - 1) as usize];
                 let dst = Buf::new(t.ptr, m.data.len(), ());
-                if self.parts[d].be.htod(m.data, &dst, 0).is_err() { continue; }
+                if self.parts[d].be.htod(src(m.data.as_ptr() as usize).unwrap_or(m.data), &dst, 0).is_err() { continue; }
                 crate::weights::cold(m.data);
                 self.parts[d].ts[(id & (1 << SHIFT) - 1) as usize].scale = m.scale;
                 let key = m.data.as_ptr() as usize;
