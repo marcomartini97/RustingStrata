@@ -711,6 +711,8 @@ impl<'a> DsModel<'a> {
         let t_all = std::time::Instant::now();
         let host = self.host.clone();
         let _busy = host.as_ref().map(|h| h.busy());
+        // A prompt's reads of the next layer's experts, started while this layer computes.
+        let mut ahead = None;
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
@@ -775,7 +777,7 @@ impl<'a> DsModel<'a> {
             prof(5, th);
             let lg = lg.swap_remove(0);
             let lock = shared.then(|| self.expert_guard.lock().unwrap());
-            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg) };
+            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg, host.as_deref(), &mut ahead) };
             if il + 1 == self.cfg.n_layer { self.place_experts(nt); }
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }

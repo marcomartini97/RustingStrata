@@ -231,6 +231,20 @@ impl<'a> DsModel<'a> {
         Some(Copies { pins, pending })
     }
 
+    /// Start reading every expert of layer `il` that VRAM does not hold into the host cache, as the next to evict
+    /// (the layer's own dispatch keeps the popular ones): the pins that hold them until that dispatch.
+    fn read_ahead<'h>(&self, host: &'h crate::host_cache::HostCache, il: usize) -> Option<crate::host_cache::Pins<'h>> where 'a: 'h {
+        let l = &self.layers[il];
+        let ne = self.cfg.n_expert;
+        let mats = (0..ne).flat_map(|e| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, ne)));
+        let data = {
+            let gpu = dev::get().map(|d| d.lock().unwrap());
+            mats.filter(|m| !gpu.as_ref().is_some_and(|g| g.resident(m.data))).map(|m| m.data).collect::<Vec<_>>()
+        };
+        let (_, pins) = host.fetch(&data, &vec![false; data.len()]);
+        Some(pins)
+    }
+
     /// Host cache copies of the experts in `on_cpu` (id, matrices, counts), by expert id, for the fused CPU banks.
     fn local_banks<'s>(&self, on_cpu: impl Iterator<Item = (usize, [&'s [u8]; 3], Pending<'s>)>) -> Option<Vec<Option<Local<'s>>>> {
         self.host.as_ref()?;
@@ -250,7 +264,11 @@ impl<'a> DsModel<'a> {
 
     /// Group prompt activations by expert and resident experts by card.
     /// Each card returns a weighted partial sum for the whole prompt.
-    pub(super) fn ffn_batch(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
+    /// With the host cache, a prompt that touches nearly every expert also starts reading the next layer's: `ahead`
+    /// holds those reads (pinned) until the next call, and gets the new ones.
+    pub(super) fn ffn_batch<'h>(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32],
+                                host: Option<&'h crate::host_cache::HostCache>, ahead: &mut Option<crate::host_cache::Pins<'h>>) -> Vec<f32>
+        where 'a: 'h {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
@@ -269,18 +287,29 @@ impl<'a> DsModel<'a> {
             ids.sort_unstable_by_key(|&e| (std::cmp::Reverse(by_e[e].len()), e));
         }
         let (mats, cards, n_miss, t1, copies) = self.dispatch(il, ids.iter().map(|&e| (e, by_e[e].len())), nt);
+        // This layer's reads are queued: the next layer's go behind them. The previous ones are pinned again by now.
+        let before = ahead.take();
+        if let Some(h) = host && il + 1 < cfg.n_layer && nt * cfg.n_used >= 2 * ne {
+            *ahead = self.read_ahead(h, il + 1);
+        }
+        drop(before);
         let mut on_gpu = BTreeMap::<usize, Vec<_>>::new();
         let mut on_cpu = Vec::new();
         let mut cpu_pending = Vec::new();
+        // The copies the staged uploads read whole; the host kernels wait expert by expert instead.
+        let mut staged_pending = Vec::new();
         for (i, ((e, m), card)) in ids.into_iter().zip(mats).zip(cards).enumerate() {
-            if let Some(device) = card { on_gpu.entry(device).or_default().push((e, m)); }
-            else {
+            let pending = copies.as_ref().map_or([None; 3], |c| c.pending[i]);
+            if let Some(device) = card {
+                staged_pending.extend(m.iter().zip(pending).filter(|(m, _)| m.host_only()).filter_map(|(_, p)| p));
+                on_gpu.entry(device).or_default().push((e, m));
+            } else {
                 on_cpu.push((e, m));
-                cpu_pending.push(copies.as_ref().map_or([None; 3], |c| c.pending[i]));
+                cpu_pending.push(pending);
             }
         }
         let tw = std::time::Instant::now();
-        if let Some(c) = &copies && (l.banks.is_none() || on_gpu.values().flatten().any(|x| x.1.iter().any(|m| m.host_only()))) { c.wait(); }
+        if let Some(c) = &copies && l.banks.is_none() { c.wait(); }
         prof(12, tw);
         if let Some(device) = shared {
             on_gpu.entry(device).or_default().push((ne, [l.gsh, l.ush, l.dsh]));
@@ -291,6 +320,9 @@ impl<'a> DsModel<'a> {
             (*e, swiglu_rows(g, u, d, &rows, lim))
         };
         let gpu = || {
+            let tw = std::time::Instant::now();
+            for p in &staged_pending { crate::host_cache::wait(p); }
+            prof(12, tw);
             let t = std::time::Instant::now();
             let mut out = Vec::new();
             let mut sum: Option<Vec<f32>> = None;
