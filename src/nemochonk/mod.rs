@@ -1,6 +1,9 @@
 //! NemoChonk Nano 95B. Dimensions fixed to the preview checkpoint, validated before inference.
 pub mod chat;
 mod device;
+pub mod forward {
+    pub use super::Model as NemoModel;
+}
 mod kv;
 use crate::{
     deepseek::forward::HostLookup,
@@ -101,6 +104,7 @@ struct Layer<'a> {
 }
 pub struct Model<'a> {
     pub cfg: Config,
+    pub toks: Vec<u32>,
     emb: Mat<'a>,
     head: Read,
     output: Mat<'a>,
@@ -112,6 +116,14 @@ pub struct Model<'a> {
     pipe: Option<device::GpuPipe>,
     expert_out: Vec<f32>,
     cpu_frac: Option<f64>,
+}
+
+impl Drop for Model<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = &mut self.lookup {
+            table.save();
+        }
+    }
 }
 
 fn shape(g: &Gguf, name: &str, dims: &[usize]) -> Result<()> {
@@ -178,8 +190,15 @@ impl<'a> Model<'a> {
                 == 0.,
             "unsupported NemoChonk decay clamp"
         );
+        let n_block = num("block_count")?;
+        let n_mtp = g
+            .get(&format!("{ARCH}.nextn_predict_layers"))
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        ensure!(n_mtp < n_block, "{n_mtp} MTP blocks of {n_block}");
         let cfg = Config {
-            n_layer: num("block_count")?,
+            n_layer: n_block - n_mtp,
             n_expert: num("expert_count")?,
             n_used: num("expert_used_count")?,
             n_ctx: crate::ctx_limit(num("context_length")?),
@@ -436,6 +455,7 @@ impl<'a> Model<'a> {
             lookup: None,
             overlap: crate::overlap::nemo_enabled(),
             cfg,
+            toks: Vec::new(),
             emb,
             output,
             head,
@@ -1281,6 +1301,12 @@ impl<'a> Moe<'a> {
     }
 }
 impl Model<'_> {
+    pub fn for_inference<'a>(g: &'a Gguf) -> Result<Model<'a>> {
+        let mut m = Model::new(g)?;
+        m.warm_host(g);
+        Ok(m)
+    }
+
     fn warm_host(&mut self, g: &Gguf) {
         let Some(host) = &self.host else { return };
         let n = self.cfg.n_expert;
@@ -1310,6 +1336,7 @@ impl Model<'_> {
     }
 
     pub fn reset(&mut self) {
+        self.toks.clear();
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Delta(d) => {
@@ -1330,6 +1357,10 @@ impl Model<'_> {
         self.prefill(&[id])
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
+        if ids.is_empty() {
+            return vec![];
+        }
+        self.toks.extend_from_slice(ids);
         if let Some(pool) = self.pool.clone() {
             return pool.install(|| self.forward(ids));
         }
@@ -1337,6 +1368,13 @@ impl Model<'_> {
     }
     /// Limit simultaneous cold expert pins when the checkpoint exceeds host memory.
     pub fn chunk_size(&self) -> usize {
+        if let Some(n) = std::env::var("STRATA_NEMO_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            return n;
+        }
         if self.host.is_some() {
             64
         } else if matches!(mat::dev_info(), Some(("vulkan", ..))) {

@@ -9,10 +9,17 @@ pub(crate) use placement::HostLookup;
 use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
+use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
 use crate::gguf::Gguf;
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
+
+// Opt-in shape evidence contains positions and dimensions only.
+fn shape(pos: usize, layer: usize, op: &str, rows: usize, width: usize) {
+    static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_DS_SHAPES").is_some());
+    if *LOG { eprintln!("DS_SHAPE {pos} {layer} {op} {rows} {width}"); }
+}
 
 struct Hcw<'a> {
     f: Mat<'a>,
@@ -156,6 +163,8 @@ pub struct DsModel<'a> {
     host: Option<Arc<crate::host_cache::HostCache>>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
+    host_ws: host::Workspace,
+    prefill_chain_enabled: bool,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -248,6 +257,9 @@ impl<'a> DsModel<'a> {
             chunk: None, turbo4, small_cache: None, lookup: None, host: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
             fixed_share: std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|s| s.parse::<f32>().ok())
                 .map(|s| s.clamp(0.0, 1.0)).or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0)),
+            host_ws: Default::default(),
+            prefill_chain_enabled: on && !turbo4 && host::enabled("STRATA_DS_PREFILL_CHAIN")
+                && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -304,6 +316,7 @@ impl<'a> DsModel<'a> {
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
             trace: self.trace, small_cache: self.small_cache, lookup: self.lookup.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
+            host_ws: Default::default(), prefill_chain_enabled: self.prefill_chain_enabled,
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -452,12 +465,26 @@ impl<'a> DsModel<'a> {
     /// their outputs, token after token.
     fn attention(&mut self, il: usize, p0: usize, x: &[Vec<f32>], ys: Vec<Vec<f32>>, angles: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
-        let cfg = &self.cfg;
         let nt = x.len();
+        let profile = nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some();
+        let mut last = profile.then(std::time::Instant::now);
+        let mut elapsed = || last.as_mut().map_or(0.0, |t| {
+            let now = std::time::Instant::now();
+            let ms = (now - *t).as_secs_f64() * 1e3;
+            *t = now;
+            ms
+        });
+        let cfg = &self.cfg;
         let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
         let l = &self.layers[il];
         let rot = cfg.n_rot;
         let cs = |t: usize| &angles[t * rot..(t + 1) * rot];
+        shape(p0, il, "q_norm", nt, ql);
+        shape(p0, il, "kv_norm", nt, hd);
+        if l.comp.is_some() {
+            shape(p0, il, "compressor", ys[2].len() / hd, hd);
+            if let Some(gate) = ys.get(3) { shape(p0, il, "compressor_gate", gate.len() / hd, hd); }
+        }
         // hc_mix already returns contiguous token rows for each projection.
         let mut qr = vec![0.0; nt * ql];
         for (src, dst) in ys[0].chunks_exact(ql).zip(qr.chunks_exact_mut(ql)) {
@@ -468,6 +495,11 @@ impl<'a> DsModel<'a> {
         // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let previous = self.cache[il].comp.len();
+        // Keep only the retained sliding window before appending this chunk so `raw_range(p0, ..)` matches even when grouped chunks visit a layer consecutively.
+        let keep = self.cfg.window;
+        let cur_raw = self.cache[il].raw.len();
+        if cur_raw > keep { self.cache[il].raw.drain(..cur_raw - keep); }
         let t_attn = std::time::Instant::now();
         for (t, kv0_pre) in ys[1].chunks_exact(hd).enumerate() {
             let mut kv = vec![0f32; hd];
@@ -503,17 +535,68 @@ impl<'a> DsModel<'a> {
             if let Some(g) = self.gkv.get_mut(self.card[il]) { g.raw(il, p0 + t, &kv); }
             self.cache[il].raw.push_back(kv);
         }
+        if l.comp.is_some() { shape(p0, il, "compressor_norm", self.cache[il].comp.len() - previous, hd); }
         if l.index.is_some() { self.index(il, p0, ratio, x, &qr, angles); }
         prof(10, t_attn);
+        let keys = (p0 + nt).min(self.cfg.window) + (p0 + nt).checked_div(ratio).unwrap_or(0).min(self.cache[src].comp.len());
+        shape(p0, il, "key_list_with_sink", nt, 1 + keys);
+        shape(p0, il, "attention", qr.len() / ql, nh * hd);
+        let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none();
+        if self.prefill_chain_enabled && optimize && nt == 512 {
+            let result = self.prefill_chain(il, p0, &qr);
+            if host::enabled("STRATA_DS_PROF") {
+                eprintln!("DS_PREFILL_CHAIN {p0} {il} {nt} {}", result.is_some() as u8);
+            }
+            if let Some(y) = result {
+                shape(p0, il, "wo_a", nt, nh * hd / self.cfg.o_groups);
+                shape(p0, il, "wo_b", nt, self.layers[il].wo_b.cols);
+                return y;
+            }
+        }
+        let fast = optimize && !self.turbo4 && host::enabled("STRATA_DS_PREFILL_HOST");
+        if fast && !self.gkv.is_empty() {
+            let cfg = &self.cfg;
+            let l = &self.layers[il];
+            let nr = l.rope.n_dims;
+            let cs_host = host::coefficients(&l.rope, p0, nt);
+            let d = self.card[il];
+            let groups: Vec<_> = (0..cfg.o_groups).map(|g| l.wo_a.group(g, cfg.o_groups)).collect();
+            if let Some((idx, ns, cnt)) = self.key_lists(il, p0, nt) {
+                let g = &mut self.gkv[d];
+                let result = self.host_ws.project(d, &**g as *const Gkv as usize, g.sent, &g.rows,
+                    &idx, ns, &cnt, &qr, l.wq_b, &groups, nh, hd, g.w, g.vd, nr, &cs_host);
+                if host::enabled("STRATA_DS_PROF") {
+                    eprintln!("DS_HOST_PREFILL {p0} {il} {nt} {}", result.is_some() as u8);
+                }
+                if let Some(oa) = result {
+                    g.uploaded();
+                    shape(p0, il, "wo_a", nt, nh * hd / cfg.o_groups);
+                    shape(p0, il, "wo_b", nt, l.wo_b.cols);
+                    return rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+                }
+            }
+        }
         // Keep the expanded queries and heads on the attention GPU.
-        if !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, angles) { return y; }
+        if !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr, angles) {
+            shape(p0, il, "wo_a", nt, nh * hd / self.cfg.o_groups);
+            shape(p0, il, "wo_b", nt, self.layers[il].wo_b.cols);
+            return y;
+        }
         let l = &self.layers[il];
+        let prep_ms = elapsed();
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
-        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
-            for h in qt.chunks_exact_mut(hd) { l.rope.apply_row(h, cs(t), false); }
+        if nt > 1 {
+            q.par_chunks_exact_mut(nh * hd).enumerate().for_each(|(t, qt)| {
+                for h in qt.chunks_exact_mut(hd) { l.rope.apply_row(h, cs(t), false); }
+            });
+        } else {
+            for h in q.chunks_exact_mut(hd) { l.rope.apply_row(h, cs(0), false); }
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
+        let query_ms = elapsed();
         let gpu = self.attn_gpu(il, p0, &q);
+        let device_ms = elapsed();
+        let path = if gpu.is_some() { "gpu" } else if self.gkv.is_empty() { "cpu" } else { "cpu-fallback" };
 
         let cfg = &self.cfg;
         let l = &self.layers[il];
@@ -568,12 +651,20 @@ impl<'a> DsModel<'a> {
                 l.rope.apply_row(o, cs(t), true);
             });
         }
+        let host_ms = elapsed();
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
         let gsz = nh * hd / og;
         let subs: Vec<_> = (0..og).map(|g| l.wo_a.group(g, og)).collect();
         let oa = if nt == 1 {
             matvec_many(&subs, &out, gsz)
+        } else if fast {
+            let mut x = vec![0.; out.len()];
+            host::transpose(&out, &mut x, nt, og, gsz);
+            let y = matvec_rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x);
+            let mut oa = vec![0.; y.len()];
+            host::transpose(&y, &mut oa, og, nt, subs[0].rows);
+            oa
         } else {
             // Group g reads its slice of every token's heads; the outputs come back group-major.
             let x: Vec<f32> = (0..og).flat_map(|g| out.chunks_exact(nh * hd).flat_map(move |o| o[g * gsz..(g + 1) * gsz].iter().copied())).collect();
@@ -581,8 +672,15 @@ impl<'a> DsModel<'a> {
             let r = subs[0].rows;
             (0..nt).flat_map(|t| (0..og).flat_map(move |g| (g * nt + t) * r..(g * nt + t + 1) * r)).map(|i| y[i]).collect()
         };
+        shape(p0, il, "wo_a", out.len() / (nh * hd), gsz);
+        shape(p0, il, "wo_b", oa.len() / l.wo_b.cols, l.wo_b.cols);
         if nt == 1 { self.tr("attn_wo_a", il as i32, &oa); }
-        rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0)
+        let output = rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+        if profile {
+            // Wall time, including copies. The host stage includes attention itself on CPU fallback.
+            eprintln!("DS_ATTN pos={p0} layer={il} nt={nt} path={path} ms prep={prep_ms:.2} query_rope={query_ms:.2} gpu_with_copies={device_ms:.2} host_derope={host_ms:.2} output={:.2}", elapsed());
+        }
+        output
     }
 
     /// Attention of layer `il` on the GPU (`mla_attn`) for the roped queries `q` of the tokens at `p0..`, their keys
@@ -606,6 +704,22 @@ impl<'a> DsModel<'a> {
         let y = super::mat::mla_cached_on(d, g.view(il, p0, nt), &qg, Some((&idx, ns)), &cnt, nh, w, vd);
         if y.is_some() { g.uploaded(); } else { g.invalidate(); }
         y
+    }
+
+    fn prefill_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+        let (idx, ns, cnt) = self.key_lists(il, p0, 512)?;
+        let d = self.card[il];
+        let l = &self.layers[il];
+        let og = self.cfg.o_groups;
+        let groups: Vec<_> = (0..og).map(|i| l.wo_a.group(i, og)).collect();
+        let cs = host::coefficients(&l.rope, p0, 512);
+        let g = self.gkv.get_mut(d)?;
+        let y = super::mat::dev::get()?.lock().unwrap().prefill_chain(d,
+            &**g as *const Gkv as usize, g.sent, &g.rows, &idx, ns, &cnt, qr,
+            l.wq_b, &groups, l.wo_b, &cs, l.rope.n_dims, self.cfg.n_head,
+            self.cfg.head_dim, g.w, g.vd)?;
+        g.uploaded();
+        Some(y)
     }
 
     /// wq_b through wo_b, tiled on the GPU. The keys are already in the caches.
@@ -667,7 +781,7 @@ impl<'a> DsModel<'a> {
     }
 
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true, &mut std::iter::empty()) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []) }
 
     /// Effective prefill limit, including environment overrides and automatic
     /// sizing. The sparse index limits lists independently of context length.
@@ -680,6 +794,8 @@ impl<'a> DsModel<'a> {
         auto_chunk(pos, self.cfg.window, self.cfg.idx_top_k, min, max)
     }
 
+    /// Feed prompt tokens; logits of the last one. All chunks run layer-major (with `STRATA_DS_PREFILL_GROUP=N`
+    /// visiting N chunks per layer when CPU-only or all misses run on GPU).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         self.prefill_rows(toks, &[])
     }
@@ -695,95 +811,170 @@ impl<'a> DsModel<'a> {
     /// The final hidden row is already available in the last prompt batch.
     /// Project just that row instead of visiting all layers again in decode.
     fn prefill_rows(&mut self, mut toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+        if toks.is_empty() { return vec![]; }
         let mut features = images.iter().map(Vec::as_slice);
+        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let group = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        let use_grouped = group > 1 && !dump && std::env::var_os("STRATA_DS_FORCE_TOPK").is_none()
+            && (super::mat::dev_info().is_none() || self.fixed_share == Some(0.0));
+        if use_grouped {
+            let chunk = self.chunk_limit(self.toks.len());
+            let mut group = if chunk > 1 || super::mat::dev_info().is_none() { group } else { 1 };
+            let split = group > 1 && toks.len() > chunk && super::mat::dev_info().is_some();
+            let mut snapshot = None;
+            if split {
+                let min_bytes = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
+                    .map(|m| m.data.len() / self.cfg.n_expert).min().unwrap_or(0);
+                match super::mat::dev::snapshot(min_bytes) {
+                    Ok(saved) => snapshot = saved,
+                    Err(()) => group = 1,
+                }
+            }
+            // A single-row tail uses the decode kernels: finish any grouped work
+            // and restore expert slots before running it.
+            let tail = usize::from(snapshot.is_some() && toks.len() > 1 && toks.len() % chunk == 1);
+            let (body, tail) = toks.split_at(toks.len() - tail);
+            let count = if snapshot.is_some() { body.len().div_ceil(chunk) * self.cfg.n_layer } else { 0 };
+            let mut order = vec![Vec::new(); count];
+            let mut offset = 0;
+            let stride = chunk.saturating_mul(group);
+            let n_batches = body.len().div_ceil(stride);
+            let mut logits = vec![];
+            for (bi, batch) in body.chunks(stride).enumerate() {
+                if batch.len() == 1 { self.host_ws.finish(); }
+                let want = tail.is_empty() && bi + 1 == n_batches;
+                logits = self.forward(batch, chunk, want, &mut features, &mut order[offset..]);
+                if snapshot.is_some() { offset += batch.len().div_ceil(chunk) * self.cfg.n_layer; }
+                crate::term::prefilled(batch.len());
+            }
+            self.host_ws.finish();
+            if let Some(saved) = snapshot {
+                let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
+                super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
+            }
+            if !tail.is_empty() {
+                logits = self.forward(tail, 1, true, &mut features, &mut []);
+                crate::term::prefilled(1);
+            }
+            debug_assert!(features.next().is_none());
+            return logits;
+        }
         while !toks.is_empty() {
             let chunk = self.chunk_limit(self.toks.len());
             let (batch, rest) = toks.split_at(chunk.min(toks.len()));
-            let logits = self.forward(batch, rest.is_empty(), &mut features);
+            if batch.len() == 1 { self.host_ws.finish(); }
+            let logits = self.forward(batch, batch.len(), rest.is_empty(), &mut features, &mut []);
             crate::term::prefilled(batch.len());
-            if rest.is_empty() { return logits; }
+            if rest.is_empty() {
+                self.host_ws.finish();
+                debug_assert!(features.next().is_none());
+                return logits;
+            }
             toks = rest;
         }
         vec![]
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
-    fn forward<'b>(&mut self, toks: &[u32], want: bool, features: &mut dyn Iterator<Item = &'b [f32]>) -> Vec<f32> {
+    fn forward<'b>(&mut self, toks: &[u32], chunk: usize, want: bool, features: &mut dyn Iterator<Item = &'b [f32]>, order: &mut [Vec<usize>]) -> Vec<f32> {
         let t_all = std::time::Instant::now();
         let host = self.host.clone();
         let _busy = host.as_ref().map(|h| h.busy());
         // A prompt's reads of the next layer's experts, started while this layer computes.
         let mut ahead = None;
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
+        debug_assert!(nt != 1 || self.host_ws.is_empty());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
         self.prepare_kv(p0, nt);
-        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut x = vec![0f32; 4 * n];
-            if t == IMAGE { x[..n].copy_from_slice(features.next().unwrap()); }
-            else { self.tok_embd.row_into(t as usize, &mut x[..n]); }
-            x.copy_within(..n, n);
-            x.copy_within(..2*n, 2*n);
-            x
-        }).collect();
+        let mut xs = Vec::with_capacity(nt);
+        for (i, block) in toks.chunks(chunk).enumerate() {
+            shape(p0 + i * chunk, self.cfg.n_layer, "embed", block.len(), 4 * n);
+            xs.extend(block.iter().map(|&t| {
+                let mut x = vec![0f32; 4 * n];
+                if t == IMAGE { x[..n].copy_from_slice(features.next().unwrap()); }
+                else { self.tok_embd.row_into(t as usize, &mut x[..n]); }
+                x.copy_within(..n, n);
+                x.copy_within(..2*n, 2*n);
+                x
+            }));
+        }
         if nt == 1 { self.tr("hc_init", -1, &xs[0]); }
         // Each token's collapse weights of the previous sublayer.
         let mut pre = vec![[1.0f32, 0.0, 0.0, 0.0]; nt];
         let norm = |x: &[f32], w: &[f32], eps: f32| { let mut o = vec![0f32; x.len()]; rms_norm_w(x, w, eps, &mut o); o };
         let collapse = |x: &[f32], w: &[f32; 4]| { let mut o = vec![0f32; n]; hc_collapse(x, w, &mut o); o };
         // Window and compressed layers use two distinct RoPE parameter sets.
-        let mut angles = [None, None];
         let mut scratch = vec![0.0; 4 * n];
         let dump = nt == 1 && (self.trace || std::env::var_os("STRATA_DS_DUMP").is_some());
         let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
-        for il in 0..self.cfg.n_layer {
+        let starts = (0..nt).step_by(chunk);
+        for (il, start) in (0..self.cfg.n_layer).flat_map(|il| starts.clone().map(move |i| (il, i))) {
+            let end = start.saturating_add(chunk).min(nt);
+            let (p0, nt) = (p0 + start, end - start);
+            let (toks, xs, pre) = (&toks[start..end], &mut xs[start..end], &mut pre[start..end]);
             let eps = self.cfg.eps;
-            if let Some(e) = self.cfg.engram_index(il).filter(|_| !text.is_empty()) {
+            if let Some(e) = self.cfg.engram_index(il)
+                && let text = &text[text.partition_point(|&i| i < start)..text.partition_point(|&i| i < end)]
+                && !text.is_empty()
+            {
                 let t = std::time::Instant::now();
                 use rayon::prelude::*;
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
                 let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.toks);
                 let mut rs = vec![0.0; text.len() * kvw.cols];
                 let parallel = text.len() == 1;
-                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + text[i], r, parallel);
+                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + (text[i] - start), r, parallel);
                 if text.len() == 1 { fill((0, &mut rs[..])); }
                 else { rs.par_chunks_mut(kvw.cols).enumerate().for_each(fill); }
+                shape(p0, il, "engram", rs.len() / kvw.cols, kvw.cols);
                 let kv = rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>()).swap_remove(0);
-                for (&i, kv) in text.iter().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, &mut xs[i]); }
+                for (&i, kv) in text.iter().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, &mut xs[i - start]); }
                 prof(6, t);
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
             }
             if nt == 1 { self.tr("layer_inp", il as i32, &xs[0]); }
             let th = std::time::Instant::now();
+            shape(p0, il, "hc_attn_pre", xs.len(), n);
             if dump { self.tr("hc_attn_pre", il as i32, &collapse(&xs[0], &pre[0])); }
-            let nrms = pre_norm(&xs, &pre, &self.layers[il].attn_norm, eps);
+            let nrms = pre_norm(xs, pre, &self.layers[il].attn_norm, eps);
+            shape(p0, il, "attn_norm", nrms.len(), n);
+            shape(p0, il, "hc_attn_rms", xs.len(), 4 * n);
+            shape(p0, il, "hc_attn_mix", xs.len(), 4 * n);
             if nt == 1 { self.tr("attn_norm", il as i32, &nrms[0]); }
-            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
+            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, xs, &self.first(il), &nrms);
             prof(5, th);
             let ta = std::time::Instant::now();
-            let kind = usize::from(self.cfg.attn[il] != AttnKind::Window);
-            let cs = angles[kind].get_or_insert_with(|| self.layers[il].rope.table(p0, nt));
-            let att = self.attention(il, p0, &nrms, ys, cs);
+            let cs = self.layers[il].rope.table(p0, nt);
+            let att = self.attention(il, p0, &nrms, ys, &cs);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
-            post_all(&mut xs, &att, &a, &mut scratch);
+            shape(p0, il, "hc_attn_post", att.len() / n, 4 * n);
+            post_all(xs, &att, &a, &mut scratch);
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
             let pres = a.iter().map(|a| a.pre).collect::<Vec<_>>();
+            shape(p0, il, "hc_ffn_pre", xs.len(), n);
             if dump { self.tr("hc_ffn_pre", il as i32, &collapse(&xs[0], &pres[0])); }
-            let nrms = pre_norm(&xs, &pres, &self.layers[il].ffn_norm, eps);
+            let nrms = pre_norm(xs, &pres, &self.layers[il].ffn_norm, eps);
+            shape(p0, il, "ffn_norm", nrms.len(), n);
+            shape(p0, il, "hc_ffn_rms", xs.len(), 4 * n);
+            shape(p0, il, "hc_ffn_mix", xs.len(), 4 * n);
             if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
             // The router reads the normed row with the hyper-connection mix: one round trip.
-            let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
+            let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, xs, &[self.layers[il].gate_inp], &nrms);
             prof(5, th);
             let lg = lg.swap_remove(0);
+            shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
             let lock = shared.then(|| self.expert_guard.lock().unwrap());
-            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg, host.as_deref(), &mut ahead) };
+            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) }
+                else { self.ffn_batch(il, toks, &nrms, &lg, host.as_deref(), &mut ahead, order.get_mut(start / chunk * self.cfg.n_layer + il)) };
             if il + 1 == self.cfg.n_layer { self.place_experts(nt); }
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
-            post_all(&mut xs, &ff, &f, &mut scratch);
+            shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
+            post_all(xs, &ff, &f, &mut scratch);
             for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
             prof(5, th);
             if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
@@ -795,6 +986,9 @@ impl<'a> DsModel<'a> {
             let nrm = norm(&cur, &self.out_norm, self.cfg.eps);
             if nt == 1 { self.tr("result_norm", -1, &nrm); }
             let mut logits = vec![0f32; self.cfg.n_vocab];
+            shape(p0, self.cfg.n_layer, "hc_out", 1, cur.len());
+            shape(p0, self.cfg.n_layer, "result_norm", 1, nrm.len());
+            shape(p0, self.cfg.n_layer, "head", 1, logits.len());
             self.out_w.matvec(&nrm, &mut logits);
             if nt == 1 { self.tr("result_output", -1, &logits); }
             logits

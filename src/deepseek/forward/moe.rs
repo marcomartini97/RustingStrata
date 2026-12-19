@@ -267,7 +267,8 @@ impl<'a> DsModel<'a> {
     /// With the host cache, a prompt that touches nearly every expert also starts reading the next layer's: `ahead`
     /// holds those reads (pinned) until the next call, and gets the new ones.
     pub(super) fn ffn_batch<'h>(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32],
-                                host: Option<&'h crate::host_cache::HostCache>, ahead: &mut Option<crate::host_cache::Pins<'h>>) -> Vec<f32>
+                                host: Option<&'h crate::host_cache::HostCache>, ahead: &mut Option<crate::host_cache::Pins<'h>>,
+                                record: Option<&mut Vec<usize>>) -> Vec<f32>
         where 'a: 'h {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
@@ -283,6 +284,7 @@ impl<'a> DsModel<'a> {
             for (slot, (e, w)) in sel.into_iter().enumerate() { by_e[e].push((t, slot, w)); }
         }
         let mut ids = (0..ne).filter(|&e| !by_e[e].is_empty()).collect::<Vec<_>>();
+        if let Some(out) = record { out.extend(&ids); }
         if self.small_cache.is_some() {
             ids.sort_unstable_by_key(|&e| (std::cmp::Reverse(by_e[e].len()), e));
         }

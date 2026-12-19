@@ -56,12 +56,12 @@ impl Key {
 }
 
 pub(super) struct Gkv {
-    rows: Vec<u16>,
+    pub(super) rows: Vec<u16>,
     pub w: usize,
     pub vd: usize,
     pub turbo4: bool,
     stride: usize,
-    sent: usize,
+    pub(super) sent: usize,
     ring: usize,
     base: Vec<usize>,
     /// Compressed keys are shared across layers and copied once per reader GPU.
