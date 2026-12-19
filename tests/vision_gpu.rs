@@ -4,11 +4,12 @@
 use rusting_strata::vision::{VisionProjector, use_gpu};
 use std::path::Path;
 
-const MMPROJS: [(&str, &str); 4] = [
+const MMPROJS: [(&str, &str); 5] = [
     ("STRATA_QWEN36_MMPROJ", "/home/vasylt/models/qwen36-mmproj/mmproj-BF16.gguf"),
     ("STRATA_INKLING2_MMPROJ", "/home/vasylt/models/inkling2/mmproj-F16.gguf"),
     ("STRATA_GEMMA4_MMPROJ", "/home/vasylt/models/gemma4-26b/mmproj-F16.gguf"),
     ("STRATA_GEMMA4UV_MMPROJ", "/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.mmproj-f16.gguf"),
+    ("STRATA_PIXTRAL_MMPROJ", "/home/marco/LLM/mmproj-BF16.gguf"),
 ];
 
 #[test]

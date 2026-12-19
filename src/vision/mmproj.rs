@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, Lfm3Vl, DeepSeek41V }
+pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, Lfm3Vl, DeepSeek41V, Pixtral }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
@@ -21,6 +21,7 @@ impl ProjectorKind {
             "inkling2v" => Self::Inkling2V,
             "lfm3vl" => Self::Lfm3Vl,
             "deepseek41v" => Self::DeepSeek41V,
+            "pixtral" => Self::Pixtral,
             _ => return None,
         })
     }
@@ -87,7 +88,7 @@ impl ClipConfig {
         let image_size = u("clip.vision.image_size")?;
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::Lfm3Vl => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
+            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::Lfm3Vl | ProjectorKind::Pixtral => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv | ProjectorKind::DeepSeek41V => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
         };
         if kind == ProjectorKind::Gemma4Uv {
@@ -110,14 +111,16 @@ impl ClipConfig {
         } else {
             FfnKind::GeluQuick
         };
+        let rope_base = g.get("clip.rope.freq_base").ok().and_then(|v| v.as_f32()).filter(|&f| f > 0.0);
         let (norm_rms, merge, rope_theta) = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V => (false, MergeKind::SpatialReorder, 10_000.0),
-            ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, 100.0),
-            ProjectorKind::Gemma4Uv => (true, MergeKind::None, 100.0),
-            ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
+            ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V => (false, MergeKind::SpatialReorder, rope_base.unwrap_or(10_000.0)),
+            ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, rope_base.unwrap_or(100.0)),
+            ProjectorKind::Gemma4Uv => (true, MergeKind::None, rope_base.unwrap_or(100.0)),
+            ProjectorKind::Glm4V => (true, MergeKind::PatchConv, rope_base.unwrap_or(10_000.0)),
             // LFM3-VL: axial RoPE with base 1e6 (the file has no key for it), RMS norms in the tower.
-            ProjectorKind::Lfm3Vl => (true, MergeKind::SpatialReorder, 1_000_000.0),
-            ProjectorKind::DeepSeek41V => (true, MergeKind::Unfold, 10_000.0),
+            ProjectorKind::Lfm3Vl => (true, MergeKind::SpatialReorder, rope_base.unwrap_or(1_000_000.0)),
+            ProjectorKind::DeepSeek41V => (true, MergeKind::Unfold, rope_base.unwrap_or(10_000.0)),
+            ProjectorKind::Pixtral => (true, MergeKind::Unfold, rope_base.unwrap_or(10_000.0)),
         };
         let patch_area = patch_size * patch_size * n_merge * n_merge;
         let (min_tok, max_tok) = match kind {
@@ -125,6 +128,10 @@ impl ClipConfig {
             ProjectorKind::Inkling2V => (1, 4096),
             ProjectorKind::Lfm3Vl => (64, 16384),
             ProjectorKind::DeepSeek41V => (1, 1024),
+            ProjectorKind::Pixtral => {
+                let side = (image_size / (patch_size * n_merge).max(1)).max(1);
+                (1, side * side)
+            }
             _ => (8, 4096),
         };
         // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.
@@ -251,14 +258,20 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         Ok(c) => Some(c.cfg),
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); None }
     };
-    if let Some(p) = mmproj_files(dir).into_iter().find(|p| clip(p).is_some()) { return Some(p); }
-    let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
-    let files = mmproj_files(up);
-    if files.is_empty() { return None; }
     let n_embd = Gguf::head(model).ok().and_then(|g| {
         let arch = g.meta.get("general.architecture")?.as_str()?.to_string();
         g.meta.get(&format!("{arch}.embedding_length"))?.as_u64()
     });
+    let same_dir: Vec<_> = mmproj_files(dir).into_iter().filter_map(|p| clip(&p).map(|c| (p, c))).collect();
+    if let Some((p, _)) = same_dir.iter().find(|(_, c)| n_embd.is_some_and(|n| c.projection_dim as u64 == n)) {
+        return Some(p.clone());
+    }
+    if n_embd.is_none() && let Some((p, _)) = same_dir.first() {
+        return Some(p.clone());
+    }
+    let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
+    let files = mmproj_files(up);
+    if files.is_empty() { return None; }
     let mut found: Vec<_> = files.into_iter()
         .filter(|p| clip(p).is_some_and(|c| n_embd.is_none_or(|n| c.projection_dim as u64 == n)))
         .collect();

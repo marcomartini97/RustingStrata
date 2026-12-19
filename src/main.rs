@@ -2994,11 +2994,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
-                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                return rusting_strata::nemochonk::chat::generate_images(&g, &prompt, n, engine.sampler(), &image, engine.mmproj_for(&model).as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3478,11 +3477,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
-                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                return rusting_strata::nemochonk::chat::chat_images(&g, system, n, effort, engine.sampler(), engine.thinking_budget, &image, engine.mmproj_for(&model).as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -6760,7 +6758,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, mmproj)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,

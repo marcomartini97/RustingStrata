@@ -65,6 +65,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("vit_norm", include_bytes!("spv/vit_norm.spv")),
     ("vit_bias", include_bytes!("spv/vit_bias.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope.spv")),
+    ("vit_rope_pixtral", include_bytes!("spv/vit_rope_pixtral.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
@@ -1926,6 +1927,9 @@ impl Backend for Vk {
     fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
         let ts = base.powf(-2.0 / (hd / 2) as f32);
         self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
+    }
+    fn vit_rope_pixtral(&self, x: u64, n: usize, nh: usize, hd: usize, pw: usize, base: f32) -> anyhow::Result<()> {
+        self.run("vit_rope_pixtral", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(pw as u32), &base])
     }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");

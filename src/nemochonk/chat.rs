@@ -1,17 +1,20 @@
 //! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them.
-//! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
-use super::forward::NemoModel;
-use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
+//! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images use a
+//! Pixtral `--mmproj` on GPU or CPU.
+use super::forward::{IMAGE, N_EMBD, NemoModel};
+use crate::{chat::{IMAGE_MARK, Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 const THINK: &str = "[THINK]";
 const THINK_END: &str = "[/THINK]";
 const EOS_TEXT: &str = "</s>";
 const CALLS: &str = "[TOOL_CALLS]";
 const ARGS: &str = "[ARGS]";
+const IMG_END: &str = "[IMG_END]";
 
 pub use crate::deepseek::chat::gpu_defaults;
 
@@ -59,21 +62,25 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     ensure!(EFFORTS.contains(&effort), "reasoning_effort should be one of low, high, max, got {effort:?}");
     let text = msg_text;
     let think = |m: &Msg| m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
-    ensure!(msgs.iter().all(|m| m.images.is_empty()), "images are not supported for nemochonk");
     let mut s = String::from("<s>");
     let sys = msgs.first().filter(|m| m.role == "system");
-    if let Some(m) = sys { s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m)); }
+    if let Some(m) = sys {
+        ensure!(m.images.is_empty(), "images are not supported in system messages for nemochonk");
+        s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m));
+    }
     if !tools.is_empty() { s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", dump(&Json::Arr(tools.to_vec()))); }
     s += &settings(effort);
     let rest = &msgs[sys.is_some() as usize..];
     for (i, m) in rest.iter().enumerate() {
         match m.role.as_str() {
-            "user" => s += &format!("[INST]{}[/INST]", text(m)),
+            "user" => s += &format!("[INST]{}[/INST]", msg_media_text(m, true)),
             "assistant" if i + 1 == rest.len() && m.calls.is_empty() => {
+                ensure!(m.images.is_empty(), "images are not supported in assistant messages for nemochonk");
                 let r = m.reasoning.as_deref().unwrap_or("");
                 s += &if continues_thinking(msgs) { format!("{THINK}{r}") } else { format!("{THINK}{r}{THINK_END}{}", text(m)) };
             }
             "assistant" => {
+                ensure!(m.images.is_empty(), "images are not supported in assistant messages for nemochonk");
                 ensure!(!text(m).is_empty() || m.reasoning.as_deref().is_some_and(|r| !r.is_empty()) || !m.calls.is_empty(),
                     "an assistant message needs content, reasoning or tool calls");
                 s += &think(m);
@@ -81,7 +88,7 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
                 for c in &m.calls { s += &format!("{CALLS}{}{ARGS}{}", c.name, dump(&c.args)); }
                 s += EOS_TEXT;
             }
-            "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", text(m)),
+            "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", msg_media_text(m, false)),
             role => bail!("expected user, assistant, tool or initial system messages, got {role:?}"),
         }
     }
@@ -103,6 +110,111 @@ pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<
 
 /// A message's text as the template sees it: its text parts joined without a separator, else its content.
 fn msg_text(m: &Msg) -> String { m.texts.as_ref().map_or_else(|| m.content.clone(), |t| t.concat()) }
+
+/// Like `msg_text`, preserving `IMAGE_MARK` placeholders for user/tool messages with images. Matches the GGUF's
+/// Mistral v15 template: no `\n` separators around image marks, and a single trailing image on a user turn with
+/// text moves to the front of `[INST]`.
+fn msg_media_text(m: &Msg, is_user: bool) -> String {
+    if m.images.is_empty() { return msg_text(m); }
+    let mut s = if m.content.contains(IMAGE_MARK) {
+        // `Msg::from_json` joins content parts with `\n`; strip separators directly adjacent to IMAGE_MARK.
+        let mut out = String::with_capacity(m.content.len());
+        let parts: Vec<&str> = m.content.split(IMAGE_MARK).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let mut p = *part;
+            if i > 0 { p = p.strip_prefix('\n').unwrap_or(p); }
+            if i + 1 < parts.len() { p = p.strip_suffix('\n').unwrap_or(p); }
+            if i > 0 { out.push_str(IMAGE_MARK); }
+            out.push_str(p);
+        }
+        out
+    } else {
+        format!("{}{}", IMAGE_MARK.repeat(m.images.len()), msg_text(m))
+    };
+    if is_user && m.images.len() == 1 && s.ends_with(IMAGE_MARK) && s.len() > IMAGE_MARK.len() {
+        s.truncate(s.len() - IMAGE_MARK.len());
+        s.insert_str(0, IMAGE_MARK);
+    }
+    s
+}
+
+fn with_images(text: &str, count: usize) -> String {
+    if count == 0 { return text.into(); }
+    if text.contains("<image>") { return text.replace("<image>", IMAGE_MARK); }
+    format!("{}{text}", IMAGE_MARK.repeat(count))
+}
+
+fn encode_prompt_images(
+    tok: &Tokenizer,
+    text: &str,
+    images: &[&str],
+    mmproj: Option<&Path>,
+    ctx: usize,
+    raw_special: bool,
+    mut cache: Option<&mut std::collections::HashMap<u64, Vec<Vec<f32>>>>,
+) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+    let enc = |s: &str, bos: bool| -> Result<Vec<u32>> {
+        if raw_special { tok.encode_special(s, bos) } else { tok.encode(s) }
+    };
+    if images.is_empty() {
+        let ids = enc(text, raw_special)?;
+        ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx));
+        return Ok((ids, vec![]));
+    }
+    ensure!(text.matches(IMAGE_MARK).count() == images.len(), "image placeholder count differs from the number of images");
+    let mut projector: Option<crate::vision::VisionProjector> = None;
+    let img_end_ids = tok.encode(IMG_END)?;
+    ensure!(img_end_ids.len() == 1, "tokenizer has no single {IMG_END} token");
+    let img_end_id = img_end_ids[0];
+    let hashes = image_hashes(images);
+    let mut parts = text.split(IMAGE_MARK);
+    let mut ids = enc(parts.next().unwrap(), raw_special)?;
+    let mut features = Vec::new();
+    for ((src, &key), rest) in images.iter().zip(&hashes).zip(parts) {
+        ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for nemochonk");
+        let tail = tok.encode(rest)?;
+        let cached = cache.as_deref().and_then(|c| c.get(&key).cloned());
+        let block = if let Some(b) = cached {
+            let total = ids.len() + b.len() + 1 + tail.len();
+            ensure!(total < ctx, "{}", crate::serve::too_long(total, ctx));
+            b
+        } else {
+            let p = match &mut projector {
+                Some(p) => p,
+                None => {
+                    let p = crate::vision::VisionProjector::open(mmproj.context("NemoChonk image input needs a pixtral --mmproj")?)?;
+                    ensure!(p.cfg().kind == crate::vision::ProjectorKind::Pixtral, "expected a pixtral projector, got {}", p.cfg().projector_type);
+                    crate::vision::validate_projection(p.cfg(), N_EMBD)?;
+                    projector.insert(p)
+                }
+            };
+            let img = crate::vision::load_image(src)?;
+            let (n_img, _) = p.count_tokens(img.width() as usize, img.height() as usize)?;
+            let total = ids.len() + n_img + 1 + tail.len();
+            ensure!(total < ctx, "{}", crate::serve::too_long(total, ctx));
+            let (block, _, _) = crate::vision::encode_image(p, &img)?;
+            if let Some(c) = cache.as_deref_mut() {
+                if c.len() >= 4 { c.clear(); }
+                c.insert(key, block.clone());
+            }
+            block
+        };
+        ids.extend(std::iter::repeat_n(IMAGE, block.len()));
+        features.extend(block);
+        ids.push(img_end_id);
+        ids.extend(tail);
+    }
+    Ok((ids, features))
+}
+
+fn image_hashes(images: &[&str]) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    images.iter().map(|s| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }).collect()
+}
 
 /// The prompt ends inside a thinking block: the last message is the assistant's, with reasoning and no text or calls
 /// (llama.cpp's reasoning continuation).
@@ -271,15 +383,24 @@ fn show(s: &str) -> bool {
 }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, smp: Sampler) -> Result<()> {
+    generate_images(g, prompt, n, smp, &[], None)
+}
+
+/// `rustingstrata generate` with optional `--image` inputs encoded through a Pixtral `--mmproj` (on GPU or CPU).
+pub fn generate_images(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, images: &[String], mmproj: Option<&Path>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
+    let max_ctx = crate::ctx_limit(
+        g.get(&format!("{}.context_length", super::ARCH))?.as_u64().context("nemochonk.context_length")? as usize,
+    );
+    let prompt_text = with_images(prompt, images.len());
+    let imgs: Vec<&str> = images.iter().map(String::as_str).collect();
+    // Encode images before uploading the 95B text model so the vision encoder gets full GPU headroom on CLI runs.
+    let (ids, features) = encode_prompt_images(&tok, &prompt_text, &imgs, mmproj, max_ctx, true, None)?;
     let mut m = NemoModel::for_inference(g)?;
-    let max_ctx = m.cfg.n_ctx;
-    let ids = tok.encode_special(prompt, true)?;
-    ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
-    let logits = m.prefill(&ids);
+    let logits = m.prefill_images(&ids, &features)?;
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
     let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
@@ -290,11 +411,17 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
 /// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize) -> Result<()> {
+    chat_images(g, system, n, effort, smp, budget, &[], None)
+}
+
+/// `rustingstrata chat` with optional `--image` inputs attached to the first user turn.
+pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, images: &[String], mmproj: Option<&Path>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::for_inference(g)?;
     let max_ctx = m.cfg.n_ctx;
     let mut rng = smp.rng;
+    let mut pending_images = images;
     let stdin = std::io::stdin();
     loop {
         print!("{}", crate::term::prompt());
@@ -303,20 +430,24 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         if stdin.lock().read_line(&mut line)? == 0 { break; }
         let line = line.trim_end();
         if line.is_empty() { continue; }
+        let turn_images = std::mem::take(&mut pending_images);
+        let imgs: Vec<&str> = turn_images.iter().map(String::as_str).collect();
         // First turn: the full template. Later turns: the cache holds everything up to the reply (thinking included),
         // so only the end token and the next user turn go in.
         let text = if m.toks.is_empty() {
-            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([Msg::new("user", line)]).collect();
+            let mut user = Msg::new("user", &with_images(line, turn_images.len()));
+            user.images = turn_images.to_vec();
+            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([user]).collect();
             render(&msgs, &[], effort)?
         } else {
             format!("{EOS_TEXT}[INST]{line}[/INST]")
         };
-        let ids = tok.encode(&text)?;
+        let (ids, features) = encode_prompt_images(&tok, &text, &imgs, mmproj, max_ctx.saturating_sub(m.toks.len()), false, None)?;
         if m.toks.len() + ids.len() >= max_ctx {
             println!("context is full ({max_ctx} tokens); restart the chat");
             break;
         }
-        let logits = m.prefill(&ids);
+        let logits = m.prefill_images(&ids, &features)?;
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
@@ -365,10 +496,11 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
-/// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images encode through a Pixtral
+/// `--mmproj` on GPU or CPU. The recurrent state and the K/V cannot be cut back, so the cache is reused only when the
+/// new prompt (and any image sources) starts with every token fed so far, else the model starts over.
+#[allow(clippy::too_many_arguments)]
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<PathBuf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::for_inference(g)?;
@@ -376,18 +508,31 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let mut seq = 0u64;
+    let mut cached_imgs: Vec<u64> = Vec::new();
+    let mut img_cache: std::collections::HashMap<u64, Vec<Vec<f32>>> = std::collections::HashMap::new();
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);
         seq += 1;
-        let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+        let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
+        let hashes = image_hashes(&imgs);
+        let (ids, features) = encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut img_cache))?;
+        ensure!(!ids.is_empty(), "cannot encode prompt");
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let same_imgs = hashes.starts_with(&cached_imgs) && (imgs.is_empty() || hashes == cached_imgs);
+        let keep = if same_imgs && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+            m.toks.len()
+        } else {
+            m.reset();
+            cached_imgs.clear();
+            0
+        };
+        let skip_feats = ids[..keep].iter().filter(|&&id| id == IMAGE).count();
+        cached_imgs = hashes;
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        let logits = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], &features[skip_feats..]))?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -474,7 +619,15 @@ mod tests {
         assert!(render(&[m("user", "a"), m("system", "b")], &[], "low").is_err());
         let mut img = m("user", "a");
         img.images.push("x".into());
-        assert!(render(&[img], &[], "low").is_err());
+        assert_eq!(render(&[img], &[], "low").unwrap(),
+            format!("<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"low\"}}[/MODEL_SETTINGS][INST]{IMAGE_MARK}a[/INST]"));
+        let mut trailing = m("user", &format!("describe\n{IMAGE_MARK}"));
+        trailing.images.push("x".into());
+        assert_eq!(render(&[trailing], &[], "low").unwrap(),
+            format!("<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"low\"}}[/MODEL_SETTINGS][INST]{IMAGE_MARK}describe[/INST]"));
+        let mut sys_img = m("system", "s");
+        sys_img.images.push("x".into());
+        assert!(render(&[sys_img, m("user", "a")], &[], "low").is_err());
     }
 
     #[test]

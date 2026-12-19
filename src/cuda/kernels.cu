@@ -4189,18 +4189,36 @@ extern "C" __global__ void vit_rope(float* x, int nh, int hd, int m, int mx, flo
     }
 }
 
+// Pixtral 2D vision RoPE: row-major patch grid of width pw (px = t % pw, py = t / pw). NeoX split-half pairs
+// (i, i + hd/2); first hd/4 rotate by py with even base frequencies base^(-4*i/hd), second hd/4 by px with odd
+// frequencies base^(-(4*k+2)/hd).
+extern "C" __global__ void vit_rope_pixtral(float* x, int nh, int hd, int pw, float base) {
+    const int t = blockIdx.x, half = hd / 2, sec = half / 2;
+    const int px = t % pw, py = t / pw;
+    float* xr = x + (size_t)t * nh * hd;
+    for (int j = threadIdx.x; j < nh * half; j += blockDim.x) {
+        const int h = j / half, i = j % half;
+        const int pos = i < sec ? py : px;
+        const int m = i < sec ? 2 * i : 2 * (i - sec) + 1;
+        float sn, cs;
+        sincosf((float)pos * powf(base, -2.0f * (float)m / (float)hd), &sn, &cs);
+        float* r = xr + h * hd;
+        const float a = r[i], b = r[i + half];
+        r[i] = a * cs - b * sn;
+        r[i + half] = a * sn + b * cs;
+    }
+}
+
 // Vision encoder attention: each of the n query rows sees all n keys, no mask. q, k, v and out are f32 [n][nh][hd],
 // A block takes 32 query rows of head blockIdx.y (8 a warp) and walks the keys 32 at a time through shared memory,
-// one key a lane, with an online softmax. The 8 rows of a warp share each K and V load; the probabilities go through
-// shared memory, and each lane keeps its own part of the softmax sum until the end. A key row takes hd + 1 floats so
-// the 32 lanes, each on its own key, hit 32 banks. Shared memory: (64 * hd + 32 * (hd + 1) + 1024) floats.
+// one key a lane, with an online softmax. The 8 rows of a warp share each K and V load; K and V reuse the same
+// shared-memory slab so hd=128 fits inside 48 KiB on every SM (36.1 KiB). Shared memory: (32 * hd + 32 * (hd + 1) + 1024) floats.
 extern "C" __global__ void vit_attn(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
     extern __shared__ float sm[];
     float* qs = sm;
-    float* vs = qs + 32 * hd;
-    float* ks = vs + 32 * hd;
+    float* kv = qs + 32 * hd;
     const int h = blockIdx.y, q0 = blockIdx.x * 32, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    float* ps = ks + 32 * (hd + 1) + w * 256;
+    float* ps = kv + 32 * (hd + 1) + w * 256;
     const float* qw = qs + w * 8 * hd;
     const size_t ld = (size_t)nh * hd;
     for (int i = threadIdx.x; i < 32 * hd; i += blockDim.x) {
@@ -4220,12 +4238,11 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
             const int r = i / hd, d = i - r * hd;
             const bool in = k0 + r < n;
             const size_t g = (k0 + r) * ld + h * hd + d;
-            ks[r * (hd + 1) + d] = in ? k[g] : 0.f;
-            vs[i] = in ? v[g] : 0.f;
+            kv[r * (hd + 1) + d] = in ? k[g] : 0.f;
         }
         __syncthreads();
         const bool valid = k0 + lane < n;
-        const float* kr = ks + lane * (hd + 1);
+        const float* kr = kv + lane * (hd + 1);
         float s[8];
 #pragma unroll
         for (int r = 0; r < 8; r++) s[r] = 0.f;
@@ -4246,9 +4263,16 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
             for (int c = 0; c < 4; c++) o[r][c] *= corr;
             ps[r * 32 + lane] = p;
         }
-        __syncwarp();
+        __syncthreads();
+        for (int i = threadIdx.x; i < 32 * hd; i += blockDim.x) {
+            const int r = i / hd, d = i - r * hd;
+            const bool in = k0 + r < n;
+            const size_t g = (k0 + r) * ld + h * hd + d;
+            kv[i] = in ? v[g] : 0.f;
+        }
+        __syncthreads();
         for (int j = 0; j < 32; j++) {
-            const float* vr = vs + j * hd;
+            const float* vr = kv + j * hd;
 #pragma unroll
             for (int c = 0; c < 4; c++) {
                 if (lane + 32 * c >= hd) continue;
@@ -4257,7 +4281,6 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
                 for (int r = 0; r < 8; r++) o[r][c] += ps[r * 32 + j] * vv;
             }
         }
-        __syncwarp();
     }
 #pragma unroll
     for (int r = 0; r < 8; r++) {

@@ -2,7 +2,7 @@
 pub mod chat;
 mod device;
 pub mod forward {
-    pub use super::Model as NemoModel;
+    pub use super::{IMAGE, Model as NemoModel, N_EMBD};
 }
 mod kv;
 use crate::{
@@ -18,7 +18,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 pub const CHUNK: usize = 1024;
 pub const ARCH: &str = "nemochonk";
+/// Sentinel token id for an image embedding row passed through `prefill_images`.
+pub const IMAGE: u32 = u32::MAX;
 const D: usize = 3072;
+pub const N_EMBD: usize = D;
 const H: usize = 24;
 const K: usize = 128;
 const V: usize = 64;
@@ -1357,14 +1360,28 @@ impl Model<'_> {
         self.prefill(&[id])
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
+        self.prefill_images(ids, &[]).expect("text-only prefill has no image rows")
+    }
+    /// Feed prompt tokens with pre-encoded image embedding rows at each `IMAGE` sentinel (works on both GPU and CPU).
+    pub fn prefill_images(&mut self, ids: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
+        ensure!(
+            ids.iter().filter(|&&id| id == IMAGE).count() == images.len(),
+            "image token count mismatch"
+        );
+        ensure!(
+            images.iter().all(|row| row.len() == D),
+            "wrong NemoChonk image embedding width (expected {D})"
+        );
         if ids.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         self.toks.extend_from_slice(ids);
-        if let Some(pool) = self.pool.clone() {
-            return pool.install(|| self.forward(ids));
-        }
-        self.forward(ids)
+        let logits = if let Some(pool) = self.pool.clone() {
+            pool.install(|| self.forward(ids, images))
+        } else {
+            self.forward(ids, images)
+        };
+        Ok(logits)
     }
     /// Limit simultaneous cold expert pins when the checkpoint exceeds host memory.
     pub fn chunk_size(&self) -> usize {
@@ -1385,13 +1402,18 @@ impl Model<'_> {
             CHUNK
         }
     }
-    fn forward(&mut self, ids: &[u32]) -> Vec<f32> {
+    fn forward(&mut self, ids: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
         let mut last = vec![];
+        let mut features = images.iter();
         for chunk in ids.chunks(self.chunk_size()) {
             let n = chunk.len();
             let mut emb_flat = vec![0.; n * D];
             for (&id, dst) in chunk.iter().zip(emb_flat.chunks_exact_mut(D)) {
-                self.emb.row_into(id as usize, dst);
+                if id == IMAGE {
+                    dst.copy_from_slice(features.next().unwrap());
+                } else {
+                    self.emb.row_into(id as usize, dst);
+                }
             }
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n) {
                 if let Some(table) = &mut self.lookup {

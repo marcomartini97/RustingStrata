@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; uint nh; uint hd; uint pw; float base; } p;
+
+// Pixtral 2D vision RoPE on x [n][nh][hd] in row-major patch order (px = t % pw, py = t / pw).
+// NeoX split-half pairs (i, i + hd/2); first hd/4 rotate by py with even base frequencies base^(-4*i/hd),
+// second hd/4 by px with odd frequencies base^(-(4*k+2)/hd).
+void main() {
+    uint t = gl_WorkGroupID.x, half_ = p.hd / 2, sec = half_ / 2;
+    uint px = t % p.pw, py = t / p.pw;
+    uint xo = t * p.nh * p.hd;
+    for (uint j = gl_LocalInvocationID.x; j < p.nh * half_; j += 256) {
+        uint h = j / half_, i = j % half_;
+        float pos = float(i < sec ? py : px);
+        uint m = i < sec ? 2u * i : 2u * (i - sec) + 1u;
+        float theta = pos * pow(p.base, -2.0 * float(m) / float(p.hd));
+        float sn = sin(theta), cs = cos(theta);
+        uint r = xo + h * p.hd + i;
+        float a = p.x.v[r], b = p.x.v[r + half_];
+        p.x.v[r] = a * cs - b * sn;
+        p.x.v[r + half_] = a * sn + b * cs;
+    }
+}
