@@ -92,7 +92,7 @@ impl<'a> DsModel<'a> {
             } else { crate::hy4::forward::run_experts(&on_cpu, cur, lim, n) };
             (out, t.elapsed().as_secs_f32())
         };
-        let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { rayon::join(gpu_side, cpu_side) };
+        let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { crate::overlap::join(gpu_side, cpu_side) };
         PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         if n_miss > 0 { self.balance(false, tg, tc); }
         for j in 0..n { out[j] += a[j] + b[j]; }
@@ -353,7 +353,7 @@ impl<'a> DsModel<'a> {
             } else { on_cpu.par_iter().map(expert).collect::<Vec<_>>() };
             (out, t.elapsed().as_secs_f32())
         };
-        let ((a, gsum, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu(), cpu()) } else { rayon::join(gpu, cpu) };
+        let ((a, gsum, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu(), cpu()) } else { crate::overlap::join(gpu, cpu) };
         if n_miss > 0 { self.balance(true, tg, tc); }
         PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[13].fetch_add((tc * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);

@@ -91,6 +91,13 @@ impl InkWorker {
         self.seq
     }
 
+    pub(crate) fn wait_routed(&self, il: usize) -> anyhow::Result<()> {
+        let base = il * self.layout.stride;
+        crate::cpu_worker::wait_routed(self.seq, |word| unsafe {
+            (self.host as *const u32).add(base + word).read_volatile()
+        }, self.thread.as_ref())
+    }
+
     /// Mailbox of run `il` on the device.
     pub fn mb(&self, il: usize) -> u64 { self.dev + (4 * il * self.layout.stride) as u64 }
 

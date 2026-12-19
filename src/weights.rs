@@ -819,14 +819,19 @@ pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> u
 fn initial_preload_affinity() -> &'static (Option<[u64; 16]>, usize) {
     static AFFINITY: std::sync::OnceLock<(Option<[u64; 16]>, usize)> = std::sync::OnceLock::new();
     AFFINITY.get_or_init(|| {
-        unsafe extern "C" { fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32; }
-        let mut set = [0u64; 16];
-        let mask = unsafe {
-            (sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) == 0).then_some(set)
-        };
+        let mask = current_affinity();
         let avail = std::thread::available_parallelism().map_or(1, |k| k.get());
         (mask, avail)
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_affinity() -> Option<[u64; 16]> {
+    unsafe extern "C" { fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32; }
+    let mut set = [0u64; 16];
+    unsafe {
+        (sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) == 0).then_some(set)
+    }
 }
 
 #[cfg(target_os = "linux")]

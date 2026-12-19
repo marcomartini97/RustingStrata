@@ -805,8 +805,7 @@ impl GpuModel<'_> {
         // n_layer) is stored plain (`config::Hadamard::from_gguf`).
         let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
-        let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
-            .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        let fixed_cpu_frac = self.fixed_cpu_frac;
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
@@ -1420,11 +1419,17 @@ impl GpuModel<'_> {
                     // has its own), beside the host side of the staging copies below.
                     let m = self.m;
                     let balance = cpu.is_some() && fixed_cpu_frac.is_none();
+                    let overlap = crate::overlap::enabled();
+                    let mut cpu_out = None;
+                    if !overlap && let Some((pairs, hs)) = cpu.as_ref() {
+                        g.sync()?;
+                        let start = std::time::Instant::now();
+                        cpu_out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed()));
+                    }
                     let mut timer = if balance { g.device_timer()? } else { None };
                     let start = std::time::Instant::now();
-                    let mut cpu_out = None;
                     let gpu_time = rayon::in_place_scope(|sc| -> anyhow::Result<_> {
-                        if let Some((pairs, hs)) = cpu.as_ref() {
+                        if overlap && let Some((pairs, hs)) = cpu.as_ref() {
                             let out = &mut cpu_out;
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }

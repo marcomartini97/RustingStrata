@@ -621,7 +621,7 @@ impl<'a> Hy4Model<'a> {
                     let list: Vec<_> = on_gpu.iter().map(|&(g, e, w)| (if g.gpu.is_some() { g } else { on(gexps, e) }, on(uexps, e), on(dexps, e), w)).collect();
                     (run_experts(&list, rin, clamp, nl), t.elapsed().as_secs_f32())
                 };
-                let ((a, tg), (b, tc)) = rayon::join(gpu_side, || timed(&on_cpu));
+                let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, || timed(&on_cpu));
                 let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
                 self.tr("ffn_moe_out", il as i32, &mix);
@@ -719,7 +719,7 @@ impl<'a> Hy4Model<'a> {
                     }).collect();
                     (out, t.elapsed().as_secs_f32())
                 };
-                let ((a, tg), (b, tc)) = rayon::join(gpu, cpu);
+                let ((a, tg), (b, tc)) = crate::overlap::join(gpu, cpu);
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
                 // Each token sums its experts in its own selection order, as `ffn` does.
                 let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();

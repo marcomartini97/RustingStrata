@@ -746,7 +746,7 @@ impl Device {
             let last = std::mem::replace(&mut self.graph_keys[argmax as usize], key);
             if last != 0 && last != key { be.graph_drop(last)?; }
             if !self.seg_graph {
-                be.graph(key, &mut || {
+                be.expert_graph(self.pool.is_some(), key, &mut || {
                     let prof = std::env::var_os("STRATA_DS_PROF").is_some() && !be.capturing();
                     let mut tt = std::time::Instant::now();
                     let mut nb = 0usize;
@@ -810,7 +810,7 @@ impl Device {
                 }
                 if prof { be.sync()?; m.lap(1, tt); tt = std::time::Instant::now(); }
                 let n_pre = nb;
-                be.graph(key, &mut || {
+                be.expert_graph(self.pool.is_some(), key, &mut || {
                     let mut nb = n_pre;
                     be.dtod(&self.scr, (self.s.cur - o) as usize, &self.scr, (self.s.prelude - o) as usize, 4 * n)?;
                     for pass in 0..c.loop_count {
@@ -894,7 +894,7 @@ impl Device {
             if last != 0 && last != key { be.graph_drop(last)?; }
             be.put(&[pos as i32], &self.scr, ((self.s.pos - o) / 4) as usize)?;
             let mut ran = false;
-            be.graph(key, &mut || {
+            be.expert_graph(self.pool.is_some(), key, &mut || {
                 ran = true;
                 self.s = s0;
                 let mut nb = n_pre;
@@ -2043,6 +2043,10 @@ impl Device {
         let gsc_a = if gu_sc != 0 { s.ids + f(2 * k) } else { 0 };
         be.ink_route(s.rlogits, pl.bias.addr(), s.ids, s.wc, gu_sc, dn_sc, gsc_a, c.n_expert, k, c.exp_scale, 1)?;
         be.ink_slots(s.ids, s.wc, pl.table_dev.addr(), slots, s.wh, s.hn, mb, n, pool.worker.layout.h, s.step, k)?;
+        if !crate::overlap::enabled() {
+            be.sync()?;
+            pool.worker.wait_routed(il)?;
+        }
         let ((gt, gr, gc), (dt, dr, dc)) = (pl.gu, pl.dn);
         be.moe_gemv(gt, gr, gc, base, stride, slots, k, s.hn, n, k, s.y, None, s.xh)?;
         if dt.float_x() {
@@ -2132,7 +2136,7 @@ impl Device {
             (run_experts(&on_cpu, &hn, c), t.elapsed().as_secs_f32())
         };
         let remote_side = || (!remote.is_empty()).then(|| run_experts(&remote, &hn, c));
-        let (gpu, ((cpu, tc), rem)) = rayon::join(gpu_side, || rayon::join(cpu_side, remote_side));
+        let (gpu, ((cpu, tc), rem)) = crate::overlap::join(gpu_side, || crate::overlap::join(cpu_side, remote_side));
         let d = lock();
         let be = &*d.parts[0].be;
         match gpu {

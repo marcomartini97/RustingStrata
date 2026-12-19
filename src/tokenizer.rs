@@ -250,6 +250,8 @@ impl Tokenizer {
             // LFM2/LFM3 use the Llama 3 split, which is the same regex.
             "glm4" | "glm5" | "chatglm-bpe" | "lfm2" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
+            // Tekken v15 splits on ASCII case boundaries and groups digits from the right.
+            "tekken-num3" => &[r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
             "raon" => &[RAON_RE],
             _ => bail!("unsupported pre-tokenizer '{pre}'"),
         };
@@ -265,7 +267,7 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {

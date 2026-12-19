@@ -883,7 +883,11 @@ fn many_experts(path: &std::path::Path) {
         })).flatten().collect::<Vec<_>>();
         std::fs::write(routes.join(format!("ffn_moe_topk-{layer}.f32")), ids).unwrap();
     }
-    for (count, devices, share) in [(128, "0", "0"), (16, "0", "0"), (16, "0,0", "0"), (16, "0,0", "0.5")] {
+    for (count, devices, share, overlap) in [
+        (128, "0", "0", true), (16, "0", "0", true), (16, "0,0", "0", true),
+        (16, "0,0", "0.5", true), (16, "0", "0.5", false),
+    ] {
+        rusting_strata::overlap::configure(Some(overlap));
         set("STRATA_DS_DEVICES", Some(devices));
         set("STRATA_DS_CPU_SHARE", Some(share));
         set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
@@ -928,6 +932,7 @@ fn many_experts(path: &std::path::Path) {
         mat::dev_free();
     }
     mat::dev_free();
+    rusting_strata::overlap::configure(None);
     if !expected.is_empty() {
         // A short request must publish its profile before the worker is
         // dropped. Reopen with a different GPU budget and fresh handles.

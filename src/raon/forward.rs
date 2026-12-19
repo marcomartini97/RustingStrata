@@ -355,7 +355,7 @@ fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], gate_beta: f32, value_b
         (false, true) => run_experts_gpu(&gpu_list, x, gate_beta, value_beta, n),
         (true, false) => run_experts_cpu(&cpu_list, x, gate_beta, value_beta, n),
         (false, false) => {
-            let (mut g, c) = rayon::join(
+            let (mut g, c) = crate::overlap::join(
                 || run_experts_gpu(&gpu_list, x, gate_beta, value_beta, n),
                 || run_experts_cpu(&cpu_list, x, gate_beta, value_beta, n),
             );
@@ -555,7 +555,7 @@ impl<'a> RaonModel<'a> {
         let (nh, hd) = (self.cfg.n_head, self.cfg.rda_hd);
         let d_inner = nh * hd;
         // Run heavy Q/K/V/G on GPU (or 1-shot CPU) while tiny BF16 beta/rda/f_a/f_b overlap on CPU.
-        let (qkvg, (beta_raw, rda_delta, mut decay)) = rayon::join(
+        let (qkvg, (beta_raw, rda_delta, mut decay)) = crate::overlap::join(
             || matvec_many(&[r.wq, r.wk, r.wv, r.g], cur, 0),
             || {
                 let mut br = vec![0.0f32; r.beta.rows];
@@ -929,7 +929,7 @@ impl<'a> RaonModel<'a> {
                     let (nh, hd) = (self.cfg.n_head, self.cfg.rda_hd);
                     let d_inner = nh * hd;
                     let nrefs: Vec<&[f32]> = normed_flat.chunks_exact(n).collect();
-                    let (qkvg, (b_all, d_all, fb_all)) = rayon::join(
+                    let (qkvg, (b_all, d_all, fb_all)) = crate::overlap::join(
                         || matvec_rows_sets(&[(r.wq, 0), (r.wk, 0), (r.wv, 0), (r.g, 0)], &normed_flat, nt),
                         || {
                             let b_all = matvec_rows(&r.beta, &nrefs);
@@ -1090,7 +1090,7 @@ impl<'a> RaonModel<'a> {
                 Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, shared, effort_steer } => {
                     let nrefs: Vec<&[f32]> = normed_flat.chunks_exact(n).collect();
                     let (logits_all, shared_gu) = if let Some((sg, su, _)) = shared {
-                        let (lg, sgu) = rayon::join(
+                        let (lg, sgu) = crate::overlap::join(
                             || matvec_rows(gate_inp, &nrefs),
                             || matvec_rows_sets(&[(*sg, 0), (*su, 0)], &normed_flat, nt),
                         );
@@ -1290,7 +1290,7 @@ impl<'a> RaonModel<'a> {
                             (false, true) => y_all = run_gpu_grp(&gpu_grp),
                             (true, false) => y_all = run_cpu_grp(&cpu_grp),
                             (false, false) => {
-                                let (mut gy, cy) = rayon::join(|| run_gpu_grp(&gpu_grp), || run_cpu_grp(&cpu_grp));
+                                let (mut gy, cy) = crate::overlap::join(|| run_gpu_grp(&gpu_grp), || run_cpu_grp(&cpu_grp));
                                 for (a, b) in gy.iter_mut().zip(&cy) { *a += b; }
                                 y_all = gy;
                             }

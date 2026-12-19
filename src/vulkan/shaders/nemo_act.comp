@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; uint n; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float a = 16.0 * tanh(clamp(p.x.v[i] * 0.0625, 0.0, 10.0));
+    p.x.v[i] = a * a;
+}

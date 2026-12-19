@@ -1,0 +1,803 @@
+//! MXFP4 prefill. Each lane is a different token routed to the same expert.
+//! The lanes share every weight load, nibble lookup and scale.
+use super::{Q8K, avx2};
+use std::arch::x86_64::*;
+
+#[cfg(any(
+    test,
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))
+))]
+#[repr(C, align(64))]
+struct Block<const T: usize> {
+    // Eight runs of four activation bytes per token, in VNNI lane order.
+    q: [[[i8; 4]; T]; 8],
+    bias: [i32; T],
+    scale: [f32; T],
+}
+
+#[cfg(any(
+    test,
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))
+))]
+fn pack<const T: usize>(inputs: &[&[Q8K]], blocks: usize) -> Vec<Block<T>> {
+    (0..blocks)
+        .map(|i| {
+            let mut b = Block {
+                q: [[[0; 4]; T]; 8],
+                bias: [0; T],
+                scale: [0.; T],
+            };
+            for (u, input) in inputs.iter().enumerate() {
+                let x = &input[i / 8];
+                let j = i % 8;
+                for k in 0..8 {
+                    let p = j * 32 + k * 4;
+                    b.q[k][u].copy_from_slice(&x.qs[p..p + 4]);
+                }
+                // dpbusd takes unsigned weights. Shift the table by 12, then undo the shift exactly.
+                b.bias[u] = -12 * (x.bs[2 * j] as i32 + x.bs[2 * j + 1] as i32);
+                b.scale[u] = x.d;
+            }
+            b
+        })
+        .collect()
+}
+
+const SCALES: [f32; 256] = {
+    let mut scales = [0.; 256];
+    let mut i = 0;
+    while i < 256 {
+        scales[i] = crate::quant::mxfp4_scale(i as u8);
+        i += 1;
+    }
+    scales
+};
+
+#[cfg(any(
+    test,
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))
+))]
+pub(crate) const TILE: usize = if cfg!(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+)) {
+    16
+} else {
+    8
+};
+
+#[cfg(any(
+    test,
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))
+))]
+#[inline(always)]
+fn dot8(row: &[u8], x: &[Block<8>]) -> [f32; 8] {
+    unsafe {
+        let lut = _mm256_add_epi8(
+            _mm256_set1_epi8(12),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast())),
+        );
+        let mut acc = _mm256_setzero_ps();
+        for (w, b) in row.chunks_exact(17).zip(x) {
+            let packed = _mm256_broadcastsi128_si256(_mm_loadu_si128(w[1..].as_ptr().cast()));
+            let mut d = [
+                _mm256_load_si256(b.bias.as_ptr().cast()),
+                _mm256_setzero_si256(),
+            ];
+            for (half, bits) in [packed, _mm256_srli_epi16::<4>(packed)]
+                .into_iter()
+                .enumerate()
+            {
+                let v = _mm256_shuffle_epi8(lut, _mm256_and_si256(bits, _mm256_set1_epi8(15)));
+                let words = [
+                    _mm256_shuffle_epi32::<0>(v),
+                    _mm256_shuffle_epi32::<85>(v),
+                    _mm256_shuffle_epi32::<170>(v),
+                    _mm256_shuffle_epi32::<255>(v),
+                ];
+                for (j, a) in words.into_iter().enumerate() {
+                    let q = _mm256_load_si256(b.q[4 * half + j].as_ptr().cast());
+                    #[cfg(all(target_feature = "avx512vl", target_feature = "avx512vnni"))]
+                    {
+                        d[half] = _mm256_dpbusd_epi32(d[half], a, q);
+                    }
+                    #[cfg(not(all(target_feature = "avx512vl", target_feature = "avx512vnni")))]
+                    {
+                        d[half] = _mm256_add_epi32(
+                            d[half],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(a, q), _mm256_set1_epi16(1)),
+                        );
+                    }
+                }
+            }
+            let scale = _mm256_set1_ps(SCALES[w[0] as usize]);
+            let value = _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_add_epi32(d[0], d[1])));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(value, _mm256_load_ps(b.scale.as_ptr())));
+        }
+        std::mem::transmute(acc)
+    }
+}
+
+#[cfg(all(
+    test,
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+#[inline(always)]
+fn dot16<const R: usize>(rows: &[u8], stride: usize, x: &[Block<16>]) -> [[f32; 16]; R] {
+    unsafe {
+        let lut = _mm512_add_epi8(
+            _mm512_set1_epi8(12),
+            _mm512_broadcast_i32x4(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast())),
+        );
+        assert_eq!(rows.len(), R * stride);
+        assert!(x.len() <= stride / 17);
+        let mut sums = [_mm512_setzero_ps(); R];
+        for (i, b) in x.iter().enumerate() {
+            // The input holds R full rows of stride bytes and at least x.len() blocks per row.
+            let ws = rows.as_ptr().add(17 * i);
+            for (r, acc) in sums.iter_mut().enumerate() {
+                let w = std::slice::from_raw_parts(ws.add(r * stride), 17);
+                let packed = _mm512_broadcast_i32x4(_mm_loadu_si128(w[1..].as_ptr().cast()));
+                let mut d = [
+                    _mm512_load_si512(b.bias.as_ptr().cast()),
+                    _mm512_setzero_si512(),
+                ];
+                for (half, bits) in [packed, _mm512_srli_epi16::<4>(packed)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let v = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, _mm512_set1_epi8(15)));
+                    let words = [
+                        _mm512_shuffle_epi32::<0>(v),
+                        _mm512_shuffle_epi32::<85>(v),
+                        _mm512_shuffle_epi32::<170>(v),
+                        _mm512_shuffle_epi32::<255>(v),
+                    ];
+                    for (j, a) in words.into_iter().enumerate() {
+                        let q = _mm512_load_si512(b.q[4 * half + j].as_ptr().cast());
+                        d[half] = _mm512_dpbusd_epi32(d[half], a, q);
+                    }
+                }
+                let scale = _mm512_set1_ps(SCALES[w[0] as usize]);
+                let value = _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_add_epi32(d[0], d[1])));
+                *acc = _mm512_add_ps(*acc, _mm512_mul_ps(value, _mm512_load_ps(b.scale.as_ptr())));
+            }
+        }
+        sums.map(|v| std::mem::transmute(v))
+    }
+}
+
+/// Project a run of tokens through one expert, returning token-major rows.
+#[cfg(any(
+    test,
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))
+))]
+pub(crate) fn project(data: &[u8], rows: usize, scale: f32, inputs: &[&[Q8K]], out: &mut [f32]) {
+    let stride = data.len() / rows;
+    for (xs, dst) in inputs.chunks(TILE).zip(out.chunks_mut(rows * TILE)) {
+        #[cfg(all(
+            test,
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni"
+        ))]
+        if xs.len() > 8 {
+            let blocks = pack(xs, stride / 17);
+            // The down projection's activation tile exceeds L1. Share it across two output rows.
+            if stride >= 1024 && rows % 2 == 0 {
+                for (r, w) in data.chunks_exact(2 * stride).enumerate() {
+                    let [a, b] = dot16(w, stride, &blocks);
+                    for u in 0..xs.len() {
+                        dst[u * rows + 2 * r] = a[u] * scale;
+                        dst[u * rows + 2 * r + 1] = b[u] * scale;
+                    }
+                }
+            } else {
+                for (r, w) in data.chunks_exact(stride).enumerate() {
+                    let [d] = dot16(w, stride, &blocks);
+                    for u in 0..xs.len() {
+                        dst[u * rows + r] = d[u] * scale;
+                    }
+                }
+            }
+            continue;
+        }
+        if xs.len() <= 2 {
+            for (x, y) in xs.iter().zip(dst.chunks_exact_mut(rows)) {
+                for (w, o) in data.chunks_exact(stride).zip(y) {
+                    *o = avx2::dot_mxfp4(w, x) * scale;
+                }
+            }
+        } else {
+            let blocks = pack(xs, stride / 17);
+            for (r, w) in data.chunks_exact(stride).enumerate() {
+                let d = dot8(w, &blocks);
+                for u in 0..xs.len() {
+                    dst[u * rows + r] = d[u] * scale;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+pub(crate) const MAX_FUSED: usize = 128;
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+#[repr(C, align(64))]
+#[derive(Clone)]
+struct Group16U {
+    q: [[[[u8; 4]; 16]; 8]; 8],
+    scale: [f32; 16],
+}
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+pub(crate) struct ExpertScratch {
+    up_tiles: Vec<Vec<Group16U>>,
+    down_tiles: Vec<Vec<Group16U>>,
+    strip: Vec<[[f32; 16]; 256]>,
+    small: Vec<f32>,
+}
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+impl ExpertScratch {
+    pub(crate) fn new(lat: usize, ff: usize) -> Self {
+        let max_tiles = MAX_FUSED / 16;
+        let zero_grp = Group16U {
+            q: [[[[0; 4]; 16]; 8]; 8],
+            scale: [0.; 16],
+        };
+        Self {
+            up_tiles: vec![vec![zero_grp.clone(); lat / 256]; max_tiles],
+            down_tiles: vec![vec![zero_grp; ff / 256]; max_tiles],
+            strip: vec![[[0.; 16]; 256]; max_tiles],
+            small: vec![0.; 2 * ff],
+        }
+    }
+}
+
+/// Fast AVX-512 soft-capped squared ReLU: `x > 0 ? (16 * tanh(x / 16))^2 : 0`.
+/// Max relative error vs libm `tanh` is < 2e-6 across all finite inputs.
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+unsafe fn activate16(x: __m512) -> __m512 {
+    unsafe {
+        let zero = _mm512_setzero_ps();
+        let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, zero);
+        // Clamp z = -2 * (x / 16) = -0.125 * x into [-18, 0] (tanh(9) == 1.0 in f32).
+        let z = _mm512_max_ps(
+            _mm512_mul_ps(x, _mm512_set1_ps(-0.125)),
+            _mm512_set1_ps(-18.0),
+        );
+        let n = _mm512_roundscale_ps::<0>(_mm512_mul_ps(z, _mm512_set1_ps(1.4426950408889634)));
+        let r = _mm512_fnmadd_ps(
+            n,
+            _mm512_set1_ps(1.428606765330187e-6),
+            _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125), z),
+        );
+        let mut p = _mm512_set1_ps(1.3888889e-3);
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.333333e-3));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1666668e-2));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666667e-1));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
+        let ni = _mm512_cvtps_epi32(n);
+        let pow2 = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
+            ni,
+            _mm512_set1_epi32(127),
+        )));
+        let e = _mm512_mul_ps(p, pow2);
+        let one = _mm512_set1_ps(1.0);
+        let num = _mm512_sub_ps(one, e);
+        let den = _mm512_add_ps(one, e);
+        let r0 = _mm512_rcp14_ps(den);
+        let inv = _mm512_mul_ps(r0, _mm512_fnmadd_ps(den, r0, _mm512_set1_ps(2.0)));
+        let a = _mm512_mul_ps(_mm512_set1_ps(16.0), _mm512_mul_ps(num, inv));
+        _mm512_maskz_mov_ps(pos, _mm512_mul_ps(a, a))
+    }
+}
+
+pub(crate) fn activate_slice(x: &mut [f32]) {
+    #[cfg(target_feature = "avx512f")]
+    {
+        let mut chunks = x.chunks_exact_mut(16);
+        for c in &mut chunks {
+            unsafe {
+                let v = _mm512_loadu_ps(c.as_ptr());
+                _mm512_storeu_ps(c.as_mut_ptr(), activate16(v));
+            }
+        }
+        for v in chunks.into_remainder() {
+            *v = if *v > 0. {
+                (16. * (*v / 16.).tanh()).powi(2)
+            } else {
+                0.
+            };
+        }
+        return;
+    }
+    #[cfg(not(target_feature = "avx512f"))]
+    for v in x {
+        *v = if *v > 0. {
+            (16. * (*v / 16.).tanh()).powi(2)
+        } else {
+            0.
+        };
+    }
+}
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+#[inline(always)]
+unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
+    rows: &[u8],
+    stride: usize,
+    tiles: &[&[Group16U]],
+    out: &mut [[[f32; 16]; 4]],
+) {
+    unsafe {
+        let lut_s =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
+        let mask256 = _mm256_set1_epi8(15);
+        let zero256 = _mm256_setzero_si256();
+        let c12 = _mm256_set1_epi8(12);
+        let nt = tiles.len();
+        let ng = tiles[0].len();
+        debug_assert!(nt <= MAX_FUSED / 16);
+        debug_assert!(rows.len() == 4 * stride && ng * 136 <= stride);
+        let mut sums = [[_mm512_setzero_ps(); 4]; MAX_FUSED / 16];
+        let mut wbuf = [[[0i32; 8]; 4]; 8];
+        let mut wbias = [[0i32; 4]; 8];
+        let mut scs = [[0f32; 4]; 8];
+
+        for g in 0..ng {
+            for j in 0..8 {
+                let ws = rows.as_ptr().add(17 * (g * 8 + j));
+                for r in 0..4 {
+                    let wp = ws.add(r * stride);
+                    scs[j][r] = *SCALES.get_unchecked(*wp as usize);
+                    let p128 = _mm_loadu_si128(wp.add(1).cast());
+                    let p256 = _mm256_and_si256(
+                        _mm256_set_m128i(_mm_srli_epi16::<4>(p128), p128),
+                        mask256,
+                    );
+                    let vs = _mm256_shuffle_epi8(lut_s, p256);
+                    _mm256_storeu_si256(wbuf[j][r].as_mut_ptr().cast(), vs);
+                    if WITH_BIAS {
+                        let sad = _mm256_sad_epu8(_mm256_add_epi8(vs, c12), zero256);
+                        let a = _mm_add_epi64(
+                            _mm256_castsi256_si128(sad),
+                            _mm256_extracti128_si256::<1>(sad),
+                        );
+                        let b = _mm_add_epi64(a, _mm_unpackhi_epi64(a, a));
+                        wbias[j][r] = 49152 - (_mm_cvtsi128_si32(b) << 7);
+                    }
+                }
+            }
+            let mut t = 0;
+            while t + 1 < nt {
+                let g0 = &tiles[t][g];
+                let g1 = &tiles[t + 1][g];
+                let mut gs0 = [_mm512_setzero_ps(); 4];
+                let mut gs1 = [_mm512_setzero_ps(); 4];
+                for j in 0..8 {
+                    let mut d0 = [_mm512_setzero_si512(); 4];
+                    let mut d1 = [_mm512_setzero_si512(); 4];
+                    if WITH_BIAS {
+                        for r in 0..4 {
+                            let vb = _mm512_set1_epi32(wbias[j][r]);
+                            d0[r] = vb;
+                            d1[r] = vb;
+                        }
+                    }
+                    for k in 0..8 {
+                        let q0 = _mm512_load_si512(g0.q[j][k].as_ptr().cast());
+                        let q1 = _mm512_load_si512(g1.q[j][k].as_ptr().cast());
+                        for r in 0..4 {
+                            let w = _mm512_set1_epi32(wbuf[j][r][k]);
+                            d0[r] = _mm512_dpbusd_epi32(d0[r], q0, w);
+                            d1[r] = _mm512_dpbusd_epi32(d1[r], q1, w);
+                        }
+                    }
+                    for r in 0..4 {
+                        let sc = _mm512_set1_ps(scs[j][r]);
+                        gs0[r] = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(d0[r]), gs0[r]);
+                        gs1[r] = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(d1[r]), gs1[r]);
+                    }
+                }
+                let xd0 = _mm512_load_ps(g0.scale.as_ptr());
+                let xd1 = _mm512_load_ps(g1.scale.as_ptr());
+                for r in 0..4 {
+                    sums[t][r] = _mm512_fmadd_ps(gs0[r], xd0, sums[t][r]);
+                    sums[t + 1][r] = _mm512_fmadd_ps(gs1[r], xd1, sums[t + 1][r]);
+                }
+                t += 2;
+            }
+            if t < nt {
+                let g0 = &tiles[t][g];
+                let mut gs0 = [_mm512_setzero_ps(); 4];
+                for j in 0..8 {
+                    let mut d0 = [_mm512_setzero_si512(); 4];
+                    if WITH_BIAS {
+                        for r in 0..4 {
+                            d0[r] = _mm512_set1_epi32(wbias[j][r]);
+                        }
+                    }
+                    for k in 0..8 {
+                        let q0 = _mm512_load_si512(g0.q[j][k].as_ptr().cast());
+                        for r in 0..4 {
+                            d0[r] =
+                                _mm512_dpbusd_epi32(d0[r], q0, _mm512_set1_epi32(wbuf[j][r][k]));
+                        }
+                    }
+                    for r in 0..4 {
+                        gs0[r] = _mm512_fmadd_ps(
+                            _mm512_set1_ps(scs[j][r]),
+                            _mm512_cvtepi32_ps(d0[r]),
+                            gs0[r],
+                        );
+                    }
+                }
+                let xd0 = _mm512_load_ps(g0.scale.as_ptr());
+                for r in 0..4 {
+                    sums[t][r] = _mm512_fmadd_ps(gs0[r], xd0, sums[t][r]);
+                }
+            }
+        }
+        for t in 0..nt {
+            for r in 0..4 {
+                out[t][r] = std::mem::transmute(sums[t][r]);
+            }
+        }
+    }
+}
+
+/// Run one MXFP4 expert's full `up -> activate -> quantize(u8) -> down` pass for up to
+/// `MAX_FUSED` (128) tokens in one DRAM pass over each weight matrix.
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+pub(crate) fn run_expert_fused(
+    up: &[u8],
+    up_scale: f32,
+    down: &[u8],
+    down_scale: f32,
+    lat: usize,
+    ff: usize,
+    inputs: &[&[Q8K]],
+    scratch: &mut ExpertScratch,
+    out: &mut [f32],
+) {
+    let n_tok = inputs.len();
+    debug_assert!(n_tok >= 1 && n_tok <= MAX_FUSED);
+    let up_stride = up.len() / ff;
+    let down_stride = down.len() / lat;
+    if n_tok <= 2 {
+        let a = &mut scratch.small[..n_tok * ff];
+        for (x, y) in inputs.iter().zip(a.chunks_exact_mut(ff)) {
+            for (w, o) in up.chunks_exact(up_stride).zip(y) {
+                *o = avx2::dot_mxfp4(w, x) * up_scale;
+            }
+        }
+        activate_slice(a);
+        let aq = super::quantize_q8k(a);
+        for (x, y) in aq.chunks_exact(ff / 256).zip(out.chunks_exact_mut(lat)) {
+            for (w, o) in down.chunks_exact(down_stride).zip(y) {
+                *o = avx2::dot_mxfp4(w, x) * down_scale;
+            }
+        }
+        return;
+    }
+    let nt = n_tok.div_ceil(16);
+    let lat_g = lat / 256;
+    let ff_g = ff / 256;
+    // Pack up inputs (Q8K signed i8 -> unsigned i8 ^ 0x80) into reusable scratch tiles.
+    for (t, chunk) in inputs.chunks(16).enumerate() {
+        for g in 0..lat_g {
+            let dst = &mut scratch.up_tiles[t][g];
+            dst.scale = [0.; 16];
+            for j in 0..8 {
+                for k in 0..8 {
+                    dst.q[j][k] = [[0x80; 4]; 16];
+                }
+            }
+            for (u, input) in chunk.iter().enumerate() {
+                let x = &input[g];
+                dst.scale[u] = x.d;
+                for j in 0..8 {
+                    for k in 0..8 {
+                        let p = j * 32 + k * 4;
+                        dst.q[j][k][u] = [
+                            (x.qs[p] as u8) ^ 0x80,
+                            (x.qs[p + 1] as u8) ^ 0x80,
+                            (x.qs[p + 2] as u8) ^ 0x80,
+                            (x.qs[p + 3] as u8) ^ 0x80,
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    let mut up_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
+    for t in 0..nt {
+        up_refs_buf[t] = scratch.up_tiles[t].as_slice();
+    }
+    let up_refs = &up_refs_buf[..nt];
+    let mut vals = [[[0f32; 16]; 4]; MAX_FUSED / 16];
+    unsafe {
+        let v_up_scale = _mm512_set1_ps(up_scale);
+        let zero = _mm512_setzero_ps();
+        let inv255 = _mm512_set1_ps(1.0 / 255.0);
+        let c255 = _mm512_set1_ps(255.0);
+        for g in 0..ff_g {
+            let row_base = g * 256;
+            let mut amax = [zero; MAX_FUSED / 16];
+            for r0 in (0..256).step_by(4) {
+                let w = &up[(row_base + r0) * up_stride..(row_base + r0 + 4) * up_stride];
+                dot_dynamic_r4::<true>(w, up_stride, up_refs, &mut vals[..nt]);
+                for t in 0..nt {
+                    for r in 0..4 {
+                        let v = _mm512_mul_ps(_mm512_loadu_ps(vals[t][r].as_ptr()), v_up_scale);
+                        let a = activate16(v);
+                        amax[t] = _mm512_max_ps(amax[t], a);
+                        _mm512_storeu_ps(scratch.strip[t][r0 + r].as_mut_ptr(), a);
+                    }
+                }
+            }
+            // Quantize non-negative activations directly into down's u8 [0..=255] tiles (zero bias!).
+            for t in 0..nt {
+                let grp = &mut scratch.down_tiles[t][g];
+                let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(amax[t], zero);
+                let scale = _mm512_mul_ps(amax[t], inv255);
+                let inv = _mm512_maskz_div_ps(pos, c255, amax[t]);
+                _mm512_store_ps(grp.scale.as_mut_ptr(), scale);
+                for j in 0..8 {
+                    for k in 0..8 {
+                        let rb = j * 32 + k * 4;
+                        let c255i = _mm512_set1_epi32(255);
+                        let q0 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q1 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 1].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q2 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 2].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q3 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 3].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let packed = _mm512_or_si512(
+                            _mm512_or_si512(q0, _mm512_slli_epi32::<8>(q1)),
+                            _mm512_or_si512(
+                                _mm512_slli_epi32::<16>(q2),
+                                _mm512_slli_epi32::<24>(q3),
+                            ),
+                        );
+                        _mm512_store_si512(grp.q[j][k].as_mut_ptr().cast(), packed);
+                    }
+                }
+            }
+        }
+        let mut down_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
+        for t in 0..nt {
+            down_refs_buf[t] = scratch.down_tiles[t].as_slice();
+        }
+        let down_refs = &down_refs_buf[..nt];
+        for r0 in (0..lat).step_by(4) {
+            let w = &down[r0 * down_stride..(r0 + 4) * down_stride];
+            dot_dynamic_r4::<false>(w, down_stride, down_refs, &mut vals[..nt]);
+            for t in 0..nt {
+                let base = t * 16;
+                let cnt = n_tok.saturating_sub(base).min(16);
+                for r in 0..4 {
+                    for u in 0..cnt {
+                        out[(base + u) * lat + r0 + r] = vals[t][r][u] * down_scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_weights_preserve_every_token_and_partial_tile() {
+    for cols in [768, 4096] {
+        let mut weights: Vec<_> = (0..6 * cols / 32 * 17)
+            .map(|i| (i * 37 + i / 5) as u8)
+            .collect();
+        for (i, b) in weights.chunks_exact_mut(17).enumerate() {
+            b[0] = [0, 1, 118, 123, 128, 121][i % 6];
+        }
+        let x: Vec<_> = (0..17)
+            .map(|t| {
+                super::quantize_q8k(
+                    &(0..cols)
+                        .map(|j| ((j + 5 * t) as f32 * 0.13).cos())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let refs: Vec<_> = x.iter().map(Vec::as_slice).collect();
+        for n in 1..=refs.len() {
+            let mut got = vec![0.; n * 6];
+            project(&weights, 6, 0.75, &refs[..n], &mut got);
+            for (y, x) in got.chunks_exact(6).zip(&refs) {
+                for (a, w) in y.iter().zip(weights.chunks_exact(cols / 32 * 17)) {
+                    assert_eq!(*a, avx2::dot_mxfp4(w, x) * 0.75);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_expert_and_activate_match_reference() {
+    let mut vals: Vec<f32> = (-200..=1000).map(|i| i as f32 * 0.25).collect();
+    let want: Vec<f32> = vals
+        .iter()
+        .map(|&v| {
+            if v > 0. {
+                (16. * (v / 16.).tanh()).powi(2)
+            } else {
+                0.
+            }
+        })
+        .collect();
+    activate_slice(&mut vals);
+    for (g, w) in vals.iter().zip(&want) {
+        let err = (g - w).abs();
+        assert!(
+            err <= 1e-4 + 1e-5 * w.abs(),
+            "activate mismatch: got {g}, want {w}"
+        );
+    }
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))]
+    {
+        let (lat, ff) = (256, 512);
+        let mut up: Vec<u8> = (0..ff * lat / 32 * 17)
+            .map(|i| (i * 37 + i / 5) as u8)
+            .collect();
+        let mut down: Vec<u8> = (0..lat * ff / 32 * 17)
+            .map(|i| (i * 53 + i / 7) as u8)
+            .collect();
+        for buf in [&mut up, &mut down] {
+            for (i, b) in buf.chunks_exact_mut(17).enumerate() {
+                b[0] = [118, 121, 123, 125, 119, 122][i % 6];
+            }
+        }
+        let x: Vec<_> = (0..35)
+            .map(|t| {
+                super::quantize_q8k(
+                    &(0..lat)
+                        .map(|j| ((j * 3 + 7 * t) as f32 * 0.17).sin() * 2.5)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let refs: Vec<_> = x.iter().map(Vec::as_slice).collect();
+        let mut scratch = ExpertScratch::new(lat, ff);
+        for n in [1, 2, 3, 8, 15, 16, 17, 32, 35] {
+            let mut got = vec![0.; n * lat];
+            run_expert_fused(
+                &up,
+                0.85,
+                &down,
+                1.15,
+                lat,
+                ff,
+                &refs[..n],
+                &mut scratch,
+                &mut got,
+            );
+            let mut want_a = vec![0.; n * ff];
+            project(&up, ff, 0.85, &refs[..n], &mut want_a);
+            for v in &mut want_a {
+                *v = if *v > 0. {
+                    (16. * (*v / 16.).tanh()).powi(2)
+                } else {
+                    0.
+                };
+            }
+            let aq = super::quantize_q8k(&want_a);
+            let acts: Vec<_> = aq.chunks_exact(ff / 256).collect();
+            let mut want_out = vec![0.; n * lat];
+            project(&down, lat, 1.15, &acts, &mut want_out);
+            // Also compute exact f32 down-projection over unquantized activations!
+            let mut exact_out = vec![0.; n * lat];
+            let mut wrow = vec![0f32; ff];
+            for r in 0..lat {
+                crate::quant::dequant_row(
+                    crate::quant::GgmlType::MXFP4,
+                    &down[r * (ff / 32 * 17)..(r + 1) * (ff / 32 * 17)],
+                    &mut wrow,
+                );
+                for t in 0..n {
+                    let s: f32 = wrow
+                        .iter()
+                        .zip(&want_a[t * ff..(t + 1) * ff])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    exact_out[t * lat + r] = s * 1.15;
+                }
+            }
+            let rms_rel = |a: &[f32], b: &[f32]| {
+                let err: f32 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+                let norm: f32 = b.iter().map(|x| x * x).sum();
+                (err / norm.max(1e-12)).sqrt()
+            };
+            let rel_fused = rms_rel(&got, &exact_out);
+            let rel_q8k = rms_rel(&want_out, &exact_out);
+            eprintln!("n={n}: fused vs exact={rel_fused:.6}, q8k vs exact={rel_q8k:.6}");
+            assert!(
+                rel_fused <= rel_q8k + 1e-4 && rel_fused < 0.015,
+                "n={n} fused RMS {rel_fused} > q8k {rel_q8k}"
+            );
+        }
+    }
+}

@@ -216,6 +216,9 @@ struct Engine {
     /// repeat exactly.
     #[arg(long)]
     fixed_experts: bool,
+    /// Run independent CPU and GPU work concurrently (default on). Use --overlap off to serialize it.
+    #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+    overlap: Option<bool>,
     /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
     /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
     /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
@@ -681,6 +684,13 @@ fn parse_cpu_frac(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "CPU fraction must be between 0 and 1".into())
 }
 
+fn format_cpu_frac(v: f64) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { "0".into() }
+    else if (r - 1.0).abs() < 1e-9 { "1".into() }
+    else { format!("{r:.2}").trim_end_matches('0').trim_end_matches('.').to_string() }
+}
+
 /// `--reasoning-effort`: a level name, or Inkling 2's number from 0 to 0.99 (what a request may send).
 fn parse_effort(value: &str) -> Result<String, String> {
     const NAMES: [&str; 8] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -720,6 +730,9 @@ impl Engine {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
             self.mtp_auto = true;
+        }
+        if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+            self.ds_threads();
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
@@ -789,6 +802,7 @@ impl Engine {
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
         if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
+        if let Some(f) = self.cpu_frac { unsafe { std::env::set_var("STRATA_DS_CPU_SHARE", format_cpu_frac(f)) } }
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
         if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
@@ -811,6 +825,7 @@ impl Engine {
     /// `load_split_margins`. Also sets `--tail-skip`, which Inkling 2's CPU worker reads (it answers one request at a
     /// time).
     fn own_margin(&self) -> anyhow::Result<()> {
+        rusting_strata::overlap::configure(self.overlap);
         rusting_strata::backend::set_margin_floor(self.margin_given());
         let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![] };
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
@@ -847,12 +862,14 @@ impl Engine {
     /// --ctx look implicit to the main engine's runner.
     fn own_calib(&self, model: &Path) {
         restore_calib_env();
+        if std::env::var_os("STRATA_CALIBRATING").is_some() { return; }
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
-        // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
+        // A CPU-only DeepSeek or NemoChonk run has no GPU chunk or CPU/GPU split to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
-        if arch == "deepseek41" && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
+        if (arch == "deepseek41" || arch == rusting_strata::nemochonk::ARCH)
+            && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
@@ -863,10 +880,18 @@ impl Engine {
         let gpu = b.device();
         if !calibration_fits(&v, &gpu) { return; }
         if v["bytes"].as_u64().is_some_and(|n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) { return; }
+        let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
         // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
         if let Some(n) = v["chunk"].as_u64() {
-            let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
             for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some()) {
+                saved.push((k, std::env::var_os(k)));
+                unsafe { std::env::set_var(k, value); }
+            }
+        }
+        if self.cpu_frac.is_none()
+            && let Some(f) = v["cpu_frac"].as_f64()
+        {
+            for (k, value) in cpu_frac_env_updates(f, |k| std::env::var_os(k).is_some()) {
                 saved.push((k, std::env::var_os(k)));
                 unsafe { std::env::set_var(k, value); }
             }
@@ -945,6 +970,7 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        rusting_strata::overlap::configure(self.overlap);
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -963,13 +989,14 @@ impl Engine {
             r => r?,
         };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
-        let mut v = read_calibration(model, &path, true);
+        let calibrating = std::env::var_os("STRATA_CALIBRATING").is_some();
+        let mut v = if calibrating { serde_json::Value::Null } else { read_calibration(model, &path, true) };
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
             v = serde_json::Value::Null;
         }
         if !v.is_null() { say!("calibration: {}", path.display()); }
-        else if bk.is_some() { say!("note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model {}` once to tune them.", model.display()); }
+        else if bk.is_some() && !calibrating { say!("note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model {}` once to tune them.", model.display()); }
         let get = |k: &str| v[k].as_u64().map(|x| x as usize);
         if let Some(dp) = &self.draft_model {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
@@ -1011,6 +1038,9 @@ impl Engine {
             mtp_cal = cal_mtp.is_some();
         }
         let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
+        let cal_cpu_frac = v["cpu_frac"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
+        let cpu_frac_given = self.cpu_frac.is_some();
+        let eff_cpu_frac = self.cpu_frac.or(cal_cpu_frac);
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
@@ -1025,7 +1055,12 @@ impl Engine {
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
             };
-            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            let split = if m.cfg.n_expert > 0 && (e.prefill_cpu || eff_cpu_frac.is_some()) {
+                format!(", cpu-frac {} ({})",
+                    eff_cpu_frac.map_or_else(|| "auto".into(), format_cpu_frac),
+                    setting_source("cpu-frac", cpu_frac_given, cal_cpu_frac.is_some()))
+            } else { String::new() };
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}){split}, cache-ram {} MB",
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
@@ -1145,6 +1180,7 @@ impl Engine {
         if !self.rpc.is_empty() { self.cache_ram = 0; }
         settings(self, self.chunk(), mtp);
         g.short = short;
+        if let Some(f) = eff_cpu_frac { g.set_fixed_cpu_frac(Some(f)); }
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
@@ -1970,6 +2006,15 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
         .collect()
 }
 
+fn cpu_frac_env_updates(f: f64, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    if !f.is_finite() || !(0.0..=1.0).contains(&f) { return vec![]; }
+    let v = format_cpu_frac(f);
+    ["STRATA_DS_CPU_SHARE", "STRATA_CPU_FRAC"].into_iter()
+        .filter(|k| !present(k))
+        .map(|k| (k, v.clone()))
+        .collect()
+}
+
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
         let gpu_rt_lora = self.gpu
@@ -2294,6 +2339,9 @@ enum Cmd {
         /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
+        /// CPU share values (0 to 1) for missed MoE experts to search alongside `auto`, comma-separated. [default: 0,0.25,0.5,0.75,1]
+        #[arg(long, value_delimiter = ',', value_parser = parse_cpu_frac)]
+        cpu_frac_values: Option<Vec<f64>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
         task: Vec<String>,
@@ -2793,6 +2841,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::RpcWorker { model, addr, mut engine } => {
+            rusting_strata::overlap::configure(engine.overlap);
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
             engine.gpu = true;
@@ -2870,6 +2919,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::Model) }
             if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
@@ -2940,6 +2990,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
+                anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
+                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -3095,7 +3152,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_warn(&g);
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
-                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                if arch == rusting_strata::nemochonk::ARCH || arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                    engine.own_calib(&model);
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
@@ -3107,6 +3165,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::hy4::ARCH {
                         bench_hy4(&g, &model, &pp, tg, reps, json_out, &mut engine)
+                    } else if arch == rusting_strata::nemochonk::ARCH {
+                        bench_nemochonk(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::kolibri::ARCH {
                         bench_kolibri(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rusting_strata::gigachat4::ARCH {
@@ -3211,7 +3271,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
-                         samples, reps, warmup, pp, tg, chunk_values, task, seed,
+                         samples, reps, warmup, pp, tg, chunk_values, cpu_frac_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
             term::live(false, interval, pretty, graph);
@@ -3241,7 +3301,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
+            settings.prefill_cpu = setup.prefill_cpu;
+            settings.cpu_frac_pinned = setup.cpu_frac.is_some();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
+            if let Some(v) = cpu_frac_values { settings.cpu_frac_values = v; }
             settings.threads_values = threads_to_search(setup.threads, physical_cores());
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
@@ -3277,6 +3340,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 let m = rusting_strata::gigachat4::forward::GigaChat4Model::new(&g)?;
                 println!("check: gigachat4 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
+                return Ok(());
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+                let m = rusting_strata::nemochonk::Model::new(&g)?;
+                println!("check: nemochonk ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
@@ -3407,6 +3475,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
+            }
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+                anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
+                anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
+                let _live = term::Live::start();
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
@@ -3563,7 +3637,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             // What `ds_env` set, so a `--router` load can start from it again.
-            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS", "STRATA_DS_CPU_SHARE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
@@ -4233,10 +4307,13 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
 /// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
 /// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
-    ($name:ident, $model:ty) => {
-        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+    ($name:ident, $model:ty $(, chunk = $chunk:expr)?) => {
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0 $(, $chunk)?);
     };
     ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
+        bench_tokenwise!($name, $model, $decode, $mtp, |_: &$model| 1);
+    };
+    ($name:ident, $model:ty, $decode:expr, $mtp:expr, $chunk:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -4262,7 +4339,8 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let nemo = g.get("general.architecture")?.as_str() == Some(rusting_strata::nemochonk::ARCH);
+    let expert = if nemo { None } else { big_expert_stats(m.cfg.n_layer, m.cfg.n_expert) };
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
@@ -4270,7 +4348,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         device: if backend == "cpu" { &[] } else { &engine.device },
         model,
         ctx: engine.ctx,
-        chunk: 1,
+        chunk: ($chunk)(&m),
         kv: &engine.kv,
         mtp: $mtp,
         tg,
@@ -4281,6 +4359,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     };
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
+bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::Model, chunk = rusting_strata::nemochonk::Model::chunk_size);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
@@ -4481,6 +4560,12 @@ struct CalibSettings {
     pp: Vec<usize>,
     tg: usize,
     chunk_values: Vec<usize>,
+    /// Candidate fixed CPU shares (`0..=1`) searched alongside `auto` on MoE models.
+    cpu_frac_values: Vec<f64>,
+    /// Whether `--prefill-cpu` is enabled (needed for main-engine MoE models to split prefill experts).
+    prefill_cpu: bool,
+    /// Whether `--cpu-frac` was explicitly pinned (skips searching `cpu_frac`, like a pinned `--threads`).
+    cpu_frac_pinned: bool,
     /// The default chunk failed its baseline (a small card cannot hold its prefill buffer, and a `--chunk` given on
     /// the command line is not halved the way the default is): the smaller chunks cannot tie it and are searched.
     small_chunks: bool,
@@ -4504,7 +4589,11 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
+            chunk_values: vec![256, 512, 1024, 2048, 4096],
+            cpu_frac_values: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            prefill_cpu: false,
+            cpu_frac_pinned: false,
+            small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
@@ -4627,6 +4716,9 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
     if let Some(t) = knobs.i("threads").filter(|&t| t > 0) { args.extend(["--threads".into(), t.to_string().into()]); }
+    if let Some(f) = knobs.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
+        args.extend(["--cpu-frac".into(), format_cpu_frac(f).into()]);
+    }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
@@ -4660,15 +4752,29 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     let json = dir.join(format!("bench-{}-{id}.json", std::process::id()));
     let prompt = calib_prompt(task, &dir)?;
     let exe = std::env::current_exe().context("finding this executable")?;
-    let chunk = knobs.i("chunk").unwrap_or(4096);
+    let chunk = knobs.i("chunk");
 
     let build = |reps: usize| {
         let mut c = Command::new(&exe);
         c.args(bench_sample_args(s, knobs, pps, reps, &json, prompt.as_deref()));
+        // Never let a pre-existing calibration file contaminate a calibration sample (especially `auto` baselines).
+        c.env("STRATA_CALIBRATING", "1");
         // The architectures outside the main engine read their chunk from the environment at prefill time.
-        c.env("STRATA_DS_CHUNK", chunk.to_string());
-        c.env("STRATA_GLM_CHUNK", chunk.to_string());
-        c.env("STRATA_G4_CHUNK", chunk.to_string());
+        if let Some(chunk) = chunk {
+            c.env("STRATA_DS_CHUNK", chunk.to_string());
+            c.env("STRATA_GLM_CHUNK", chunk.to_string());
+            c.env("STRATA_G4_CHUNK", chunk.to_string());
+        }
+        if let Some(f) = knobs.get("cpu_frac") {
+            if f.is_finite() && (0.0..=1.0).contains(&f) {
+                let v = format_cpu_frac(f);
+                c.env("STRATA_DS_CPU_SHARE", &v);
+                c.env("STRATA_CPU_FRAC", &v);
+            } else {
+                c.env_remove("STRATA_DS_CPU_SHARE");
+                c.env_remove("STRATA_CPU_FRAC");
+            }
+        }
         c
     };
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
@@ -4746,6 +4852,53 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
 
+/// Whether the model has routed MoE experts (`{arch}.expert_count > 0`) without Hadamard rotation.
+fn model_is_moe(g: &Gguf) -> bool {
+    let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+    g.get(&format!("{arch}.expert_count")).ok().and_then(|v| v.as_u64()).unwrap_or(0) > 0
+        && !g.meta.keys().any(|k| k.starts_with("prism.hadamard."))
+}
+
+/// Sentinel knob value for `cpu_frac` meaning `auto` (the engine's built-in adaptive or default split).
+const CPU_FRAC_AUTO: f64 = -1.0;
+
+/// Whether `arch` honors a CPU/GPU expert split (`--cpu-frac` / `STRATA_DS_CPU_SHARE`) during GPU prefill.
+/// Own-arch MoE models with a hybrid expert path always split missed experts; main-engine MoE models only
+/// do so when `--prefill-cpu` is enabled (otherwise every missed prefill expert runs on the GPU).
+fn arch_supports_cpu_frac(arch: &str, is_moe: bool, prefill_cpu: bool) -> bool {
+    if !is_moe { return false; }
+    if rusting_strata::config::OWN_ARCHS.contains(&arch) {
+        matches!(arch,
+            "deepseek41"
+            | rusting_strata::nemochonk::ARCH
+            | rusting_strata::hy4::ARCH
+            | rusting_strata::kolibri::ARCH
+            | rusting_strata::gigachat4::ARCH
+            | rusting_strata::inkling2::ARCH
+            | rusting_strata::inkling2::ARCH_RUNS
+        )
+    } else {
+        prefill_cpu
+    }
+}
+
+/// Candidate `cpu_frac` values to search: `auto` (`CPU_FRAC_AUTO`) first as the baseline, followed by the
+/// deduplicated sorted `0..=1` fractions from `s.cpu_frac_values`. `None` when pinned or unsupported.
+fn cpu_frac_candidates(arch: &str, s: &CalibSettings, is_moe: bool) -> Option<Vec<f64>> {
+    if s.cpu_frac_pinned || !arch_supports_cpu_frac(arch, is_moe, s.prefill_cpu) { return None; }
+    let mut vals: Vec<f64> = s.cpu_frac_values.iter().copied()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .map(|v| (v * 100.0).round() / 100.0)
+        .collect();
+    vals.sort_by(|a, b| a.total_cmp(b));
+    vals.dedup();
+    if vals.is_empty() { return None; }
+    let mut out = Vec::with_capacity(vals.len() + 1);
+    out.push(CPU_FRAC_AUTO);
+    out.extend(vals);
+    Some(out)
+}
+
 /// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
 /// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
 fn find_mtp_head(model: &Path, g: &Gguf) -> Option<PathBuf> {
@@ -4779,6 +4932,7 @@ fn own_chunk(arch: &str) -> usize {
 }
 
 fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    if arch == rusting_strata::nemochonk::ARCH { return rusting_strata::nemochonk::CHUNK; }
     let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
         else if arch == "gemma4" { "STRATA_G4_CHUNK" }
         else { "STRATA_DS_CHUNK" };
@@ -4798,7 +4952,7 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
     else if arch == "glm5-next" { Some(512) }
     else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
     else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
-    else if arch == "deepseek41" { None }
+    else if arch == "deepseek41" || arch == rusting_strata::nemochonk::ARCH { None }
     else { Some(4096) }
 }
 
@@ -4890,6 +5044,15 @@ fn set_calibrated_threads(v: &mut serde_json::Value, knobs: &Knobs) {
     }
 }
 
+/// The `cpu_frac` of a calibration file: the winning fixed split in `0..=1`, or absent when `auto` won or the run
+/// did not search it. A stale value from an earlier run must not outlive an `auto` win or a pinned `--cpu-frac`.
+fn set_calibrated_cpu_frac(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
+        Some(f) => v["cpu_frac"] = json!((f * 100.0).round() / 100.0),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("cpu_frac"); } }
+    }
+}
+
 /// The thread count the pass after the search picks: the best candidate other than `all` (every physical core, the
 /// engine's own default), when its score beats that of `all` by [`calibrate::MIN_GAIN`]. Else none: all cores stay.
 fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
@@ -4927,9 +5090,10 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
 }
 
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
-/// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
-/// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
-fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
+/// speed knobs to be silently changed by a calibration. Own-arch models search their chunk (when supported) and
+/// CPU/GPU expert split (on hybrid MoE models); main-engine models also search MTP drafts and the short-prompt
+/// threshold, plus `cpu_frac` when `--prefill-cpu` is enabled on an MoE model.
+fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool, is_moe: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
@@ -4947,6 +5111,9 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         debug_assert!(short.contains(&32.0));
         space.push(KnobSpec::new("mtp", mtp, false));
         space.push(KnobSpec::new("short", short, false));
+    }
+    if let Some(fracs) = cpu_frac_candidates(arch, s, is_moe) {
+        space.push(KnobSpec::new("cpu_frac", fracs, false));
     }
     space
 }
@@ -4995,6 +5162,7 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
             "chunk" => default_chunk,
             "short" => 32.0,
             "mtp" => 0.0,
+            "cpu_frac" => CPU_FRAC_AUTO,
             _ => s.values.first().copied().unwrap_or(0.0),
         };
         k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
@@ -5052,9 +5220,16 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "cpu_frac", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
+}
+
+fn set_calibrated_int(v: &mut serde_json::Value, knobs: &Knobs, key: &str) {
+    match knobs.i(key) {
+        Some(n) => v[key] = json!(n),
+        None => { if let Some(o) = v.as_object_mut() { o.remove(key); } }
+    }
 }
 
 fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, workloads: &[Workload], arch: &str, backend: &str, gpu: &str) -> anyhow::Result<PathBuf> {
@@ -5066,10 +5241,9 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     let first = best.measurements.first().cloned().unwrap_or_default();
     v["schema"] = json!(2);
     v["arch"] = json!(arch);
-    v["chunk"] = json!(best.knobs.i("chunk").unwrap_or(4096));
-    v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
-    v["short"] = json!(best.knobs.i("short").unwrap_or(32));
+    for k in ["chunk", "mtp", "short"] { set_calibrated_int(&mut v, &best.knobs, k); }
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
+    set_calibrated_cpu_frac(&mut v, &best.knobs); // read back by `serve`/`bench`/`chat`/`generate` for --cpu-frac
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -5129,6 +5303,16 @@ fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Opti
     (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
 }
 
+fn format_knob_value(name: &str, v: f64) -> String {
+    if name == "cpu_frac" {
+        if v < 0.0 { "auto".into() } else { format_cpu_frac(v) }
+    } else if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
@@ -5141,7 +5325,8 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         None => s,
     };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
-    let mut space = build_space(&arch, s, has_mtp);
+    let is_moe = model_is_moe(&g);
+    let mut space = build_space(&arch, s, has_mtp, is_moe);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
@@ -5150,7 +5335,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
-    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format_knob_value(&k.name, *v)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
@@ -5175,7 +5360,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
     if let Some(e) = &failed {
         say!("warning: baseline failed: {e}");
-        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp);
+        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp, is_moe);
         if wider.first().map(|k| &k.values) != space.first().map(|k| &k.values) {
             say!("the default chunk did not run, so the smaller chunks are searched too");
             space = wider;
@@ -5185,7 +5370,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let gpu = calib_gpu_name(s, &backend_name);
     if space.is_empty() {
         let path = write_knobless_calibration(s, &baseline, &workloads, &arch, &backend_name, &gpu)?;
-        say!("{arch}: this engine reads no chunk, MTP count or short threshold; nothing to tune");
+        say!("{arch}: this engine has no tunable chunk, MTP count, short threshold or CPU/GPU split; nothing to tune");
         say!("written to {}", path.display());
         return Ok(());
     }
@@ -5215,9 +5400,14 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
-        std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
-        say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
+        let mut set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        if let Some(f) = k.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
+            set.push(("cpu_frac", format_cpu_frac(f)));
+        }
+        if !set.is_empty() {
+            std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
+            say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
+        }
     }
     Ok(())
 }
@@ -5311,6 +5501,8 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     s.ctx = engine.ctx;
     s.kv = engine.kv.clone();
     s.extra = engine.calib_setup().args();
+    s.prefill_cpu = engine.prefill_cpu;
+    s.cpu_frac_pinned = engine.cpu_frac.is_some();
     s.backend = engine.backend.clone();
     s.device = engine.device.clone();
     s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
@@ -5620,6 +5812,7 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
             None => lv(&["none", "high"]),
         },
         rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
+        rusting_strata::nemochonk::ARCH => lv(&["low", "high", "max"]),
         rusting_strata::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
         _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
     }
@@ -6578,6 +6771,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
                 workers.pop().unwrap()
             }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
@@ -8445,14 +8639,15 @@ mod calibrate_cli_tests {
     fn cli_parses_the_v2_calibration_flags() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--samples", "7", "--reps", "2",
-            "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048", "--task", "user:prompts.txt",
-            "--seed", "9", "--dry-run",
+            "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048", "--cpu-frac-values", "0,0.5,1",
+            "--task", "user:prompts.txt", "--seed", "9", "--dry-run",
         ]).unwrap();
         match cli.cmd.unwrap() {
-            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, task, seed, dry_run, sub, .. } => {
+            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, cpu_frac_values, task, seed, dry_run, sub, .. } => {
                 assert_eq!((samples, reps, tg, seed), (7, 2, 16, 9));
                 assert_eq!(pp, vec![128, 512]);
                 assert_eq!(chunk_values, Some(vec![1024, 2048]));
+                assert_eq!(cpu_frac_values, Some(vec![0.0, 0.5, 1.0]));
                 assert_eq!(task, vec!["user:prompts.txt"]);
                 assert!(dry_run);
                 assert!(sub.is_none());
@@ -8460,6 +8655,7 @@ mod calibrate_cli_tests {
             _other => panic!("wrong command"),
         }
         assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--cpu-frac-values", "0.5,1.5"]).is_err(), "cpu_frac must stay in 0..=1");
     }
 
     #[test]
@@ -8732,7 +8928,7 @@ mod calibrate_cli_tests {
     fn threads_are_not_a_knob_of_the_search() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         s.threads_values = vec![3, 4, 5, 6];
-        let space = build_space("qwen35moe", &s, true);
+        let space = build_space("qwen35moe", &s, true, true);
         assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short"]);
         assert_eq!(baseline_knobs(&space, "qwen35moe").i("threads"), None);
     }
@@ -8773,45 +8969,112 @@ mod calibrate_cli_tests {
     #[test]
     fn knob_space_is_only_chunk_mtp_and_short() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let main = build_space("qwen35moe", &s, true);
+        let main = build_space("qwen35moe", &s, true, true);
         let names: Vec<_> = main.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(names, vec!["chunk", "mtp", "short"]);
         let base = baseline_knobs(&main, "qwen35moe");
         assert_eq!((base.i("chunk"), base.i("mtp"), base.i("short")), (Some(4096), Some(0), Some(32)));
 
         // No MTP head: don't spend samples on drafts that the engine cannot use.
-        let no_head = build_space("qwen35moe", &s, false);
+        let no_head = build_space("qwen35moe", &s, false, true);
         assert_eq!(no_head[1].values, vec![0.0]);
 
-        // Own-arch models have only the chunk knob.
-        let own = build_space("inkling2_loop", &s, false);
-        assert_eq!(own.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["chunk"]);
+        // Own-arch hybrid MoE models search chunk (when supported) and cpu_frac.
+        let own = build_space("inkling2_loop", &s, false, true);
+        assert_eq!(own.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["chunk", "cpu_frac"]);
+        // Own-arch models without a hybrid CPU/GPU split keep chunk only.
+        let gemma = build_space("gemma4", &s, false, true);
+        assert_eq!(gemma.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["chunk"]);
+    }
+
+    #[test]
+    fn cpu_frac_knob_covers_hybrid_moe_and_respects_pinning() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        // Main-engine MoE adds cpu_frac only when --prefill-cpu is enabled.
+        assert!(!build_space("qwen35moe", &s, true, true).iter().any(|k| k.name == "cpu_frac"));
+        s.prefill_cpu = true;
+        let qwen = build_space("qwen35moe", &s, true, true);
+        assert_eq!(qwen.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short", "cpu_frac"]);
+        assert_eq!(qwen.last().unwrap().values, [CPU_FRAC_AUTO, 0.0, 0.25, 0.5, 0.75, 1.0]);
+        let base = baseline_knobs(&qwen, "qwen35moe");
+        assert_eq!(base.get("cpu_frac"), Some(CPU_FRAC_AUTO));
+        assert!(base.label().contains("cpu_frac=auto"), "{}", base.label());
+        // Dense main-engine model never searches cpu_frac even with --prefill-cpu.
+        assert!(!build_space("qwen3", &s, false, false).iter().any(|k| k.name == "cpu_frac"));
+
+        // NemoChonk and DeepSeek have no chunk knob, so cpu_frac is their search knob.
+        for arch in ["deepseek41", rusting_strata::nemochonk::ARCH] {
+            let space = build_space(arch, &s, false, true);
+            assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["cpu_frac"], "{arch}");
+            assert_eq!(baseline_knobs(&space, arch).get("cpu_frac"), Some(CPU_FRAC_AUTO));
+        }
+
+        // Pinning --cpu-frac removes cpu_frac from the search space.
+        s.cpu_frac_pinned = true;
+        assert!(!build_space("qwen35moe", &s, true, true).iter().any(|k| k.name == "cpu_frac"));
+        assert!(build_space("deepseek41", &s, false, true).is_empty());
+        assert!(build_space(rusting_strata::nemochonk::ARCH, &s, false, true).is_empty());
+
+        // Custom --cpu-frac-values deduplicates, sorts, and keeps auto as baseline.
+        s.cpu_frac_pinned = false;
+        s.cpu_frac_values = vec![0.8, 0.2, 0.8, 0.5];
+        assert_eq!(cpu_frac_candidates(rusting_strata::nemochonk::ARCH, &s, true), Some(vec![CPU_FRAC_AUTO, 0.2, 0.5, 0.8]));
+    }
+
+    #[test]
+    fn cpu_frac_args_json_and_env_helpers_handle_auto_and_fixed() {
+        let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        let mut k = Knobs::default();
+        k.set("cpu_frac", CPU_FRAC_AUTO);
+        let auto_args = bench_sample_args(&s, &k, &[128], 1, Path::new("out.json"), None);
+        assert!(!auto_args.iter().any(|a| a == "--cpu-frac"), "auto must omit --cpu-frac");
+
+        k.set("cpu_frac", 0.5);
+        let fixed_args = bench_sample_args(&s, &k, &[128], 1, Path::new("out.json"), None);
+        let pos = fixed_args.iter().position(|a| a == "--cpu-frac").expect("fixed must emit --cpu-frac");
+        assert_eq!(fixed_args[pos + 1], "0.5");
+
+        // JSON persistence: fixed values are written; auto/absent removes stale values.
+        let mut v = json!({"chunk": 2048, "cpu_frac": 0.75});
+        k.set("cpu_frac", CPU_FRAC_AUTO);
+        set_calibrated_cpu_frac(&mut v, &k);
+        assert!(v.get("cpu_frac").is_none());
+        k.set("cpu_frac", 0.25);
+        set_calibrated_cpu_frac(&mut v, &k);
+        assert_eq!(v["cpu_frac"], 0.25);
+
+        // Env updates: explicit env vars win over calibration.
+        let all = cpu_frac_env_updates(0.5, |_| false);
+        assert_eq!(all, vec![("STRATA_DS_CPU_SHARE", "0.5".into()), ("STRATA_CPU_FRAC", "0.5".into())]);
+        let kept = cpu_frac_env_updates(0.5, |name| name == "STRATA_DS_CPU_SHARE");
+        assert_eq!(kept, vec![("STRATA_CPU_FRAC", "0.5".into())]);
+        assert!(cpu_frac_env_updates(-1.0, |_| false).is_empty());
     }
 
     #[test]
     fn chunks_larger_than_the_context_are_dropped() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         s.ctx = 2048;
-        let space = build_space("qwen35moe", &s, true);
+        let space = build_space("qwen35moe", &s, true, true);
         let chunks = &space[0].values;
         assert!(chunks.iter().all(|&c| c <= 2048.0), "{chunks:?}");
         assert!(!chunks.contains(&4096.0));
         assert!(!chunks.is_empty());
         s.ctx = 4096;
-        assert!(build_space("qwen35moe", &s, true)[0].values.contains(&4096.0));
+        assert!(build_space("qwen35moe", &s, true, true)[0].values.contains(&4096.0));
     }
 
     #[test]
     fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         (s.pp, s.ctx) = (vec![512], 8192);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
+        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
         (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
+        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
         (s.pp, s.small_chunks) = (vec![512], true);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
+        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
     }
 
     #[test]
@@ -8841,20 +9104,21 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
                              ("inkling2_loop", 256), ("inkling2", 256), ("qwen35moe", 4096)] {
-            let space = build_space(arch, &s, true);
+            let space = build_space(arch, &s, true, true);
             let base = baseline_knobs(&space, arch);
             assert_eq!(base.i("chunk"), Some(want), "{arch}");
             assert!(space[0].values.contains(&(want as f64)), "{arch} baseline must be searchable");
         }
-        // DeepSeek prefills one token at a time: there is no chunk to search or write.
-        assert!(build_space("deepseek41", &s, true).is_empty());
+        // DeepSeek has no chunk knob; its only knob is cpu_frac (empty when pinned or non-MoE).
+        assert_eq!(build_space("deepseek41", &s, true, true).iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["cpu_frac"]);
+        assert!(build_space("deepseek41", &s, true, false).is_empty());
         assert_eq!(arch_default_chunk("deepseek41"), None);
     }
 
     #[test]
     fn inkling_chunks_larger_than_its_gpu_cap_are_not_searched() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let space = build_space("inkling2_loop", &s, false);
+        let space = build_space("inkling2_loop", &s, false, true);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
@@ -8886,6 +9150,18 @@ mod calibrate_cli_tests {
     /// The six sampling flags tell "not given" from a given value, so the GGUF's defaults can fill the gap; an
     /// explicit `--temp 0` is still greedy over a GGUF that sets a temperature.
     #[test]
+    fn overlap_is_a_shared_engine_option() {
+        use clap::Parser;
+        for (arg, want) in [("off", false), ("0", false), ("on", true), ("1", true)] {
+            let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(["rs", "chat", "--model", "m.gguf", "--overlap", arg]).unwrap().cmd else { panic!() };
+            assert_eq!(engine.overlap, Some(want));
+        }
+        let Some(Cmd::Serve { engine, .. }) = Cli::try_parse_from(["rs", "serve"]).unwrap().cmd else { panic!() };
+        assert_eq!(engine.overlap, None);
+        assert!(Cli::try_parse_from(["rs", "serve", "--overlap", "maybe"]).is_err());
+    }
+
+    #[test]
     fn sampling_flags_keep_not_given_apart_from_zero() {
         use clap::Parser;
         let engine = |a: &[&str]| -> super::Engine {
@@ -8903,14 +9179,14 @@ mod calibrate_cli_tests {
     #[test]
     fn short_candidates_cross_the_workload_depths() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let space = build_space("qwen35moe", &s, true);
+        let space = build_space("qwen35moe", &s, true, true);
         let short = &space.last().unwrap().values;
         assert_eq!(short, &vec![32.0, 129.0, 513.0, 2049.0]);
         // Every threshold above its depth makes that workload take the short path; none is inert.
         for &pp in &s.pp { assert!(short.iter().any(|&t| t > pp as f64 && t <= (pp + 1) as f64)); }
         let mut deep = CalibSettings::new(PathBuf::from("m.gguf"));
         deep.pp = vec![512, 4096, 16384];
-        assert_eq!(build_space("qwen35moe", &deep, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
+        assert_eq!(build_space("qwen35moe", &deep, true, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
     }
 
     #[test]

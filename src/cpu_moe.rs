@@ -11,6 +11,8 @@ use rayon::prelude::*;
 
 #[cfg(target_feature = "avx2")]
 pub(crate) mod packed;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4;
 
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
 #[derive(Clone)]
@@ -1521,6 +1523,45 @@ mod avx2 {
             }
             hsum(acc)
         }
+    }
+
+    // Eight MX blocks share a Q8_K activation scale. Keep the integer reductions
+    // and scale products in vectors, then add blocks in the reference order.
+    pub fn dot_mxfp4(row: &[u8], xq: &[Q8K]) -> f32 {
+        let mut sum = 0.0;
+        unsafe {
+            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
+            let dot = |b: &[u8], q| {
+                let packed = _mm_loadu_si128(b[1..17].as_ptr().cast());
+                let codes = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+                let w = _mm256_shuffle_epi8(lut, _mm256_and_si256(codes, _mm256_set1_epi8(15)));
+                let (a, b) = (_mm256_abs_epi8(w), _mm256_sign_epi8(q, w));
+                #[cfg(all(target_feature = "avx512vl", target_feature = "avx512vnni"))]
+                { _mm256_dpbusd_epi32(_mm256_setzero_si256(), a, b) }
+                #[cfg(not(all(target_feature = "avx512vl", target_feature = "avx512vnni")))]
+                { _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1)) }
+            };
+            for (i, b) in row.chunks(136).enumerate() {
+                let x = &xq[i];
+                if b.len() == 136 {
+                    let dots = hsum8(std::array::from_fn(|j| dot(&b[17*j..], q8(x, 32*j))));
+                    let exps: [i32; 8] = std::array::from_fn(|j| b[17*j] as i32);
+                    let e = _mm256_loadu_si256(exps.as_ptr().cast());
+                    let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+                    let tiny = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
+                    let scales = _mm256_castsi256_ps(_mm256_blendv_epi8(normal, tiny, _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e)));
+                    let vals = _mm256_mul_ps(_mm256_set1_ps(x.d), _mm256_mul_ps(scales, _mm256_cvtepi32_ps(dots)));
+                    let mut tmp = [0f32; 8];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), vals);
+                    for v in tmp { sum += v; }
+                } else {
+                    for (j, t) in b.chunks_exact(17).enumerate() {
+                        sum += x.d * (crate::quant::mxfp4_scale(t[0]) * hsum_i32(dot(t, q8(x, j*32))) as f32);
+                    }
+                }
+            }
+        }
+        sum
     }
 
     /// NVFP4 (see `super::dot_nvfp4`): 64 values per 36-byte block across 4 sub-blocks of 16, processed two sub-blocks
@@ -4361,6 +4402,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
+        if ty == GgmlType::MXFP4 { return Some(avx2::dot_mxfp4); }
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
     // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
@@ -6204,6 +6246,20 @@ mod tests {
                     assert_eq!(a(&row, &xq).to_bits(), b(&row, &xq).to_bits(), "{} n {n}", ty.name());
                 }
             }
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn mxfp4_dot_matches_grouped_reference() {
+        let reference = affine_dot1::<false>(GgmlType::MXFP4).unwrap();
+        for n in [32, 224, 256, 288, 768, 4096] {
+            let x = quantize_q8k(&(0..n).map(|i| (i as f32 * 0.123).sin()).collect::<Vec<_>>());
+            let mut row: Vec<_> = (0..n/32*17).map(|i| (i * 73 + i / 7) as u8).collect();
+            for (i, b) in row.chunks_exact_mut(17).enumerate() {
+                b[0] = [0, 1, 120, 122, 129, 126, 118][i % 7];
+            }
+            assert_eq!(avx2::dot_mxfp4(&row, &x).to_bits(), reference(&row, &x).to_bits());
         }
     }
 

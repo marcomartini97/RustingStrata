@@ -111,7 +111,7 @@ impl Profile {
 impl Lookup {
     pub(super) fn attach(&mut self, profile: Profile) {
         let saved = profile.load(self.bytes.len(), self.per_layer).filter(|v| v.iter().any(|x| x.history > 0.0));
-        crate::say!("DeepSeek routing profile: {} ({})", profile.file.display(), if saved.is_some() { "loaded" } else { "learning" });
+        crate::say!("Expert routing profile: {} ({})", profile.file.display(), if saved.is_some() { "loaded" } else { "learning" });
         if let Some(entries) = saved {
             self.entries = entries;
             // Do not age the profile each time a server restarts.
@@ -130,7 +130,7 @@ impl Lookup {
     pub(super) fn checkpoint(&mut self, force: bool) {
         if let Some(p) = &mut self.profile && p.dirty && (force || p.remaining == 0)
             && let Err(e) = p.save(&self.entries, self.per_layer) {
-            crate::say!("cannot save DeepSeek routing profile {}: {e}", p.file.display());
+            crate::say!("cannot save expert routing profile {}: {e}", p.file.display());
             self.profile = None;
         }
     }

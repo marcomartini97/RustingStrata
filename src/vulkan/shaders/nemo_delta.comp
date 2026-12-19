@@ -1,0 +1,29 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+layout(push_constant) uniform P {
+    FV4 y; FV4 prev; FV4 nextState; F32 alpha; F32 beta; F32 dt; F32 a; F32 gate; F32 outv; uint nt;
+} p;
+
+// Each logical warp advances one value channel through the entire chunk.
+// Q is shared by the three updates. Only the first update decays the state.
+void main() {
+    uint h = gl_WorkGroupID.x, j = 8 * gl_WorkGroupID.y + WARP;
+    uint v = h * 64 + j, pos = 32 * v + LANE;
+    vec4 s = p.prev.v[pos];
+    for (uint t = 0; t < p.nt; ++t) {
+        uint base = t * (16896 / 4);
+        s *= expf_(p.a.v[h] * softplus(p.alpha.v[24*t+h] + p.dt.v[h]));
+        [[unroll]] for (uint r = 0; r < 3; ++r) {
+            uint i = 24 * r + h;
+            vec4 k = p.y.v[base + (24+i)*32 + LANE];
+            float pred = warp_sum(dot(s, k));
+            float value = p.y.v[base + 3072 + 16*i + j/4][j%4];
+            s += k * (sigmoid(p.beta.v[72*t+i]) * (value - pred));
+        }
+        float val = warp_sum(dot(s, p.y.v[base + h*32 + LANE]));
+        if (LANE == 0) p.outv.v[t*1536+v] = val * 0.08838834764831845 * silu(p.gate.v[t*1536+v]);
+    }
+    p.nextState.v[pos] = s;
+}

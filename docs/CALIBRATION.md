@@ -1,6 +1,6 @@
 # Calibration
 
-`rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
+`rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold, CPU/GPU expert split (`cpu_frac`) and CPU thread count are fastest for one
 model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
 
 ```bash
@@ -32,6 +32,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--tg N` | 64 | Decoded tokens. |
 | `--task LABEL` | `prose` | `prose` (the text of USAGE.md), `coding` (the source of calibrate) or `user:PATH` (your own prompt file). Repeatable. A file shorter than the prompt is repeated. |
 | `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
+| `--cpu-frac-values A,B` | `0,0.25,0.5,0.75,1` | Fixed CPU shares (`0..=1`) for missed MoE experts searched alongside `auto`. Skipped when `--cpu-frac` is pinned. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
 | `--out DIR` | none | Also write every sample to `DIR/strata-<model>-calib-report.json`. |
@@ -48,9 +49,10 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 
 | Value | Searched | Applies to |
 |---|---|---|
-| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, Inkling 2 (capped at 256). DeepSeek has none. |
+| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, GigaChat 4, Inkling 2 (capped at 256). DeepSeek and NemoChonk have none. |
 | `mtp` | `0,1,2,4` | Main-engine models with a draft head, otherwise `0` only. |
 | `short` | 32 and one value just above each `--pp` depth (default `32,129,513,2049`) | Main engine only. |
+| `cpu_frac` | `auto` and `--cpu-frac-values` (default `auto,0,0.25,0.5,0.75,1`) | Hybrid MoE models: NemoChonk, DeepSeek, Hy4, Kolibri, GigaChat 4, Inkling 2, and main-engine MoE models with `--prefill-cpu`. Skipped when `--cpu-frac` is pinned. |
 
 A prompt shorter than `short` prefills one token at a time. Context length and KV format are never searched.
 
@@ -100,7 +102,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 |---|---|
 | `schema` | 2 |
 | `arch` | Architecture of the model. |
-| `chunk`, `mtp`, `short`, `threads` | The values later runs read (`threads` only when the thread pass found a gain). A DeepSeek file has none. |
+| `chunk`, `mtp`, `short`, `cpu_frac`, `threads` | The values later runs read (`cpu_frac` only when a fixed split beats `auto`, `threads` only when the thread pass found a gain). |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
 | `gpu`, `bytes` | GPU and model file size of the measurement. |
 | `aux` | Draft file of the measurement. |
@@ -116,16 +118,17 @@ The file has no `kv`, `threads` or `split` key.
 
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
-- A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`.
+- A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--cpu-frac`, `--threads`.
 - To go back to the defaults, delete the file.
 
 ## Environment variables
 
-Gemma 4, GLM, Hy4, Kolibri and Inkling 2 take the calibrated chunk through these variables. A value you set yourself
+Gemma 4, GLM, Hy4, Kolibri, GigaChat 4, Inkling 2, DeepSeek and NemoChonk take the calibrated chunk and CPU/GPU split through these variables. A value you set yourself
 wins over the file.
 
-| Variable | Prefill chunk of |
+| Variable | Applied to |
 |---|---|
-| `STRATA_G4_CHUNK` | Gemma 4 |
-| `STRATA_GLM_CHUNK` | GLM |
-| `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
+| `STRATA_G4_CHUNK` | Gemma 4 prefill chunk |
+| `STRATA_GLM_CHUNK` | GLM prefill chunk |
+| `STRATA_DS_CHUNK` | Hy4, Kolibri, GigaChat 4, Inkling 2 prefill chunk |
+| `STRATA_DS_CPU_SHARE`, `STRATA_CPU_FRAC` | Hybrid MoE CPU share of missed prefill experts (`0..=1`) |

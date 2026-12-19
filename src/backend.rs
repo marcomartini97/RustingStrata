@@ -290,6 +290,10 @@ pub trait Backend: Send {
     /// Run the ops `f` queues as the graph recorded under `key`, recording it on first use. `f` runs only when
     /// recording, so its ops must read per-call values from device memory.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>;
+    /// A serialized worker needs a host synchronization point after routing, outside graph capture.
+    fn expert_graph(&self, mailbox: bool, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if mailbox && !crate::overlap::enabled() { f() } else { self.graph(key, f) }
+    }
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
@@ -512,6 +516,10 @@ pub trait Backend: Send {
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
+    fn nemo_act(&self, _x: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_act not implemented", self.name()) }
+    fn nemo_hc_init(&self, _x: u64, _s: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_init not implemented", self.name()) }
+    fn nemo_hc_read(&self, _s: u64, _w: u64, _norm: u64, _out: u64, _n_tok: usize, _d: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_read not implemented", self.name()) }
+    fn nemo_hc_add(&self, _s: u64, _y: u64, _z: u64, _mix: u64, _write: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_add not implemented", self.name()) }
     fn softcap(&self, _x: u64, _n: usize, _cap: f32) -> anyhow::Result<()> { anyhow::bail!("{}: softcap not implemented", self.name()) }
     /// Inkling's activation on `rows` rows of 2n floats at `y`, n gates then n ups: each gate becomes
     /// beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) (`lb` not above 0: times the up as it is).
@@ -685,6 +693,11 @@ pub trait Backend: Send {
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()>;
     /// One token's causal conv and SiLU; then the first `nn` groups of 128 channels are l2-normalized as `l2_norm` does.
     fn conv_silu(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()>;
+    /// Nano's three gated delta updates per token, including the final gated RMS norm.
+    fn nemo_delta(&self, _y:u64, _old:u64, _next:u64, _alpha:u64, _beta:u64, _dt:u64, _a:u64, _gate:u64, _norm:u64, _out:u64, _nt:usize) -> anyhow::Result<()> {
+        anyhow::bail!("NemoChonk GPU recurrence unavailable")
+    }
+
     /// Scan `t` tokens (rows of y `ych` floats apart) through the DeltaNet state `s`.
     /// `snap`: room for `nsnap` states; the state after each of the first min(nsnap, t - 1) tokens is kept there.
     /// `interleave`: value head h reads key head h / (nv / nk), else h % nk.

@@ -405,7 +405,7 @@ impl<'a> KolibriModel<'a> {
                     if !apart { list.push((*gate_sh, *up_sh, *down_sh, 1.0)); }
                     (run_experts(&list, cur, 0.0, nl), t.elapsed().as_secs_f32())
                 };
-                let ((a, tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
+                let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
                 let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !apart { return mix; }
@@ -516,7 +516,7 @@ impl<'a> KolibriModel<'a> {
                     let out: Vec<(usize, Vec<f32>)> = on_cpu.par_iter().map(|(e, g, u, d)| (*e, swiglu(g, u, d, &rows_of(*e)))).collect();
                     (out, t.elapsed().as_secs_f32())
                 };
-                let ((a, gsum, tg), (b, tc)) = rayon::join(gpu, cpu);
+                let ((a, gsum, tg), (b, tc)) = crate::overlap::join(gpu, cpu);
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
                 // Each token sums its experts in its own selection order, as `ffn` does; the shared expert is added last.
                 let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();

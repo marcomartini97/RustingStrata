@@ -609,7 +609,7 @@ pub(crate) mod dev {
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
     /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
-    fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
+    pub(crate) fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
         // 16-byte sections: float4 loads (deltanet_seq)
         let offs = sizes.iter().map(|s| { n += s.next_multiple_of(16); n - s.next_multiple_of(16) }).collect();
@@ -619,7 +619,7 @@ pub(crate) mod dev {
     }
     /// A width not divisible by 64 cannot use the tiled CUDA/HIP GEMM.
     /// Batch it through GEMVN instead of falling back to one host trip per row.
-    fn project(be: &dyn Backend, m: &GpuTensor, n: usize, src: u64, xs: usize, dst: u64, ys: usize) -> anyhow::Result<()> {
+    pub(crate) fn project(be: &dyn Backend, m: &GpuTensor, n: usize, src: u64, xs: usize, dst: u64, ys: usize) -> anyhow::Result<()> {
         if n == 1 { be.gemv(m, src, dst) }
         else if n <= 4 || (m.cols % 64 != 0 && matches!(be.name(), "cuda" | "hip")) { be.gemvn(m, src, xs, dst, ys, n) }
         else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
@@ -1934,6 +1934,18 @@ impl<'a> Mat<'a> {
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
         let gpu = if cpu || t.dims.len() != 2 { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
         Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
+    }
+
+    /// A validated dense projection, including GGUF matrices padded with trailing singleton axes.
+    pub(crate) fn load_dense_budgeted(g: &'a Gguf, name: &str) -> anyhow::Result<Self> {
+        let mut m = Self::load_host(g, name)?;
+        if let Some(d) = dev::get() {
+            let mut d = d.lock().unwrap();
+            if m.data.len() <= d.budget_left() {
+                m.gpu = d.upload(m.data, m.ty, m.rows, m.cols, m.scale);
+            }
+        }
+        Ok(m)
     }
 
     /// Load a tensor strictly on the host mmap (never uploaded to VRAM, e.g. `token_embd.weight` read only via `row_into`).

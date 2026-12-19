@@ -385,7 +385,7 @@ impl<'a> Gemma4Model<'a> {
             lap(5, &mut tp);
             dv
         };
-        let (d, dv) = rayon::join(on_card, on_cpu);
+        let (d, dv) = crate::overlap::join(on_card, on_cpu);
         let mut mlp_n = vec![0f32; n];
         rms_norm_w(&d[..n], l.post_ffw_norm_1.as_ref().expect("expert FFN has no post_ffw_norm_1"), eps, &mut mlp_n);
         self.tr("ffn_mlp", il as i32, &mlp_n);

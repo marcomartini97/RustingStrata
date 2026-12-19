@@ -17,6 +17,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Nanbeige4.3](#nanbeige43-3b-on-cpu) | `nanbeige` | CPU only | sampling | looped 22×2 layers; `--fast-cpu` |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
+| [NemoChonk Nano 95B A7B Preview](#nemochonk-nano-95b-a7b-preview) | `nemochonk` | CUDA or Vulkan with CPU fallback | greedy | experimental text support, two shards |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
@@ -549,3 +550,67 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_NO_PAGEOUT` | `1` keeps uploaded experts in the page cache |
 | `STRATA_BENCH_LAYER` | Layer of the ignored test `gemm_expert_throughput` in `tests/kernels.rs` |
 | `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |
+
+## NemoChonk Nano 95B A7B Preview
+
+Use the first shard of Unsloth UD-Q4_K_XL. Both shards must be in the same directory.
+The text path supports `check`, `generate`, `chat`, `score`, `bench` and `serve`. It targets the
+40-layer Nano preview with Tekken Num3. Images, tools, sampling and MTP are unavailable.
+
+```bash
+export NEMO_MODEL="$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+rustingstrata check --model "$NEMO_MODEL"
+rustingstrata chat --model "$NEMO_MODEL" --threads 16 --kv q8
+rustingstrata bench --model "$NEMO_MODEL" --gpu --backend cuda --threads 16 --pin \
+    --overlap on --kv q8 --pp 128,1024 --tg 64 --reps 3
+```
+
+`./run-nemochonk.sh` defaults to CUDA, 16 CPU threads and Q8 KV. Use
+`NEMO_BACKEND=vulkan ./run-nemochonk.sh` for Vulkan or pass `--gpu --backend vulkan` to
+`chat`, `generate`, `bench` or `serve`. Set `NEMO_THREADS` or `NEMO_KV` to change the
+launcher defaults. On Linux the launcher uses `--pin` to put the expert pool on
+distinct physical cores allowed by the process affinity mask. Set `NEMO_PIN=0`
+to leave scheduling to the OS. The KV cache grows with the prompt
+and supports `f16`, `q8` and `turbo4`, including independent `--k` and `--v`. The
+sparse index keeps its keys in FP32. Chat uses low reasoning effort with thinking
+off and high with thinking on. The server also accepts `reasoning_effort=max`.
+
+MXFP4 experts run on CPU with the host expert cache when the model exceeds available RAM.
+`STRATA_HOST_CACHE_MIB` and `STRATA_READ_THREADS` control that cache. CUDA and Vulkan hold dense
+projections within the device budget. When both projections of a dense or shared
+feed-forward block reside on the first GPU, the soft-capped squared ReLU runs
+there too. A recurrent layer with all its projections on the
+first GPU keeps its state there. Set `STRATA_NEMO_GPU_DELTA=0` for the CPU
+recurrence or `STRATA_DS_GPU=0` for CPU inference. With resident attention projections,
+F16 and Q8 use GPU attention through the 2,048-token dense prefix. The host keeps
+the cache for sparse attention and fallback. On CUDA, the 3-stream hyper-connection
+state stays resident on GPU 0 across eligible layers (`STRATA_NEMO_GPU_PIPE=0` disables it),
+and unused weight budget caches hot MXFP4 experts in VRAM (`STRATA_NEMO_GPU_EXPS=0` disables it)
+while streaming additional heavy prefill experts overlapped with CPU execution
+(`--cpu-frac` / `STRATA_CPU_FRAC` / `STRATA_DS_CPU_SHARE` fixes the CPU share of missed experts,
+tuned by `rustingstrata calibrate`, or `STRATA_NEMO_GPU_STREAM=CAP,MIN` overrides directly).
+
+On AVX2 hosts with enough RAM, prefill groups tokens by expert to reuse the
+packed MXFP4 weights. AVX-512 VNNI fuses the up projection, soft-capped squared ReLU,
+unsigned activation quantization, and down projection in one pass over each weight matrix
+for up to 128 tokens per job. Set `STRATA_NEMO_GROUPED=0` to compare against individual expert
+products. Prompt chunks hold up to 1,024 tokens on CUDA, 512 on Vulkan and 64
+when using the disk-backed expert cache. For repeatable throughput measurements,
+let the model warm up and keep other GPU workloads idle.
+
+By default, CPU experts run concurrently with the mixer and shared feed-forward
+network during prefill and decode. Use `--overlap off` to run the experts
+after both finish. GPU offload and threading within each branch stay enabled.
+The switch applies to CUDA, Vulkan and CPU-only runs. For example, launch with
+`NEMO_BACKEND=vulkan ./run-nemochonk.sh --overlap off`. The shared flag takes
+precedence over the older `STRATA_NEMO_OVERLAP` setting.
+
+For the checkpoint tests, set `STRATA_NEMO_MODEL` to the first shard and run
+`cargo test --lib nemochonk::tests::checkpoint -- --ignored`. Compare CPU prefill
+and decode with `STRATA_DS_GPU=0`. To check the first recurrent layer on Vulkan, run
+`STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan cargo test --lib checkpoint_first_recurrent_layer -- --ignored --nocapture`.
+
+When the host cache is active, the server saves expert selection counts using
+DeepSeek's routing profile format. It warms frequently selected experts while idle.
+Set `STRATA_DS_LUT_PROFILE=0` to keep statistics in memory only, or
+`STRATA_DS_LUT=0` to turn off ranking. The profile stores no prompt text or token IDs.

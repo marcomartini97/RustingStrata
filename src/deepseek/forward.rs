@@ -5,6 +5,7 @@ mod kv;
 mod moe;
 mod pages;
 mod placement;
+pub(crate) use placement::HostLookup;
 use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;

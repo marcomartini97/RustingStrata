@@ -11,6 +11,17 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// After the routing stream has synchronized, a hit has SKIP instead of REQ and no worker response.
+pub(crate) fn wait_routed(seq: u32, read: impl Fn(usize) -> u32, thread: Option<&JoinHandle<()>>) -> anyhow::Result<()> {
+    if read(REQ) != seq { return Ok(()); }
+    while read(DONE) != seq {
+        anyhow::ensure!(!thread.is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    fence(Ordering::SeqCst);
+    Ok(())
+}
+
 /// Word offsets inside one layer's mailbox. Flags sit on separate cache lines.
 pub const REQ: usize = 0;
 /// Tokens in the request (1 for decode, up to `TMAX` for a multi-token verify).
@@ -290,6 +301,13 @@ impl CpuWorker {
         self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
     }
 
+    pub(crate) fn wait_routed(&self, il: usize) -> anyhow::Result<()> {
+        let base = il * self.layout.stride;
+        crate::cpu_worker::wait_routed(self.seq, |word| unsafe {
+            (self.host as *const u32).add(base + word).read_volatile()
+        }, self.thread.as_ref())
+    }
+
     /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
     /// combine can run again.
     pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
@@ -323,6 +341,20 @@ fn pin_cores(n: usize) -> Option<Vec<usize>> {
     let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
         .filter(|&c| first_sibling(c) == Some(c)).collect();
     (cores.len() > n).then(|| cores[1..=n].to_vec())
+}
+
+/// A model-local pool for CPU experts that run on Rayon alongside the GPU branch.
+/// Keep one allowed thread per core, including on hosts with a restricted CPU set.
+#[cfg(target_os = "linux")]
+pub(crate) fn physical_pool() -> anyhow::Result<Option<rayon::ThreadPool>> {
+    let Some(mask) = crate::weights::current_affinity() else { return Ok(None) };
+    let mut seen = std::collections::HashSet::new();
+    let cores: Vec<_> = (0..1024).filter(|&i| mask[i / 64] & (1u64 << (i % 64)) != 0)
+        .filter(|&i| first_sibling(i).is_some_and(|core| seen.insert(core)))
+        .take(rayon::current_num_threads()).collect();
+    if cores.is_empty() { return Ok(None); }
+    Ok(Some(rayon::ThreadPoolBuilder::new().num_threads(cores.len())
+        .start_handler(move |i| pin_to(cores[i])).build()?))
 }
 
 fn set_affinity(cpus: &[usize]) {
@@ -409,6 +441,18 @@ impl Drop for CpuWorker {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    #[test]
+    fn serial_overlap_waits_only_for_requested_experts() {
+        wait_routed(7, |word| { assert_eq!(word, REQ); 6 }, None).unwrap();
+        let polls = AtomicUsize::new(0);
+        wait_routed(7, |word| match word {
+            REQ => 7,
+            DONE => 6 + polls.fetch_add(1, Ordering::Relaxed) as u32,
+            _ => unreachable!(),
+        }, None).unwrap();
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+    }
 
     /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
     /// thousand times a second instead of millions.

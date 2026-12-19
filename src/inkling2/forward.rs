@@ -949,7 +949,7 @@ impl<'a> Inkling2Model<'a> {
             let t = std::time::Instant::now();
             (run_experts(&on_cpu, x, cfg), t.elapsed().as_secs_f32())
         };
-        let ((a, tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
+        let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
         self.balance_split(adapt, tg, tc);
         a.iter().zip(&b).map(|(a, b)| a + b).collect()
     }
@@ -1023,7 +1023,7 @@ impl<'a> Inkling2Model<'a> {
             }).collect();
             (out, t.elapsed().as_secs_f32())
         };
-        let (((sum, a), tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
+        let (((sum, a), tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
         // A layer with few misses says nothing of the split: the GPU side is then the experts it holds.
         self.balance(cell, !fixed && 2 * n_miss >= by_e.len(), tg, tc);
         // Each token sums its experts in its own selection order, as `ffn` does (after the sum made on the device).

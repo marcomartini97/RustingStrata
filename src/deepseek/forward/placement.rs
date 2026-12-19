@@ -311,3 +311,57 @@ mod tests {
         assert!(l.entries.iter().all(|e| e.tier != Tier::Gpu));
     }
 }
+
+/// Host-only variant for two-projection experts. Keep the same aging and atomic
+/// profile format, using the GGUF header hash to isolate checkpoints.
+pub(crate) struct HostLookup(Lookup);
+
+impl HostLookup {
+    pub(crate) fn new(g: &crate::gguf::Gguf, sizes: Vec<usize>, n: usize, capacity: usize) -> Option<Self> {
+        if std::env::var("STRATA_DS_LUT").as_deref() == Ok("0") { return None; }
+        let mut table = Lookup::new(sizes, n, 0, capacity / 10 * 9);
+        if std::env::var("STRATA_DS_LUT_PROFILE").as_deref() != Ok("0")
+            && let Some(profile) = profile::Profile::for_model(g) {
+            table.attach(profile);
+        }
+        Some(Self(table))
+    }
+
+    pub(crate) fn warm(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n = self.0.per_layer;
+        self.0.order.iter().filter_map(move |&(i, _)| {
+            (self.0.entries[i].tier == Tier::Ram).then_some((i / n, i % n))
+        })
+    }
+
+    pub(crate) fn observe(&mut self, il: usize, nt: usize, ids: &[usize], counts: &[usize]) {
+        let routed: Vec<_> = ids.iter().map(|&e| (e, counts[e])).collect();
+        self.0.observe(il, nt, &routed);
+    }
+
+    pub(crate) fn hot(&self, il: usize, e: usize) -> bool {
+        self.0.entries[il * self.0.per_layer + e].tier == Tier::Ram
+    }
+
+    pub(crate) fn advance(&mut self, nt: usize) {
+        self.0.changed(nt);
+        if self.0.due(nt) { self.0.rank(); self.0.checkpoint(false); }
+    }
+
+    pub(crate) fn save(&mut self) { self.0.checkpoint(true); }
+}
+
+#[test]
+fn host_lookup_ranks_experts_across_sparse_layers() {
+    // Layer one has no MoE. There is capacity for just one pair of projections.
+    let mut table = HostLookup(Lookup::new(vec![100, 0, 100], 3, 0, 100));
+    table.observe(0, 4, &[1, 2], &[0, 2, 1]);
+    table.observe(2, 4, &[0], &[4, 0, 0]);
+    table.advance(4);
+    assert_eq!(table.warm().collect::<Vec<_>>(), [(2, 0)]);
+    assert!(table.hot(2, 0));
+    assert!(!table.hot(0, 1));
+    table.observe(0, 16, &[1], &[0, 16, 0]);
+    table.advance(16);
+    assert_eq!(table.warm().collect::<Vec<_>>(), [(0, 1)]);
+}

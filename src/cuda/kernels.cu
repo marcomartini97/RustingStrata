@@ -818,6 +818,25 @@ template <> __device__ __forceinline__ void deq8<40>(const u8* b, int sub, float
     QI<40>::get(b, sub, lo, hi, d, m);
     for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
 }
+__device__ __forceinline__ float e8m0_half(u32 e) {
+    return __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1) << 23));
+}
+template <> struct QI<39> {  // MXFP4, 8 blocks of 17: 1 E8M0 scale + 16 bytes of nibbles
+    static constexpr bool MIN = false;
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        const u8* p = b + 17 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        d = e8m0_half(p[0]);
+        uint2 w = ld8a2(p + 1 + (r & 15));
+        u32 sh = r < 16 ? 0 : 4;
+        lo = lut16h(w.x, sh, FP4_T); hi = lut16h(w.y, sh, FP4_T);
+    }
+};
+template <> __device__ __forceinline__ void deq8<39>(const u8* b, int sub, float* o) {
+    int lo, hi; float d, m;
+    QI<39>::get(b, sub, lo, hi, d, m);
+    for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
+}
 template <> struct QI<20> {  // IQ4_NL, 8 blocks of 18 (2-byte aligned: ld16 only)
     static constexpr bool MIN = false;
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
@@ -1244,7 +1263,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(39, mxfp4, 136) X(40, nvfp4, 144)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \
@@ -1440,6 +1459,7 @@ ITYPES(DEF_IGEMV)
 #define SM75_IGEMVN_LB_6
 #define SM75_IGEMVN_LB_3
 #define SM75_IGEMVN_LB_7
+#define SM75_IGEMVN_LB_39
 #define SM75_IGEMVN_LB_40
 #define SM75_IGEMVN_LB(T) SM75_IGEMVN_LB_##T
 #else
@@ -9273,4 +9293,104 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
+}
+
+// Nano GDP. One warp owns a value channel across the token chunk. Its 128 state
+// entries live in four registers per lane across all three ordered rank-one updates.
+// The input and output states are separate so a failed chain can retry on the host.
+extern "C" __global__ void nemo_delta(const float* y, const float* old, float* next,
+        const float* alpha, const float* beta, const float* dt, const float* a,
+        const float* gate, float* out, int nt) {
+    const int h = blockIdx.x, j = 8 * blockIdx.y + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31, v = h * 64 + j;
+    const int pos = 32 * v + lane;
+    float4 s = ((const float4*)old)[pos];
+    for (int t = 0; t < nt; ++t) {
+        const float* z = y + t * 16896;
+        const float decay = expf(a[h] * softplus(alpha[24*t+h] + dt[h]));
+        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int p = 24 * r + h;
+            float4 k = ((const float4*)z)[(24+p)*32+lane];
+            float pred = warp_sum(s.x*k.x + s.y*k.y + s.z*k.z + s.w*k.w);
+            float err = sigmoid(beta[72*t+p]) * (z[12288+64*p+j] - pred);
+            s.x += k.x*err; s.y += k.y*err; s.z += k.z*err; s.w += k.w*err;
+        }
+        float4 q = ((const float4*)z)[h*32+lane];
+        float val = warp_sum(s.x*q.x + s.y*q.y + s.z*q.z + s.w*q.w);
+        if (!lane) out[t*1536+v] = val * 0.08838834764831845f * silu(gate[t*1536+v]);
+    }
+    ((float4*)next)[pos] = s;
+}
+
+// RMS is per 64 values, with separate learned weights for each head, after SiLU gating.
+extern "C" __global__ void nemo_norm(float* out, const float* w) {
+    int i = blockIdx.x * 64 + threadIdx.x;
+    float v = out[i];
+    float scale = rsqrtf(block_sum(v*v) * (1.0f/64) + 1e-5f);
+    out[i] = v * scale * w[i % 1536];
+}
+
+extern "C" __global__ void nemo_act(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float a = x[i] > 0.f ? 16.f * tanhf(x[i] * 0.0625f) : 0.f;
+        x[i] = a * a;
+    }
+}
+
+extern "C" __global__ void nemo_hc_init(const float* x, float* s, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        s[3 * i] = v;
+        s[3 * i + 1] = v;
+        s[3 * i + 2] = v;
+    }
+}
+
+extern "C" __global__ void nemo_hc_read(const float* s, const float* w, const float* norm, float* out, int d) {
+    int t = blockIdx.x;
+    const float* st = s + (size_t)t * d * 3;
+    float* ot = out + (size_t)t * d;
+    float w0 = w[0], w1 = w[1], w2 = w[2];
+    float ss = 0.f;
+    if (d == 3072) {
+        float tmp[12];
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+            int i = threadIdx.x + k * 256;
+            float v = st[3 * i] * w0 + st[3 * i + 1] * w1 + st[3 * i + 2] * w2;
+            tmp[k] = v;
+            ss += v * v;
+        }
+        float scale = rsqrtf(block_sum(ss) * (1.0f / 3072.0f) + 1e-5f);
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+            int i = threadIdx.x + k * 256;
+            ot[i] = tmp[k] * scale * norm[i];
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float v = st[3 * i] * w0 + st[3 * i + 1] * w1 + st[3 * i + 2] * w2;
+        ot[i] = v;
+        ss += v * v;
+    }
+    float scale = rsqrtf(block_sum(ss) / (float)d + 1e-5f);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        ot[i] *= scale * norm[i];
+    }
+}
+
+extern "C" __global__ void nemo_hc_add(float* s, const float* y, const float* z, const float* mix, const float* write, int n) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n) {
+        float s0 = s[3 * k], s1 = s[3 * k + 1], s2 = s[3 * k + 2];
+        float u = y[k] + (z ? z[k] : 0.f);
+        s[3 * k]     = s0 * mix[0] + s1 * mix[1] + s2 * mix[2] + write[0] * u;
+        s[3 * k + 1] = s0 * mix[3] + s1 * mix[4] + s2 * mix[5] + write[1] * u;
+        s[3 * k + 2] = s0 * mix[6] + s1 * mix[7] + s2 * mix[8] + write[2] * u;
+    }
 }

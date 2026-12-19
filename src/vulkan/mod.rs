@@ -81,6 +81,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemv_f", include_bytes!("spv/moe_gemv_f.spv")),
     ("moe_gemv_q", include_bytes!("spv/moe_gemv_q.spv")),
     ("moe_route", include_bytes!("spv/moe_route.spv")),
+    ("nemo_act", include_bytes!("spv/nemo_act.spv")),
+    ("nemo_delta", include_bytes!("spv/nemo_delta.spv")),
+    ("nemo_norm", include_bytes!("spv/nemo_norm.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate.spv")),
     ("ple_conv", include_bytes!("spv/ple_conv.spv")),
     ("ple_gate", include_bytes!("spv/ple_gate.spv")),
@@ -1704,6 +1707,9 @@ impl Backend for Vk {
         ensure!(n % 32 == 0, "situ_q: n ({n}) must be a multiple of 32");
         self.run("situ_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&y, &xq, &s, &(n as u32), &beta, &lb])
     }
+    fn nemo_act(&self, x: u64, n: usize) -> anyhow::Result<()> {
+        self.run("nemo_act", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32)])
+    }
     fn softcap(&self, x: u64, n: usize, cap: f32) -> anyhow::Result<()> {
         self.run("softcap", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &cap])
     }
@@ -1870,6 +1876,10 @@ impl Backend for Vk {
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;
         self.run("deltanet", &self.delta_spec(1, nc, sgs, false), [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &1u32, &(ych as u32), &0u32])
+    }
+    fn nemo_delta(&self, y: u64, old: u64, next: u64, alpha: u64, beta: u64, dt: u64, a: u64, gate: u64, norm: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_delta", &[], [24, 8, 1], &[&y, &old, &next, &alpha, &beta, &dt, &a, &gate, &out, &(nt as u32)])?;
+        self.run("nemo_norm", &[], [nt * 24, 1, 1], &[&out, &norm])
     }
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         self.deltanet_strided(y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap, 1)

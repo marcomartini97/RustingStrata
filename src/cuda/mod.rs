@@ -17,11 +17,12 @@ mod host_share;
 pub(crate) mod kv_pages;
 mod nvrtc;
 
-pub(crate) const QTYPES: [GgmlType; 30] = {
+pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
-    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
+    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 103] = [
+pub(crate) const KERNELS: [&str; 109] = [
+    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add",
     "lora_a", "lora_b", "ds_rope", "ds_turbo4_gather", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -2383,6 +2384,22 @@ impl Backend for Gpu {
         launch!(self, "situ_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), y, n as i32, s, beta, lb, xq);
         Ok(())
     }
+    fn nemo_act(&self, x: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_act", Self::grid(n), x, n as i32);
+        Ok(())
+    }
+    fn nemo_hc_init(&self, x: u64, s: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_hc_init", Self::grid(n), x, s, n as i32);
+        Ok(())
+    }
+    fn nemo_hc_read(&self, s: u64, w: u64, norm: u64, out: u64, n_tok: usize, d: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_hc_read", cfg((n_tok as u32, 1), 256, 0), s, w, norm, out, d as i32);
+        Ok(())
+    }
+    fn nemo_hc_add(&self, s: u64, y: u64, z: u64, mix: u64, write: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_hc_add", Self::grid(n), s, y, z, mix, write, n as i32);
+        Ok(())
+    }
     fn softcap(&self, x: u64, n: usize, cap: f32) -> anyhow::Result<()> {
         launch!(self, "softcap", Self::grid(n), x, n as i32, cap);
         Ok(())
@@ -2538,6 +2555,12 @@ impl Backend for Gpu {
 
     fn conv_silu(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()> {
         launch!(self, "conv_silu", cfg((ch.div_ceil(128) as u32, 1), 128, 0), qkv, state, w, y, ch as i32, kw as i32, nn as i32, eps, 0u64);
+        Ok(())
+    }
+
+    fn nemo_delta(&self, y:u64, old:u64, next:u64, alpha:u64, beta:u64, dt:u64, a:u64, gate:u64, norm:u64, out:u64, nt:usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_delta", cfg((24, 8), 256, 0), y, old, next, alpha, beta, dt, a, gate, out, nt as i32);
+        launch!(self, "nemo_norm", cfg(((nt * 24) as u32, 1), 64, 0), out, norm);
         Ok(())
     }
 
@@ -3412,8 +3435,9 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 601);
-        assert_eq!(sm70.len(), 529);
+        assert_eq!(sm80.len(), 624);
+        assert_eq!(sm70.len(), 549);
+        for name in ["nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add"] { assert!(sm70.iter().any(|n| n == name)); }
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3428,7 +3452,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 577);
+        assert_eq!(tu11x.len(), 599);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
