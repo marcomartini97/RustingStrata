@@ -4189,9 +4189,9 @@ extern "C" __global__ void vit_rope(float* x, int nh, int hd, int m, int mx, flo
     }
 }
 
-// Pixtral 2D vision RoPE: row-major patch grid of width pw (px = t % pw, py = t / pw). NeoX split-half pairs
-// (i, i + hd/2); first hd/4 rotate by py with even base frequencies base^(-4*i/hd), second hd/4 by px with odd
-// frequencies base^(-(4*k+2)/hd).
+// Pixtral 2D vision RoPE: row-major patch grid of width pw (px = t % pw, py = t / pw). Normal adjacent pairs
+// (2*i, 2*i + 1) matching llama.cpp's build_rope_2d (GGML_ROPE_TYPE_NORM): first half [0..hd/2) rotates by py
+// with even base frequencies base^(-4*i/hd), second half [hd/2..hd) by px with odd frequencies base^(-(4*k+2)/hd).
 extern "C" __global__ void vit_rope_pixtral(float* x, int nh, int hd, int pw, float base) {
     const int t = blockIdx.x, half = hd / 2, sec = half / 2;
     const int px = t % pw, py = t / pw;
@@ -4202,10 +4202,10 @@ extern "C" __global__ void vit_rope_pixtral(float* x, int nh, int hd, int pw, fl
         const int m = i < sec ? 2 * i : 2 * (i - sec) + 1;
         float sn, cs;
         sincosf((float)pos * powf(base, -2.0f * (float)m / (float)hd), &sn, &cs);
-        float* r = xr + h * hd;
-        const float a = r[i], b = r[i + half];
-        r[i] = a * cs - b * sn;
-        r[i + half] = a * sn + b * cs;
+        float* r = xr + h * hd + 2 * i;
+        const float a = r[0], b = r[1];
+        r[0] = a * cs - b * sn;
+        r[1] = a * sn + b * cs;
     }
 }
 

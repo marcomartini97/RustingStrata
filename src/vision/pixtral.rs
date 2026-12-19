@@ -63,8 +63,9 @@ fn unfold(x: &[f32], w: usize, h: usize, d: usize, m: usize) -> Vec<f32> {
 }
 
 /// Pixtral 2D axial RoPE on `x [n][nh][hd]` in row-major patch order (`px = t % pw`, `py = t / pw`).
-/// NeoX split-half pairs `(i, i + hd/2)`: first `hd/4` use height with even base freqs `base^(-4*i/hd)`,
-/// second `hd/4` use width with odd base freqs `base^(-(4*k+2)/hd)`.
+/// Adjacent pairs `(2*i, 2*i + 1)` matching llama.cpp's `build_rope_2d` (`GGML_ROPE_TYPE_NORM`):
+/// first half `[0..hd/2)` uses height `py` with even base freqs `base^(-4*i/hd)`,
+/// second half `[hd/2..hd)` uses width `px` with odd base freqs `base^(-(4*k+2)/hd)`.
 fn rope_pixtral_cpu(x: &mut [f32], pw: usize, ph: usize, nh: usize, hd: usize, base: f32) {
     let half = hd / 2;
     let sec = half / 2;
@@ -78,15 +79,15 @@ fn rope_pixtral_cpu(x: &mut [f32], pw: usize, ph: usize, nh: usize, hd: usize, b
         let ws = &w_sc[px * sec..(px + 1) * sec];
         for head in tok.chunks_exact_mut(hd) {
             for (i, &(s, c)) in hs.iter().enumerate() {
-                let (a, b) = (head[i], head[i + half]);
-                head[i] = a * c - b * s;
-                head[i + half] = a * s + b * c;
+                let (a, b) = (head[2 * i], head[2 * i + 1]);
+                head[2 * i] = a * c - b * s;
+                head[2 * i + 1] = a * s + b * c;
             }
             for (k, &(s, c)) in ws.iter().enumerate() {
-                let i = sec + k;
-                let (a, b) = (head[i], head[i + half]);
-                head[i] = a * c - b * s;
-                head[i + half] = a * s + b * c;
+                let off = half + 2 * k;
+                let (a, b) = (head[off], head[off + 1]);
+                head[off] = a * c - b * s;
+                head[off + 1] = a * s + b * c;
             }
         }
     });
@@ -247,7 +248,7 @@ pub(super) fn encode(proj: &VisionProjector, img: &PreprocessedImage) -> Result<
     };
     let n_merged = nx * ny;
     let mut hidden = linear("mm.1", &x, n_merged, out)?;
-    hidden.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+    hidden.par_iter_mut().for_each(|v| *v = activate(FfnKind::Gelu, *v));
     let aligned = linear("mm.2", &hidden, n_merged, out)?;
 
     if model.has("v.token_embd.img_break") {
@@ -327,14 +328,14 @@ mod tests {
         for i in 0..2 {
             let theta = 10_000.0f32.powf(-4.0 * i as f32 / 8.0);
             let (s, c) = theta.sin_cos();
-            assert!((p[i] - (c - s)).abs() < 1e-6);
-            assert!((p[i + 4] - (s + c)).abs() < 1e-6);
+            assert!((p[2 * i] - (c - s)).abs() < 1e-6);
+            assert!((p[2 * i + 1] - (s + c)).abs() < 1e-6);
         }
         for k in 0..2 {
             let theta = 10_000.0f32.powf(-(4.0 * k as f32 + 2.0) / 8.0);
             let (s, c) = theta.sin_cos();
-            assert!((p[2 + k] - (c - s)).abs() < 1e-6);
-            assert!((p[6 + k] - (s + c)).abs() < 1e-6);
+            assert!((p[4 + 2 * k] - (c - s)).abs() < 1e-6);
+            assert!((p[4 + 2 * k + 1] - (s + c)).abs() < 1e-6);
         }
     }
 }

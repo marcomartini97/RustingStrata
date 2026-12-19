@@ -4,8 +4,9 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform P { F32 x; uint nh; uint hd; uint pw; float base; } p;
 
 // Pixtral 2D vision RoPE on x [n][nh][hd] in row-major patch order (px = t % pw, py = t / pw).
-// NeoX split-half pairs (i, i + hd/2); first hd/4 rotate by py with even base frequencies base^(-4*i/hd),
-// second hd/4 by px with odd frequencies base^(-(4*k+2)/hd).
+// Adjacent pairs (2*i, 2*i + 1) matching llama.cpp's build_rope_2d (GGML_ROPE_TYPE_NORM):
+// first half [0..hd/2) rotates by py with even base frequencies base^(-4*i/hd),
+// second half [hd/2..hd) by px with odd frequencies base^(-(4*k+2)/hd).
 void main() {
     uint t = gl_WorkGroupID.x, half_ = p.hd / 2, sec = half_ / 2;
     uint px = t % p.pw, py = t / p.pw;
@@ -16,9 +17,9 @@ void main() {
         uint m = i < sec ? 2u * i : 2u * (i - sec) + 1u;
         float theta = pos * pow(p.base, -2.0 * float(m) / float(p.hd));
         float sn = sin(theta), cs = cos(theta);
-        uint r = xo + h * p.hd + i;
-        float a = p.x.v[r], b = p.x.v[r + half_];
+        uint r = xo + h * p.hd + 2u * i;
+        float a = p.x.v[r], b = p.x.v[r + 1u];
         p.x.v[r] = a * cs - b * sn;
-        p.x.v[r + half_] = a * sn + b * cs;
+        p.x.v[r + 1u] = a * sn + b * cs;
     }
 }

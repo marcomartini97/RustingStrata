@@ -17,7 +17,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [Nanbeige4.3](#nanbeige43-3b-on-cpu) | `nanbeige` | CPU only | sampling | looped 22×2 layers; `--fast-cpu` |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
-| [NemoChonk Nano 95B A7B Preview](#nemochonk-nano-95b-a7b-preview) | `nemochonk` | CUDA or Vulkan with CPU fallback | greedy | experimental text support, two shards |
+| [NemoChonk Nano 95B A7B Preview](#nemochonk-nano-95b-a7b-preview) | `nemochonk` | CUDA or Vulkan with CPU fallback | sampling | images with Pixtral `--mmproj`, tool calls, two shards |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
@@ -25,7 +25,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | CUDA and Vulkan tested, HIP untested | sampling | images with Pixtral `--mmproj`, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -309,7 +309,7 @@ the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; 
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 ```
 
-- Text only: there is no vision and no MTP head; a request with images is refused.
+- Vision: images work in `generate`, `chat` and `serve` on GPU (CUDA and Vulkan) and CPU with a Pixtral `--mmproj` (auto-discovered when placed next to the model). See [VISION.md](VISION.md). No MTP head.
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
@@ -660,8 +660,8 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 ## NemoChonk Nano 95B A7B Preview
 
 Use the first shard of Unsloth UD-Q4_K_XL. Both shards must be in the same directory.
-The text path supports `check`, `generate`, `chat`, `score`, `bench` and `serve`. It targets the
-40-layer Nano preview with Tekken Num3. Images, tools, sampling and MTP are unavailable.
+The text and vision path supports `check`, `generate`, `chat`, `score`, `bench` and `serve` (sampling, tool calls,
+and Pixtral `--mmproj` image input on GPU and CPU). It targets the 40-layer Nano preview with Tekken Num3; MTP is unavailable.
 
 ```bash
 export NEMO_MODEL="$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
