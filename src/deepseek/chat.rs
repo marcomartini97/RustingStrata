@@ -260,8 +260,8 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
     let ctx = ctx_limit(g);
     let (supports, width) = (m.supports_images(), m.cfg.n_embd);
     stats.lock().unwrap().slot_list = (0..count).map(|id| crate::serve::SlotSnapshot {
-        id, n_ctx: ctx, is_processing: false, n_ctx_processed: 0, n_cache_tokens: 0,
-        owner: 0, search_start: 0, n_evaluated_tokens: 0,
+        id, n_ctx: ctx, is_processing: false, n_prompt_tokens: 0, n_prompt_tokens_processed: 0,
+        n_ctx_processed: 0, n_cache_tokens: 0, owner: 0, search_start: 0, n_evaluated_tokens: 0,
     }).collect();
     let mut slots: Vec<_> = (1..count).map(|_| m.new_slot()).collect();
     slots.push(m);
