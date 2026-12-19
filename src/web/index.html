@@ -2736,7 +2736,7 @@ async function stats() {
   if (firstStats) { models(); $('files').sync(); }   // the fit notes need this computer's memory
   const st = $('state');
   if (!s) { [st.textContent, st.className] = ['Offline', 'state']; return; }
-  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [`Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded from memory; next message reloads', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
+  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [s.state === 'reading' && s.live_prompt > 0 ? `Reading ${num(s.live_prompt_read)}/${num(s.live_prompt)} tokens` + (s.live_prefill_tok_s > 0 ? `, ${num(s.live_prefill_tok_s)}/s` : '') : `Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded from memory; next message reloads', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
   $('mname').textContent = s.model || 'No model loaded';
   $('minfo').innerHTML = s.model && !s.loading && !s.unloaded ? dl([
     ['Runs on', { cpu: 'Processor', cuda: 'CUDA', vulkan: 'Vulkan' }[s.backend]],

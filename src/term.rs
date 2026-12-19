@@ -210,6 +210,26 @@ pub fn prefilled(n: usize) {
 /// The number of prompt tokens processed so far (`prefilled`'s counter), for live per-request progress.
 pub fn prefilled_count() -> usize { PREFILLED.load(Relaxed) }
 
+/// Adds `total` expected prompt tokens to the active live display (for engines outside `Live`'s caller).
+pub fn add_prefill_total(total: usize) {
+    if total == 0 {
+        return;
+    }
+    if let Some(r) = run().0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.expected_prefill = r.expected_prefill.saturating_add(total);
+    }
+}
+
+/// Adds `cached` reused prompt tokens to the active live display.
+pub fn add_prefill_cached(cached: usize) {
+    if cached == 0 {
+        return;
+    }
+    if let Some(r) = run().0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.cached_prefill = r.cached_prefill.saturating_add(cached);
+    }
+}
+
 
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) {

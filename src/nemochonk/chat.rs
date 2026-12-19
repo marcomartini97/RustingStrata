@@ -354,7 +354,7 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, stats: Option<&std::sync::Mutex<crate::serve::Stats>>, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
@@ -369,6 +369,7 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         crate::term::decoded(1);
+        if let Some(stats) = stats { stats.lock().unwrap().live_tokens += 1; }
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false); }
         steer.took(next, was, parts.part, smp);
@@ -400,9 +401,10 @@ pub fn generate_images(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, image
     let (ids, features) = encode_prompt_images(&tok, &prompt_text, &imgs, mmproj, max_ctx, true, None)?;
     let mut m = NemoModel::for_inference(g)?;
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
+    crate::term::add_prefill_total(ids.len());
     let logits = m.prefill_images(&ids, &features)?;
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
-    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), None, |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())
@@ -447,11 +449,12 @@ pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp
             println!("context is full ({max_ctx} tokens); restart the chat");
             break;
         }
+        crate::term::add_prefill_total(ids.len());
         let logits = m.prefill_images(&ids, &features)?;
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
-        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
+        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), None, |p, s| {
             if p != last {
                 let on = crate::term::out();
                 print!("{}", match (last, p) {
@@ -500,12 +503,16 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 /// `--mmproj` on GPU or CPU. The recurrent state and the K/V cannot be cut back, so the cache is reused only when the
 /// new prompt (and any image sources) starts with every token fed so far, else the model starts over.
 #[allow(clippy::too_many_arguments)]
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<PathBuf>) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<PathBuf>, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::for_inference(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
+    stats.lock().unwrap().slot_list = vec![crate::serve::SlotSnapshot {
+        id: 0, n_ctx: max_ctx, is_processing: false, n_prompt_tokens: 0, n_prompt_tokens_processed: 0,
+        n_ctx_processed: 0, n_cache_tokens: 0, owner: 0, search_start: 0, n_evaluated_tokens: 0,
+    }];
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let mut seq = 0u64;
     let mut cached_imgs: Vec<u64> = Vec::new();
@@ -531,16 +538,35 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         };
         let skip_feats = ids[..keep].iter().filter(|&&id| id == IMAGE).count();
         cached_imgs = hashes;
+        let fresh = ids.len() - keep;
+        crate::term::add_prefill_total(fresh);
+        crate::term::add_prefill_cached(keep);
+        {
+            let mut st = stats.lock().unwrap();
+            st.start_prefill(fresh);
+            if let Some(slot) = st.slot_list.first_mut() {
+                slot.begin(q.owner, fresh);
+                slot.n_cache_tokens = keep;
+            }
+        }
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], &features[skip_feats..]))?;
         let prefill_s = t.elapsed().as_secs_f64();
+        {
+            let mut st = stats.lock().unwrap();
+            st.finish_prefill(fresh, prefill_s);
+            if let Some(slot) = st.slot_list.first_mut() {
+                slot.advance(fresh);
+                slot.n_cache_tokens = ids.len();
+            }
+        }
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
+        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(&*stats), |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
@@ -555,6 +581,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
+        {
+            let mut st = stats.lock().unwrap();
+            if let Some(slot) = st.slot_list.first_mut() {
+                slot.is_processing = false;
+                slot.n_cache_tokens = m.toks.len();
+                slot.n_ctx_processed = m.toks.len();
+            }
+        }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();

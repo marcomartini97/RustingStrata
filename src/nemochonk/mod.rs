@@ -1357,7 +1357,12 @@ impl Model<'_> {
         }
     }
     pub fn step(&mut self, id: u32) -> Vec<f32> {
-        self.prefill(&[id])
+        self.toks.push(id);
+        if let Some(pool) = self.pool.clone() {
+            pool.install(|| self.forward(&[id], &[], false))
+        } else {
+            self.forward(&[id], &[], false)
+        }
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
         self.prefill_images(ids, &[]).expect("text-only prefill has no image rows")
@@ -1377,9 +1382,9 @@ impl Model<'_> {
         }
         self.toks.extend_from_slice(ids);
         let logits = if let Some(pool) = self.pool.clone() {
-            pool.install(|| self.forward(ids, images))
+            pool.install(|| self.forward(ids, images, true))
         } else {
-            self.forward(ids, images)
+            self.forward(ids, images, true)
         };
         Ok(logits)
     }
@@ -1402,7 +1407,7 @@ impl Model<'_> {
             CHUNK
         }
     }
-    fn forward(&mut self, ids: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+    fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Vec<f32> {
         let mut last = vec![];
         let mut features = images.iter();
         for chunk in ids.chunks(self.chunk_size()) {
@@ -1418,6 +1423,9 @@ impl Model<'_> {
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n) {
                 if let Some(table) = &mut self.lookup {
                     table.advance(n);
+                }
+                if report_prefill {
+                    crate::term::prefilled(n);
                 }
                 last = got;
                 continue;
@@ -1507,6 +1515,9 @@ impl Model<'_> {
             }
             if let Some(table) = &mut self.lookup {
                 table.advance(chunk.len());
+            }
+            if report_prefill {
+                crate::term::prefilled(n);
             }
             last = self.head.apply(&s[s.len() - D..]);
         }
