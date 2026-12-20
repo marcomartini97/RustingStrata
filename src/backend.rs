@@ -704,6 +704,10 @@ pub trait Backend: Send {
     fn nemo_attn_turbo4(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _counts: u64, _out: u64, _nt: usize, _ns: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: NemoChonk Turbo4 attention unavailable", self.name())
     }
+    /// In-place 128-element signed Walsh-Hadamard rotation (`inv == false`: forward, `true`: inverse).
+    fn tq_wht_128(&self, _x: u64, _n_vecs: usize, _inv: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: tq_wht_128 unavailable", self.name())
+    }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.

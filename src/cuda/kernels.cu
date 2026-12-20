@@ -1716,7 +1716,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
             float v[8] = {};
             const u8* blk = tl.w + (size_t)(n0 + r) * ROWB(n64 * 64, SBB) + (size_t)sb * SBB;
             if (n0 + r >= rows) {
-            } else if constexpr (T == 17 || T == 18 || T == 21 || T == 22) {  // QS tables; same values as deq8: d times the signed grid bytes
+            } else if constexpr (T == 16 || T == 17 || T == 18 || T == 21 || T == 22) {  // QS tables; same values as deq8: d times the signed grid bytes
                 int lo, hi; float d, m;
                 QS<T>::get(blk, part * SUBS + j, lo, hi, d, m);
                 for (int e = 0; e < 4; e++) v[e] = d * (float)(signed char)(lo >> 8 * e), v[4 + e] = d * (float)(signed char)(hi >> 8 * e);
@@ -1732,7 +1732,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
     // its partial sums at y + z * nd * y_stride for gemm_splitk_sum to add up in a fixed order.
     const int nk = n64 * 64 / BK, kb0 = nk * blockIdx.z / gridDim.z, kb1 = nk * (blockIdx.z + 1) / gridDim.z;
     y += (size_t)blockIdx.z * nd * y_stride;
-    if constexpr (T == 17 || T == 18 || T == 21 || T == 22) { QS<T>::load(); __syncthreads(); }
+    if constexpr (T == 16 || T == 17 || T == 18 || T == 21 || T == 22) { QS<T>::load(); __syncthreads(); }
     if constexpr (is_tq<T>()) { tq_lut_load(); __syncthreads(); }
     // SM: X step kb + 1 is loaded into registers with W's, during step kb's mma (2 float4 a thread; the big tile's
     // 8 cost more registers than they save: 48 rows of a batched BF16 step took 57.7 ms against 50.4).
@@ -4089,6 +4089,115 @@ __device__ __forceinline__ float nemo_turbo4_at(const u16* cache, size_t i) {
     return TQ_C4[code] * *(const float*)(block + 64);
 }
 
+// Tensor-core Turbo4 sparse MQA for NemoChonk (16 query heads, 1 KV head, hd=256, scale=1/16).
+// 4 warps (128 threads), 32-key tiles, K and V share a single 16.5 KiB fp16 buffer (28.1 KiB total -> 2 blocks/SM).
+extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
+    const float* __restrict__ q, const u16* __restrict__ kc, const u16* __restrict__ vc,
+    const unsigned* __restrict__ idx, const int* __restrict__ cnt, float* __restrict__ out, int ns) {
+    extern __shared__ float sm[];
+    const float ninf = __int_as_float(0xff800000);
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31, g = l >> 2, tq = l & 3;
+    const int n = cnt[t];
+    const int HS = 264;
+    u16* qs = (u16*)sm;                 // [16][264]
+    u16* kv = qs + 16 * HS;             // [32][264]
+    float* ss = (float*)(kv + 32 * HS); // [16][33]
+    u16* ps = (u16*)(ss + 16 * 33);     // [16][40]
+    float* al = (float*)(ps + 16 * 40); // [16]
+
+    const float* qg = q + (size_t)t * 4096;
+    for (int i = tid; i < 16 * 128; i += 128) {
+        int r = i >> 7, c = (i & 127) << 1;
+        *(u32*)(qs + r * HS + c) = h2pack(qg[r * 256 + c] * 0.0625f, qg[r * 256 + c + 1] * 0.0625f);
+    }
+
+    const unsigned* sel = idx + (size_t)t * ns;
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto load_turbo4 = [&](const u16* cache, int j0) {
+        for (int i = tid; i < 32 * 128; i += 128) {
+            int r = i >> 7, p = i & 127, j = j0 + r;
+            u32 packed = 0u;
+            if (j < n) {
+                const unsigned char* blk = (const unsigned char*)cache + ((size_t)sel[j] * 2 + (p >> 6)) * 68;
+                unsigned char b = blk[p & 63];
+                float norm = *(const float*)(blk + 64);
+                packed = h2pack(TQ_C4[b & 15] * norm, TQ_C4[b >> 4] * norm);
+            }
+            *(u32*)(kv + r * HS + p * 2) = packed;
+        }
+    };
+
+    for (int j0 = 0; j0 < n; j0 += 32) {
+        __syncthreads();
+        load_turbo4(kc, j0);
+        __syncthreads();
+        {
+            float c4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const u16* qa = qs + g * HS + 2 * tq;
+            const u16* kb = kv + (w * 8 + g) * HS + 2 * tq;
+            for (int k0 = 0; k0 < 256; k0 += 16)
+                mma16816(c4,
+                    *(const u32*)(qa + k0), *(const u32*)(qa + 8 * HS + k0),
+                    *(const u32*)(qa + k0 + 8), *(const u32*)(qa + 8 * HS + k0 + 8),
+                    *(const u32*)(kb + k0), *(const u32*)(kb + k0 + 8));
+            int cc = w * 8 + 2 * tq;
+            ss[g * 33 + cc] = c4[0]; ss[g * 33 + cc + 1] = c4[1];
+            ss[(g + 8) * 33 + cc] = c4[2]; ss[(g + 8) * 33 + cc + 1] = c4[3];
+        }
+        __syncthreads();
+        load_turbo4(vc, j0);
+        bool ok = j0 + l < n;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * w + i;
+            float s = ok ? ss[r * 33 + l] : ninf, mx = s;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            float mn = fmaxf(rm[i], mx), a = expf(rm[i] - mn), p = ok ? expf(s - mn) : 0.0f, sum = p;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            rl[i] = rl[i] * a + sum;
+            rm[i] = mn;
+            ps[r * 40 + l] = f2h(p);
+            if (l == 0) al[r] = a;
+        }
+        __syncthreads();
+        float alo = al[g], ahi = al[g + 8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            acc[j][0] *= alo; acc[j][1] *= alo; acc[j][2] *= ahi; acc[j][3] *= ahi;
+        }
+        const u16* pa = ps + g * 40 + 2 * tq;
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            u32 a0 = *(const u32*)(pa + k0), a1 = *(const u32*)(pa + 8 * 40 + k0);
+            u32 a2 = *(const u32*)(pa + k0 + 8), a3 = *(const u32*)(pa + 8 * 40 + k0 + 8);
+            const u16* v0 = kv + (k0 + 2 * tq) * HS + w * 64 + g;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const u16* v = v0 + 8 * j;
+                mma16816(acc[j], a0, a1, a2, a3,
+                    (u32)v[0] | ((u32)v[HS] << 16),
+                    (u32)v[8 * HS] | ((u32)v[9 * HS] << 16));
+            }
+        }
+    }
+    __syncthreads();
+    if (l == 0) for (int i = 0; i < 4; i++) al[4 * w + i] = rl[i];
+    __syncthreads();
+    float il = 1.0f / al[g], ih = 1.0f / al[g + 8];
+    int cb = w * 64 + 2 * tq;
+    size_t lo = (size_t)t * 16 + g, hi = lo + 8;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int c = cb + 8 * j;
+        out[lo * 256 + c] = acc[j][0] * il; out[lo * 256 + c + 1] = acc[j][1] * il;
+        out[hi * 256 + c] = acc[j][2] * ih; out[hi * 256 + c + 1] = acc[j][3] * ih;
+    }
+}
+
 extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc, const unsigned* idx, const int* cnt,
                                     float* out, int nh, int nkv, int hd, int ns, float scale, int turbo4) {
     extern __shared__ float sm[];
@@ -5088,33 +5197,9 @@ extern "C" __global__ void ple_conv(float* r, const float* gated, const float* n
 // Forward declarations so the mode-dispatched templates below parse even when neither side is turbo.
 template<int B> __device__ __forceinline__ int tq_nearest(float v);
 template<int B> __device__ __forceinline__ float tq_centroid(int q);
-#if TURBO(K_MODE) || TURBO(V_MODE)
-template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active = true);
-#ifndef TQ_KBITS
-#define TQ_KBITS 4
-#endif
-#ifndef TQ_VBITS
-#define TQ_VBITS 4
-#endif
-// TurboQuant follows TheTom's llama-cpp-turboquant: unit-L2 normalize, WHT, Lloyd-Max, store the
-// reconstruction-corrected norm; K/V stay rotated and only the attention output is de-rotated.
+// Signed WHT-128 rotation constants & kernel (unconditionally available for NemoChonk Turbo4 + Qwen TurboQuant).
 static __constant__ unsigned TQ_S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
 static __constant__ unsigned TQ_S2[4] = {0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u};
-static __constant__ float TQ_M4[15] = {
-    -0.212203f,-0.162947f,-0.127026f,-0.097164f,-0.070671f,-0.046174f,-0.022824f,0.0f,
-     0.022824f, 0.046174f, 0.070671f, 0.097164f, 0.127026f, 0.162947f, 0.212203f};
-static __constant__ float TQ_C3[8] = {
-    -0.190207f,-0.118786f,-0.066822f,-0.021663f, 0.021663f, 0.066822f, 0.118786f, 0.190207f};
-static __constant__ float TQ_M3[7] = {
-    -0.154496f,-0.092804f,-0.044243f,0.0f, 0.044243f, 0.092804f, 0.154496f};
-static __constant__ float TQ_C2[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
-static __constant__ float TQ_M2[3] = { -0.086728f, 0.0f, 0.086728f };
-template<> __device__ __forceinline__ int tq_nearest<4>(float v) { int i=0; for(;i<15;i++) if(v<TQ_M4[i]) break; return i; }
-template<> __device__ __forceinline__ float tq_centroid<4>(int q) { return TQ_C4[q]; }
-template<> __device__ __forceinline__ int tq_nearest<3>(float v) { int i=0; for(;i<7;i++) if(v<TQ_M3[i]) break; return i; }
-template<> __device__ __forceinline__ float tq_centroid<3>(int q) { return TQ_C3[q]; }
-template<> __device__ __forceinline__ int tq_nearest<2>(float v) { int i=0; for(;i<3;i++) if(v<TQ_M2[i]) break; return i; }
-template<> __device__ __forceinline__ float tq_centroid<2>(int q) { return TQ_C2[q]; }
 __device__ __forceinline__ float tq_flip(float x, unsigned b) { return __uint_as_float(__float_as_uint(x) ^ (b << 31)); }
 __device__ __forceinline__ unsigned tq_bits(const unsigned* s, int lane) { return s[lane >> 3] >> (4 * (lane & 7)); }
 __device__ __forceinline__ void tq_wht4(float4& v, int lane, bool inv) {
@@ -5138,6 +5223,40 @@ __device__ __forceinline__ void tq_wht4(float4& v, int lane, bool inv) {
     v.x = tq_flip(v.x * k, b & 1u); v.y = tq_flip(v.y * k, (b >> 1) & 1u);
     v.z = tq_flip(v.z * k, (b >> 2) & 1u); v.w = tq_flip(v.w * k, (b >> 3) & 1u);
 }
+extern "C" __global__ void tq_wht_128(float* x, int n_vecs, int inv) {
+    int vec = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (vec >= n_vecs) return;
+    int lane = threadIdx.x & 31;
+    float4* p = (float4*)(x + (size_t)vec * 128) + lane;
+    float4 v = *p;
+    tq_wht4(v, lane, inv != 0);
+    *p = v;
+}
+#if TURBO(K_MODE) || TURBO(V_MODE)
+template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active = true);
+#ifndef TQ_KBITS
+#define TQ_KBITS 4
+#endif
+#ifndef TQ_VBITS
+#define TQ_VBITS 4
+#endif
+// TurboQuant follows TheTom's llama-cpp-turboquant: unit-L2 normalize, WHT, Lloyd-Max, store the
+// reconstruction-corrected norm; K/V stay rotated and only the attention output is de-rotated.
+static __constant__ float TQ_M4[15] = {
+    -0.212203f,-0.162947f,-0.127026f,-0.097164f,-0.070671f,-0.046174f,-0.022824f,0.0f,
+     0.022824f, 0.046174f, 0.070671f, 0.097164f, 0.127026f, 0.162947f, 0.212203f};
+static __constant__ float TQ_C3[8] = {
+    -0.190207f,-0.118786f,-0.066822f,-0.021663f, 0.021663f, 0.066822f, 0.118786f, 0.190207f};
+static __constant__ float TQ_M3[7] = {
+    -0.154496f,-0.092804f,-0.044243f,0.0f, 0.044243f, 0.092804f, 0.154496f};
+static __constant__ float TQ_C2[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
+static __constant__ float TQ_M2[3] = { -0.086728f, 0.0f, 0.086728f };
+template<> __device__ __forceinline__ int tq_nearest<4>(float v) { int i=0; for(;i<15;i++) if(v<TQ_M4[i]) break; return i; }
+template<> __device__ __forceinline__ float tq_centroid<4>(int q) { return TQ_C4[q]; }
+template<> __device__ __forceinline__ int tq_nearest<3>(float v) { int i=0; for(;i<7;i++) if(v<TQ_M3[i]) break; return i; }
+template<> __device__ __forceinline__ float tq_centroid<3>(int q) { return TQ_C3[q]; }
+template<> __device__ __forceinline__ int tq_nearest<2>(float v) { int i=0; for(;i<3;i++) if(v<TQ_M2[i]) break; return i; }
+template<> __device__ __forceinline__ float tq_centroid<2>(int q) { return TQ_C2[q]; }
 __device__ __forceinline__ unsigned tq_bit(const unsigned* s, int e) { return (s[e >> 5] >> (e & 31)) & 1u; }
 __device__ __forceinline__ void tq_wht2(float2& v, int lane, bool inv) {
     const unsigned* sa = inv ? TQ_S2 : TQ_S1;

@@ -13,6 +13,8 @@ use rayon::prelude::*;
 pub(crate) mod packed;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod iq_moe;
 
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
 #[derive(Clone)]

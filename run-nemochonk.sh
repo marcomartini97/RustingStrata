@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Serve NemoChonk-Nano-95B-A7B-Preview UD-Q4_K_XL on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
-# Override the first shard with NEMO_MODEL, projector with NEMO_MMPROJ (unset auto-discovers sibling mmproj*.gguf),
+# Serve NemoChonk-Nano-95B-A7B-Preview GSQ-RCO-IQ3_XXS on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
+# Override the model with NEMO_MODEL, projector with NEMO_MMPROJ (unset auto-discovers sibling mmproj*.gguf),
 # backend with NEMO_BACKEND, threads with NEMO_THREADS, KV format with NEMO_KV, or fixed CPU/GPU expert split
 # with NEMO_CPU_FRAC (auto uses calibration). Override the context with NEMO_CTX.
 # Pass --overlap off to run CPU experts after the mixer and shared FFN.
-# STRATA_NEMO_OOO=1 also schedules staged attention alongside CPU experts (experimental).
+# Prefill schedules staged attention alongside CPU experts by default (STRATA_NEMO_OOO=0 disables; =1 also enables decode).
 # Extra arguments go to `serve`, e.g. ./run-nemochonk.sh --addr 0.0.0.0:8080
 set -euo pipefail
 cd "$(dirname "$0")"
-model=${NEMO_MODEL:-$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}
-for shard in "$model" "${model/-00001-of-00002/-00002-of-00002}"; do
+model=${NEMO_MODEL:-$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf}
+shards=("$model")
+if [[ $model == *-00001-of-00002* ]]; then
+    shards+=("${model/-00001-of-00002/-00002-of-00002}")
+fi
+for shard in "${shards[@]}"; do
     if [[ ! -f "$shard" || -e "$shard.aria2" || -e "$(readlink -f "$shard").aria2" ]]; then
-        echo "Missing or incomplete shard $shard (set NEMO_MODEL to the first shard)" >&2
+        echo "Missing or incomplete model file $shard (set NEMO_MODEL to override)" >&2
         exit 1
     fi
 done
@@ -22,7 +26,7 @@ kv=q8
 frac=auto
 if [[ ${NEMO_BACKEND:-cuda} == cuda ]]; then
     kv=turbo4
-    frac=0.75
+    frac=0.62
     # Leave room for eight growing sparse indices and attention scratch at 200k.
     export STRATA_DS_GPU_FRACTION=${STRATA_DS_GPU_FRACTION:-0.70}
     export STRATA_NEMO_CHUNK=${STRATA_NEMO_CHUNK:-2048}

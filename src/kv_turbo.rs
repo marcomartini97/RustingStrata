@@ -48,36 +48,123 @@ pub const QJL_CONST: f32 = 1.2533141373155003; // sqrt(pi/2)
 const D: usize = 128;
 const INV_SQRT: f32 = 0.08838834764831845; // 1 / sqrt(128)
 
-/// In-place normalized Walsh-Hadamard transform (self-inverse).
-pub fn fwht(x: &mut [f32; D]) {
-    let mut h = 1;
-    while h < D {
-        let mut i = 0;
-        while i < D {
-            for j in i..i + h {
-                let (a, b) = (x[j], x[j + h]);
-                x[j] = a + b;
-                x[j + h] = a - b;
-            }
-            i += 2 * h;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+#[inline(always)]
+unsafe fn fwht_avx512_regs(v: &mut [std::arch::x86_64::__m512; 8]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        for r in v.iter_mut() {
+            let sw = _mm512_permute_ps::<0xb1>(*r);
+            *r = _mm512_mask_sub_ps(_mm512_add_ps(*r, sw), 0xAAAA, sw, *r);
+            let sw = _mm512_permute_ps::<0x4e>(*r);
+            *r = _mm512_mask_sub_ps(_mm512_add_ps(*r, sw), 0xCCCC, sw, *r);
+            let sw = _mm512_shuffle_f32x4::<0xb1>(*r, *r);
+            *r = _mm512_mask_sub_ps(_mm512_add_ps(*r, sw), 0xF0F0, sw, *r);
+            let sw = _mm512_shuffle_f32x4::<0x4e>(*r, *r);
+            *r = _mm512_mask_sub_ps(_mm512_add_ps(*r, sw), 0xFF00, sw, *r);
         }
-        h *= 2;
+        macro_rules! pair {
+            ($a:expr, $b:expr) => {{
+                let a = v[$a];
+                let b = v[$b];
+                v[$a] = _mm512_add_ps(a, b);
+                v[$b] = _mm512_sub_ps(a, b);
+            }};
+        }
+        pair!(0, 1); pair!(2, 3); pair!(4, 5); pair!(6, 7);
+        pair!(0, 2); pair!(1, 3); pair!(4, 6); pair!(5, 7);
+        pair!(0, 4); pair!(1, 5); pair!(2, 6); pair!(3, 7);
+        let scale = _mm512_set1_ps(INV_SQRT);
+        for r in v.iter_mut() {
+            *r = _mm512_mul_ps(*r, scale);
+        }
     }
-    for v in x.iter_mut() { *v *= INV_SQRT; }
+}
+
+/// In-place normalized Walsh-Hadamard transform (self-inverse).
+#[inline]
+pub fn fwht(x: &mut [f32; D]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut v: [__m512; 8] = std::array::from_fn(|k| _mm512_loadu_ps(x.as_ptr().add(k * 16)));
+        fwht_avx512_regs(&mut v);
+        for k in 0..8 {
+            _mm512_storeu_ps(x.as_mut_ptr().add(k * 16), v[k]);
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        let mut h = 1;
+        while h < D {
+            let mut i = 0;
+            while i < D {
+                for j in i..i + h {
+                    let (a, b) = (x[j], x[j + h]);
+                    x[j] = a + b;
+                    x[j + h] = a - b;
+                }
+                i += 2 * h;
+            }
+            h *= 2;
+        }
+        for v in x.iter_mut() { *v *= INV_SQRT; }
+    }
 }
 
 /// Rotate a vector into the TurboQuant domain: D(s2) * H * D(s1) (s1 applied first), matching the reference.
+#[inline]
 pub fn rotate_forward(x: &mut [f32; D]) {
-    for i in 0..D { x[i] *= WHT_S1[i]; }
-    fwht(x);
-    for i in 0..D { x[i] *= WHT_S2[i]; }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut v: [__m512; 8] = std::array::from_fn(|k| {
+            _mm512_mul_ps(
+                _mm512_loadu_ps(x.as_ptr().add(k * 16)),
+                _mm512_loadu_ps(WHT_S1.as_ptr().add(k * 16)),
+            )
+        });
+        fwht_avx512_regs(&mut v);
+        for k in 0..8 {
+            let r = _mm512_mul_ps(v[k], _mm512_loadu_ps(WHT_S2.as_ptr().add(k * 16)));
+            _mm512_storeu_ps(x.as_mut_ptr().add(k * 16), r);
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        for i in 0..D { x[i] *= WHT_S1[i]; }
+        fwht(x);
+        for i in 0..D { x[i] *= WHT_S2[i]; }
+    }
 }
 
 /// Inverse of `rotate_forward`: D(s1) * H * D(s2) (s2 applied first); H is self-inverse and signs are +-1.
+#[inline]
 pub fn rotate_inverse(x: &mut [f32; D]) {
-    for i in 0..D { x[i] *= WHT_S2[i]; }
-    fwht(x);
-    for i in 0..D { x[i] *= WHT_S1[i]; }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut v: [__m512; 8] = std::array::from_fn(|k| {
+            _mm512_mul_ps(
+                _mm512_loadu_ps(x.as_ptr().add(k * 16)),
+                _mm512_loadu_ps(WHT_S2.as_ptr().add(k * 16)),
+            )
+        });
+        fwht_avx512_regs(&mut v);
+        for k in 0..8 {
+            let r = _mm512_mul_ps(v[k], _mm512_loadu_ps(WHT_S1.as_ptr().add(k * 16)));
+            _mm512_storeu_ps(x.as_mut_ptr().add(k * 16), r);
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        for i in 0..D { x[i] *= WHT_S2[i]; }
+        fwht(x);
+        for i in 0..D { x[i] *= WHT_S1[i]; }
+    }
 }
 
 pub fn bits_centroids(bits: usize) -> &'static [f32] {
@@ -97,26 +184,92 @@ pub fn nearest(v: f32, bits: usize) -> usize {
 
 /// Pack 128 rotated, unit-L2 coordinates into 64 bytes of 4-bit centroid indices (low nibble = even index)
 /// plus the reconstruction-corrected norm used at dequant time. Mirrors TheTom's `block_turbo4_0` layout.
+#[inline]
 pub fn quantize4(x: &[f32; D], l2: f32) -> ([u8; D / 2], f32) {
-    let mut codes = [0u8; D / 2];
-    let mut recon2 = 0f32;
-    for i in 0..D {
-        let q = nearest(x[i] / l2, 4);
-        let c = CENTROIDS4[q];
-        recon2 += c * c;
-        if i % 2 == 0 { codes[i / 2] = q as u8; } else { codes[i / 2] |= (q as u8) << 4; }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        const MID4_PAD: [f32; 16] = [
+            MID4[0], MID4[1], MID4[2], MID4[3], MID4[4], MID4[5], MID4[6], MID4[7],
+            MID4[8], MID4[9], MID4[10], MID4[11], MID4[12], MID4[13], MID4[14], f32::INFINITY,
+        ];
+        let mids = _mm512_loadu_ps(MID4_PAD.as_ptr());
+        let cb = _mm512_loadu_ps(CENTROIDS4.as_ptr());
+        let vl2 = _mm512_set1_ps(l2);
+        let m7 = _mm512_set1_ps(MID4[7]);
+        let c1 = _mm512_set1_epi32(1);
+        let c2 = _mm512_set1_epi32(2);
+        let c3 = _mm512_set1_epi32(3);
+        let c4 = _mm512_set1_epi32(4);
+        let c8 = _mm512_set1_epi32(8);
+        let mask_lo = _mm_set1_epi16(0x00FF);
+        let z128 = _mm_setzero_si128();
+        let mut codes = [0u8; D / 2];
+        let mut recon2 = _mm512_setzero_ps();
+        for k in 0..8 {
+            let v = _mm512_div_ps(_mm512_loadu_ps(x.as_ptr().add(k * 16)), vl2);
+            let m0 = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(v, m7);
+            let mut idx = _mm512_maskz_mov_epi32(m0, c8);
+            let t1 = _mm512_permutexvar_ps(_mm512_add_epi32(idx, c3), mids);
+            idx = _mm512_mask_add_epi32(idx, _mm512_cmp_ps_mask::<_CMP_GE_OQ>(v, t1), idx, c4);
+            let t2 = _mm512_permutexvar_ps(_mm512_add_epi32(idx, c1), mids);
+            idx = _mm512_mask_add_epi32(idx, _mm512_cmp_ps_mask::<_CMP_GE_OQ>(v, t2), idx, c2);
+            let t3 = _mm512_permutexvar_ps(idx, mids);
+            idx = _mm512_mask_add_epi32(idx, _mm512_cmp_ps_mask::<_CMP_GE_OQ>(v, t3), idx, c1);
+            let c = _mm512_permutexvar_ps(idx, cb);
+            recon2 = _mm512_fmadd_ps(c, c, recon2);
+            let b16 = _mm512_cvtepi32_epi8(idx);
+            let ev = _mm_and_si128(b16, mask_lo);
+            let od = _mm_slli_epi16::<4>(_mm_srli_epi16::<8>(b16));
+            let packed = _mm_packus_epi16(_mm_or_si128(ev, od), z128);
+            _mm_storel_epi64(codes.as_mut_ptr().add(k * 8).cast(), packed);
+        }
+        let r2 = _mm512_reduce_add_ps(recon2);
+        return (codes, l2 / r2.sqrt().max(1e-6));
     }
-    (codes, l2 / recon2.sqrt().max(1e-6))
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        let mut codes = [0u8; D / 2];
+        let mut recon2 = 0f32;
+        for i in 0..D {
+            let q = nearest(x[i] / l2, 4);
+            let c = CENTROIDS4[q];
+            recon2 += c * c;
+            if i % 2 == 0 { codes[i / 2] = q as u8; } else { codes[i / 2] |= (q as u8) << 4; }
+        }
+        (codes, l2 / recon2.sqrt().max(1e-6))
+    }
 }
 
 /// Unpack 4-bit codes into 128 rotated values, scaled by the stored corrected norm.
+#[inline]
 pub fn dequantize4(codes: &[u8; D / 2], norm: f32) -> [f32; D] {
-    let mut out = [0f32; D];
-    for i in 0..D {
-        let q = if i % 2 == 0 { codes[i / 2] & 15 } else { codes[i / 2] >> 4 };
-        out[i] = CENTROIDS4[q as usize] * norm;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let cb = _mm512_mul_ps(_mm512_loadu_ps(CENTROIDS4.as_ptr()), _mm512_set1_ps(norm));
+        let m4 = _mm_set1_epi8(0x0F);
+        let mut out = [0f32; D];
+        for k in 0..8 {
+            let raw = _mm_loadl_epi64(codes.as_ptr().add(k * 8).cast());
+            let lo = _mm_and_si128(raw, m4);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), m4);
+            let idx8 = _mm_unpacklo_epi8(lo, hi);
+            let idx32 = _mm512_cvtepu8_epi32(idx8);
+            let vals = _mm512_permutexvar_ps(idx32, cb);
+            _mm512_storeu_ps(out.as_mut_ptr().add(k * 16), vals);
+        }
+        return out;
     }
-    out
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        let mut out = [0f32; D];
+        for i in 0..D {
+            let q = if i % 2 == 0 { codes[i / 2] & 15 } else { codes[i / 2] >> 4 };
+            out[i] = CENTROIDS4[q as usize] * norm;
+        }
+        out
+    }
 }
 
 /// Pack 128 rotated, unit-L2 coordinates into 32 bytes of 2-bit codes plus 16 bytes of sign bits and the

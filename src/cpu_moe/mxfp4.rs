@@ -258,11 +258,18 @@ pub(crate) const MAX_FUSED: usize = 128;
     target_feature = "avx512bw",
     target_feature = "avx512vnni"
 ))]
+pub(super) const MAX_HORIZ: usize = 8;
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
 #[repr(C, align(64))]
 #[derive(Clone)]
-struct Group16U {
-    q: [[[[u8; 4]; 16]; 8]; 8],
-    scale: [f32; 16],
+pub(super) struct Group16U {
+    pub(super) q: [[[[u8; 4]; 16]; 8]; 8],
+    pub(super) scale: [f32; 16],
 }
 
 #[cfg(all(
@@ -271,10 +278,10 @@ struct Group16U {
     target_feature = "avx512vnni"
 ))]
 pub(crate) struct ExpertScratch {
-    up_tiles: Vec<Vec<Group16U>>,
-    down_tiles: Vec<Vec<Group16U>>,
-    strip: Vec<[[f32; 16]; 256]>,
-    small: Vec<f32>,
+    pub(super) up_tiles: Vec<Vec<Group16U>>,
+    pub(super) down_tiles: Vec<Vec<Group16U>>,
+    pub(super) strip: Vec<[[f32; 16]; 256]>,
+    pub(super) small: Vec<f32>,
 }
 
 #[cfg(all(
@@ -293,7 +300,7 @@ impl ExpertScratch {
             up_tiles: vec![vec![zero_grp.clone(); lat / 256]; max_tiles],
             down_tiles: vec![vec![zero_grp; ff / 256]; max_tiles],
             strip: vec![[[0.; 16]; 256]; max_tiles],
-            small: vec![0.; 2 * ff],
+            small: vec![0.; MAX_HORIZ * ff],
         }
     }
 }
@@ -302,7 +309,7 @@ impl ExpertScratch {
 /// Max relative error vs libm `tanh` is < 2e-6 across all finite inputs.
 #[cfg(target_feature = "avx512f")]
 #[inline(always)]
-unsafe fn activate16(x: __m512) -> __m512 {
+pub(super) unsafe fn activate16(x: __m512) -> __m512 {
     unsafe {
         let zero = _mm512_setzero_ps();
         let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, zero);
@@ -375,7 +382,7 @@ pub(crate) fn activate_slice(x: &mut [f32]) {
     target_feature = "avx512vnni"
 ))]
 #[inline(always)]
-unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
+pub(super) unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
     rows: &[u8],
     stride: usize,
     tiles: &[&[Group16U]],
@@ -395,6 +402,15 @@ unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
         let mut scs = [[0f32; 4]; 8];
 
         for g in 0..ng {
+            if g + 2 < ng {
+                let off = (g + 2) * 136;
+                for r in 0..4 {
+                    let p = rows.as_ptr().add(r * stride + off);
+                    _mm_prefetch::<_MM_HINT_T0>(p.cast());
+                    _mm_prefetch::<_MM_HINT_T0>(p.add(64).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(p.add(128).cast());
+                }
+            }
             for j in 0..8 {
                 let ws = rows.as_ptr().add(17 * (g * 8 + j));
                 // Basalt-style paired MXFP4 decode. Pair rows instead of adjacent
@@ -530,6 +546,72 @@ pub(crate) fn run_expert_fused(
     debug_assert!(n_tok >= 1 && n_tok <= MAX_FUSED);
     let up_stride = up.len() / ff;
     let down_stride = down.len() / lat;
+    if n_tok <= MAX_HORIZ && avx2::has_avx512_tq() {
+        let lat_g = lat / 256;
+        let ff_g = ff / 256;
+        if lat_g <= 4 && ff_g <= 16 {
+            let mut up_buf: [[std::mem::MaybeUninit<Q8K>; 4]; MAX_HORIZ] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            for u in 0..n_tok {
+                for i in 0..lat_g {
+                    let mut b = inputs[u][i].clone();
+                    pack_block(&mut b);
+                    up_buf[u][i].write(b);
+                }
+            }
+            let mut up_refs: [&[Q8K]; MAX_HORIZ] = [&[]; MAX_HORIZ];
+            for u in 0..n_tok {
+                up_refs[u] =
+                    unsafe { std::slice::from_raw_parts(up_buf[u].as_ptr().cast::<Q8K>(), lat_g) };
+            }
+            let mut down_buf: [[std::mem::MaybeUninit<Q8K>; 16]; MAX_HORIZ] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut strip = [0f32; MAX_HORIZ * 256];
+            let strip_s = &mut strip[..n_tok * 256];
+            for g in 0..ff_g {
+                let w = &up[g * 256 * up_stride..(g + 1) * 256 * up_stride];
+                unsafe {
+                    decode_tile_horiz_packed(w, up_stride, &up_refs[..n_tok], up_scale, strip_s, 256)
+                };
+                activate_slice(strip_s);
+                for u in 0..n_tok {
+                    let mut b = super::quantize_q8k_block(&strip_s[u * 256..(u + 1) * 256]);
+                    pack_block(&mut b);
+                    down_buf[u][g].write(b);
+                }
+            }
+            let mut down_refs: [&[Q8K]; MAX_HORIZ] = [&[]; MAX_HORIZ];
+            for u in 0..n_tok {
+                down_refs[u] = unsafe {
+                    std::slice::from_raw_parts(down_buf[u].as_ptr().cast::<Q8K>(), ff_g)
+                };
+            }
+            unsafe {
+                decode_tile_horiz_packed(
+                    down,
+                    down_stride,
+                    &down_refs[..n_tok],
+                    down_scale,
+                    out,
+                    lat,
+                );
+            }
+        } else {
+            let a = &mut scratch.small[..n_tok * ff];
+            unsafe { decode_tile_horiz_q8k(up, up_stride, inputs, up_scale, a, ff) };
+            activate_slice(a);
+            let mut aq = super::quantize_q8k(a);
+            aq.iter_mut().for_each(pack_block);
+            let mut refs: [&[Q8K]; MAX_HORIZ] = [&[]; MAX_HORIZ];
+            for u in 0..n_tok {
+                refs[u] = &aq[u * ff_g..(u + 1) * ff_g];
+            }
+            unsafe {
+                decode_tile_horiz_packed(down, down_stride, &refs[..n_tok], down_scale, out, lat)
+            };
+        }
+        return;
+    }
     if n_tok <= 2 {
         let a = &mut scratch.small[..n_tok * ff];
         for (x, y) in inputs.iter().zip(a.chunks_exact_mut(ff)) {
@@ -817,9 +899,9 @@ fn fused_expert_and_activate_match_reference() {
     }
 }
 
-struct Packed(Vec<Q8K>);
+pub(super) struct Packed(pub(super) Vec<Q8K>);
 
-fn pack_block(block: &mut Q8K) {
+pub(super) fn pack_block(block: &mut Q8K) {
     let q = block.qs;
     // Four vectors, each holding the same eight positions from all eight blocks.
     for (j, dst) in block.qs.chunks_exact_mut(64).enumerate() {
@@ -829,7 +911,7 @@ fn pack_block(block: &mut Q8K) {
     }
 }
 
-fn pack_rows(x: &[f32]) -> Packed {
+pub(super) fn pack_rows(x: &[f32]) -> Packed {
     let mut blocks = quantize_q8k(x);
     blocks.iter_mut().for_each(pack_block);
     Packed(blocks)
@@ -966,7 +1048,7 @@ pub(crate) fn decode_many(
 // Keep the runtime feature boundary outside the decode loop so the compiler
 // can reuse the shuffle constants across all rows of a tile.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
-unsafe fn decode_tile(data: &[u8], stride: usize, input: &Packed, scale: f32, dst: &mut [f32]) {
+pub(super) unsafe fn decode_tile(data: &[u8], stride: usize, input: &Packed, scale: f32, dst: &mut [f32]) {
     // Keep four independent sums in flight. All four rows reuse the same
     // activation bytes and block sums without reassociating the float adds.
     let mut chunks = dst.chunks_exact_mut(4);
@@ -981,6 +1063,156 @@ unsafe fn decode_tile(data: &[u8], stride: usize, input: &Packed, scale: f32, ds
     }
     for (v, row) in chunks.into_remainder().iter_mut().zip(weights.chunks_exact(stride)) {
         *v = unsafe { dot::<1, 1>(row, stride, [input])[0][0] } * scale;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+unsafe fn dot_horiz_n<const N: usize>(
+    data: &[u8],
+    stride: usize,
+    xs: &[&[Q8K]],
+    scale: f32,
+    out: &mut [f32],
+    rows: usize,
+) {
+    debug_assert_eq!(xs.len(), N);
+    debug_assert_eq!(out.len(), N * rows);
+    let nsb = stride / 136;
+    let mut ptrs = [std::ptr::null::<Q8K>(); N];
+    for u in 0..N {
+        ptrs[u] = xs[u].as_ptr();
+    }
+    let out_ptr = out.as_mut_ptr();
+    unsafe {
+        let lut = _mm512_add_epi8(
+            _mm512_set1_epi8(16),
+            _mm512_broadcast_i32x4(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast())),
+        );
+        let idx: [u8; 64] =
+            std::array::from_fn(|i| (i % 8 + 17 * ((i / 8) % 4) + 1 + 64 * (i / 32)) as u8);
+        let ix = _mm512_loadu_si512(idx.as_ptr().cast());
+        let ix2 = _mm512_add_epi8(ix, _mm512_set1_epi8(4));
+        let sel = _mm512_setr_epi64(0x7362514033221100, 0, 0, 0, 0, 0, 0, 0);
+        let c16 = _mm256_set1_epi16(16);
+        let z512 = _mm512_setzero_si512();
+        for (r, row) in data.chunks_exact(stride).enumerate() {
+            let chunks = row.as_chunks::<136>().0;
+            let mut acc = [_mm256_setzero_ps(); N];
+            for i in 0..nsb {
+                let b = &chunks[i];
+                let left = _mm512_loadu_si512(b.as_ptr().cast());
+                let right = _mm512_loadu_si512(b[68..].as_ptr().cast());
+                let a = _mm512_permutex2var_epi8(left, ix, right);
+                let b1 = _mm512_permutex2var_epi8(
+                    _mm512_loadu_si512(b[4..].as_ptr().cast()),
+                    ix2,
+                    _mm512_loadu_si512(b[72..].as_ptr().cast()),
+                );
+                let w0 = _mm512_permutexvar_epi8(a, lut);
+                let w1 = _mm512_permutexvar_epi8(b1, lut);
+                let w2 = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(a), lut);
+                let w3 = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(b1), lut);
+                let e = _mm256_cvtepu8_epi32(_mm512_castsi512_si128(
+                    _mm512_permutex2var_epi8(left, sel, right),
+                ));
+                let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+                let small = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
+                let d = _mm256_castsi256_ps(_mm256_blendv_epi8(
+                    normal,
+                    small,
+                    _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e),
+                ));
+                for u in 0..N {
+                    let y = &*ptrs[u].add(i);
+                    let t0 = _mm512_dpbusd_epi32(z512, w0, _mm512_loadu_si512(y.qs.as_ptr().cast()));
+                    let t0 = _mm512_dpbusd_epi32(t0, w1, _mm512_loadu_si512(y.qs.as_ptr().add(64).cast()));
+                    let t1 = _mm512_dpbusd_epi32(z512, w2, _mm512_loadu_si512(y.qs.as_ptr().add(128).cast()));
+                    let t1 = _mm512_dpbusd_epi32(t1, w3, _mm512_loadu_si512(y.qs.as_ptr().add(192).cast()));
+                    let t = _mm512_add_epi32(t0, t1);
+                    let dots = _mm256_add_epi32(
+                        _mm512_cvtepi64_epi32(t),
+                        _mm512_cvtepi64_epi32(_mm512_srli_epi64::<32>(t)),
+                    );
+                    let corr = _mm256_madd_epi16(_mm256_loadu_si256(y.bs.as_ptr().cast()), c16);
+                    let sc = _mm256_mul_ps(_mm256_set1_ps(y.d), d);
+                    acc[u] = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(_mm256_sub_epi32(dots, corr)), acc[u]);
+                }
+            }
+            for u in 0..N {
+                let v = acc[u];
+                let a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                let s = _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps::<1>(b, b)));
+                *out_ptr.add(u * rows + r) = s * scale;
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+pub(super) unsafe fn decode_tile_horiz_packed(
+    data: &[u8],
+    stride: usize,
+    xs: &[&[Q8K]],
+    scale: f32,
+    out: &mut [f32],
+    rows: usize,
+) {
+    unsafe {
+        match xs.len() {
+            1 => dot_horiz_n::<1>(data, stride, xs, scale, out, rows),
+            2 => dot_horiz_n::<2>(data, stride, xs, scale, out, rows),
+            3 => dot_horiz_n::<3>(data, stride, xs, scale, out, rows),
+            4 => dot_horiz_n::<4>(data, stride, xs, scale, out, rows),
+            5 => dot_horiz_n::<5>(data, stride, xs, scale, out, rows),
+            6 => dot_horiz_n::<6>(data, stride, xs, scale, out, rows),
+            7 => dot_horiz_n::<7>(data, stride, xs, scale, out, rows),
+            8 => dot_horiz_n::<8>(data, stride, xs, scale, out, rows),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
+pub(super) unsafe fn decode_tile_horiz_q8k(
+    data: &[u8],
+    stride: usize,
+    xs: &[&[Q8K]],
+    scale: f32,
+    out: &mut [f32],
+    rows: usize,
+) {
+    let n = xs.len();
+    let nsb = xs[0].len();
+    if nsb <= 4 && n <= 8 {
+        let mut buf: [[std::mem::MaybeUninit<Q8K>; 4]; 8] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        for u in 0..n {
+            for i in 0..nsb {
+                let mut b = xs[u][i].clone();
+                pack_block(&mut b);
+                buf[u][i].write(b);
+            }
+        }
+        let mut refs: [&[Q8K]; 8] = [&[]; 8];
+        for u in 0..n {
+            refs[u] = unsafe { std::slice::from_raw_parts(buf[u].as_ptr().cast::<Q8K>(), nsb) };
+        }
+        unsafe { decode_tile_horiz_packed(data, stride, &refs[..n], scale, out, rows) };
+    } else {
+        let mut flat = Vec::with_capacity(n * nsb);
+        for &x in xs {
+            for b in x {
+                let mut b = b.clone();
+                pack_block(&mut b);
+                flat.push(b);
+            }
+        }
+        let mut refs: [&[Q8K]; 8] = [&[]; 8];
+        for u in 0..n {
+            refs[u] = &flat[u * nsb..(u + 1) * nsb];
+        }
+        unsafe { decode_tile_horiz_packed(data, stride, &refs[..n], scale, out, rows) };
     }
 }
 

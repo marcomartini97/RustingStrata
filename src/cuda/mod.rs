@@ -21,8 +21,8 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 113] = [
-    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next",
+pub(crate) const KERNELS: [&str; 115] = [
+    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next", "nemo_attn_turbo4_tc", "tq_wht_128",
     "lora_a", "lora_b", "ds_rope", "ds_turbo4_gather", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -2705,9 +2705,22 @@ impl Backend for Gpu {
     }
 
     fn nemo_attn_turbo4(&self, q: u64, k: u64, v: u64, ids: u64, counts: u64, out: u64, nt: usize, ns: usize) -> anyhow::Result<()> {
+        if (self.turing || self.int8_mma) && !self.dp4a_gemm && std::env::var_os("STRATA_MLA_SIMT").is_none() {
+            const SHARED: u32 = ((16 + 32) * 264 * 2 + 16 * 33 * 4 + 16 * 40 * 2 + 16 * 4) as u32;
+            launch!(self, "nemo_attn_turbo4_tc", cfg((nt as u32, 1), 128, SHARED),
+                q, k, v, ids, counts, out, ns as i32);
+            return Ok(());
+        }
         let shared = ((16 + 2 * 8) * 256 + 16 * 32 + 8) * 4;
         launch!(self, "attn_sel", cfg((nt as u32, 1), 512, shared),
             q, k, v, ids, counts, out, 16i32, 1i32, 256i32, ns as i32, 0.0625f32, 1i32);
+        Ok(())
+    }
+
+    fn tq_wht_128(&self, x: u64, n_vecs: usize, inv: bool) -> anyhow::Result<()> {
+        if n_vecs == 0 { return Ok(()); }
+        launch!(self, "tq_wht_128", cfg((n_vecs.div_ceil(8) as u32, 1), 256, 0),
+            x, n_vecs as i32, if inv { 1i32 } else { 0i32 });
         Ok(())
     }
 
