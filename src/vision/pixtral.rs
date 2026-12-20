@@ -138,7 +138,13 @@ fn blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], pw: usize, ph
         let ln2 = put(b, &p.model.to_f32(&name("ln2.weight"))?)?;
         b.rms_norm(xb.addr(), e, ln2.addr(), h.addr(), e, e, n, c.eps)?;
         {
-            let (wg, wu, wd) = (w("ffn_gate.weight")?, w("ffn_up.weight")?, w("ffn_down.weight")?);
+            // Scale SwiGLU intermediates down by a power of two before the FP16 tensor-core down projection and
+            // restore in f32 via `wd.scale`: Pixtral's final ViT block can spike past FP16 max (65504), which
+            // otherwise overflows to Inf -> NaN in `gemm_dense` on CUDA/HIP/Vulkan.
+            const FFN_SCALE: f32 = 64.0;
+            let (wg, mut wu, mut wd) = (w("ffn_gate.weight")?, w("ffn_up.weight")?, w("ffn_down.weight")?);
+            wu.scale /= FFN_SCALE;
+            wd.scale *= FFN_SCALE;
             for r in (0..n).step_by(chunk) {
                 let m = chunk.min(n - r);
                 b.gemm_dense(&wg, m, row_ptr(&h, r, e), e, gate.addr(), ff, 0)?;

@@ -1364,6 +1364,10 @@ pub fn encode_image(projector: &VisionProjector, img: &Rgb) -> anyhow::Result<(V
     };
     let feats = projector.encode(&pre)?;
     anyhow::ensure!(feats.len() == nx * ny, "encoder returned {} tokens, expected {}x{}", feats.len(), nx, ny);
+    anyhow::ensure!(
+        feats.iter().all(|row| row.iter().all(|v| v.is_finite())),
+        "vision encoder produced non-finite image features"
+    );
     Ok((feats, nx, ny))
 }
 
