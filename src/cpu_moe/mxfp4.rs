@@ -382,11 +382,9 @@ unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
     out: &mut [[[f32; 16]; 4]],
 ) {
     unsafe {
-        let lut_s =
-            _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
-        let mask256 = _mm256_set1_epi8(15);
-        let zero256 = _mm256_setzero_si256();
-        let c12 = _mm256_set1_epi8(12);
+        let lut =
+            _mm512_broadcast_i32x4(_mm_loadu_si128(crate::quant::KVALUES_FP4.as_ptr().cast()));
+        let mask = _mm512_set1_epi8(15);
         let nt = tiles.len();
         let ng = tiles[0].len();
         debug_assert!(nt <= MAX_FUSED / 16);
@@ -399,24 +397,36 @@ unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
         for g in 0..ng {
             for j in 0..8 {
                 let ws = rows.as_ptr().add(17 * (g * 8 + j));
-                for r in 0..4 {
-                    let wp = ws.add(r * stride);
-                    scs[j][r] = *SCALES.get_unchecked(*wp as usize);
-                    let p128 = _mm_loadu_si128(wp.add(1).cast());
-                    let p256 = _mm256_and_si256(
-                        _mm256_set_m128i(_mm_srli_epi16::<4>(p128), p128),
-                        mask256,
+                // Basalt-style paired MXFP4 decode. Pair rows instead of adjacent
+                // blocks so each half feeds the same 16-token activation tile.
+                for r in [0, 2] {
+                    let p = ws.add(r * stride);
+                    let q = p.add(stride);
+                    scs[j][r] = SCALES[*p as usize];
+                    scs[j][r + 1] = SCALES[*q as usize];
+                    let pair = _mm256_set_m128i(
+                        _mm_loadu_si128(q.add(1).cast()),
+                        _mm_loadu_si128(p.add(1).cast()),
                     );
-                    let vs = _mm256_shuffle_epi8(lut_s, p256);
-                    _mm256_storeu_si256(wbuf[j][r].as_mut_ptr().cast(), vs);
+                    let raw = _mm512_permutexvar_epi64(
+                        _mm512_set_epi64(3, 2, 3, 2, 1, 0, 1, 0),
+                        _mm512_castsi256_si512(pair),
+                    );
+                    let codes = _mm512_mask_srli_epi16::<4>(raw, 0xff00ff00, raw);
+                    let weights = _mm512_shuffle_epi8(lut, _mm512_and_si512(codes, mask));
+                    _mm512_storeu_si512(wbuf[j].as_mut_ptr().add(r).cast(), weights);
                     if WITH_BIAS {
-                        let sad = _mm256_sad_epu8(_mm256_add_epi8(vs, c12), zero256);
-                        let a = _mm_add_epi64(
-                            _mm256_castsi256_si128(sad),
-                            _mm256_extracti128_si256::<1>(sad),
+                        // Each half has four sums of eight unsigned shifted weights.
+                        let sad = _mm512_sad_epu8(
+                            _mm512_add_epi8(weights, _mm512_set1_epi8(12)),
+                            _mm512_setzero_si512(),
                         );
-                        let b = _mm_add_epi64(a, _mm_unpackhi_epi64(a, a));
-                        wbias[j][r] = 49152 - (_mm_cvtsi128_si32(b) << 7);
+                        let halves = _mm512_add_epi64(sad, _mm512_shuffle_i64x2::<0xb1>(sad, sad));
+                        let sums = _mm512_add_epi64(halves, _mm512_shuffle_epi32::<0x4e>(halves));
+                        wbias[j][r] =
+                            49152 - (_mm_cvtsi128_si32(_mm512_castsi512_si128(sums)) << 7);
+                        wbias[j][r + 1] =
+                            49152 - (_mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(sums)) << 7);
                     }
                 }
             }
@@ -543,10 +553,12 @@ pub(crate) fn run_expert_fused(
     for (t, chunk) in inputs.chunks(16).enumerate() {
         for g in 0..lat_g {
             let dst = &mut scratch.up_tiles[t][g];
-            dst.scale = [0.; 16];
-            for j in 0..8 {
-                for k in 0..8 {
-                    dst.q[j][k] = [[0x80; 4]; 16];
+            if chunk.len() < 16 {
+                dst.scale = [0.; 16];
+                for j in 0..8 {
+                    for k in 0..8 {
+                        dst.q[j][k] = [[0x80; 4]; 16];
+                    }
                 }
             }
             for (u, input) in chunk.iter().enumerate() {
@@ -807,18 +819,60 @@ fn fused_expert_and_activate_match_reference() {
 
 struct Packed(Vec<Q8K>);
 
-fn pack_rows(x: &[f32]) -> Packed {
-    let mut blocks = quantize_q8k(x);
-    for block in &mut blocks {
-        let q = block.qs;
-        // Four vectors, each holding the same eight positions from all eight blocks.
-        for (j, dst) in block.qs.chunks_exact_mut(64).enumerate() {
-            for (lane, src) in dst.chunks_exact_mut(8).zip(q.chunks_exact(32)) {
-                lane.copy_from_slice(&src[j * 8..][..8]);
-            }
+fn pack_block(block: &mut Q8K) {
+    let q = block.qs;
+    // Four vectors, each holding the same eight positions from all eight blocks.
+    for (j, dst) in block.qs.chunks_exact_mut(64).enumerate() {
+        for (lane, src) in dst.chunks_exact_mut(8).zip(q.chunks_exact(32)) {
+            lane.copy_from_slice(&src[j * 8..][..8]);
         }
     }
+}
+
+fn pack_rows(x: &[f32]) -> Packed {
+    let mut blocks = quantize_q8k(x);
+    blocks.iter_mut().for_each(pack_block);
     Packed(blocks)
+}
+
+/// One token, one shared input. Produce complete Q8_K blocks directly in the
+/// up pass so activation and packing need neither a full buffer nor a barrier.
+pub(crate) fn decode_experts(
+    x: &[f32], ff: usize, weights: &[(&[u8], f32, &[u8], f32)],
+) -> Option<Vec<f32>> {
+    let lat = x.len();
+    if lat == 0 || ff == 0 || lat % 256 != 0 || ff % 256 != 0
+        || !avx2::has_avx512_tq() || std::env::var_os("STRATA_SCALAR").is_some()
+        || std::env::var_os("STRATA_CPU_REF").is_some()
+    {
+        return None;
+    }
+    let up_stride = lat / 32 * 17;
+    let down_stride = ff / 32 * 17;
+    if weights.iter().any(|&(u, _, d, _)| u.len() != ff * up_stride || d.len() != lat * down_stride) {
+        return None;
+    }
+    let input = pack_rows(x);
+    let mut out = vec![0.; weights.len() * lat];
+    out.par_chunks_exact_mut(lat).zip(weights).for_each(|(y, &(up, us, down, ds))| {
+        // Each expert may start its down pass as soon as its own blocks are ready.
+        let blocks = up.par_chunks_exact(256 * up_stride).map(|w| {
+            let mut a = [0.; 256];
+            // SAFETY: exact row strides, complete 256-column groups and feature check above.
+            unsafe { decode_tile(w, up_stride, &input, us, &mut a) };
+            activate_slice(&mut a);
+            let mut block = super::quantize_q8k_block(&a);
+            pack_block(&mut block);
+            block
+        }).collect();
+        let hidden = Packed(blocks);
+        y.par_chunks_exact_mut(32).zip(down.par_chunks_exact(32 * down_stride))
+            .for_each(|(dst, w)| {
+                // SAFETY: same invariants as the up pass, with ff input columns.
+                unsafe { decode_tile(w, down_stride, &hidden, ds, dst) };
+            });
+    });
+    Some(out)
 }
 
 /// Called only for a host matrix eligible for integer dots. Leave short final
@@ -1089,5 +1143,31 @@ mod tests {
     #[test]
     fn partial_blocks_fall_back() {
         assert!(rows(&[0; 17], 1, 32, 1.0, &[&[0.0; 32]]).is_none());
+    }
+}
+
+#[test]
+fn decode_experts_matches_separate_projections() {
+    if !avx2::has_avx512_tq() || std::env::var_os("STRATA_SCALAR").is_some()
+        || std::env::var_os("STRATA_CPU_REF").is_some() {
+        return;
+    }
+    let (lat, ff) = (768, 4096);
+    let x: Vec<_> = (0..lat).map(|i| (i as f32 * 0.17).cos()).collect();
+    let mut weights = vec![0u8; lat * ff / 32 * 17];
+    for (i, b) in weights.chunks_exact_mut(17).enumerate() {
+        b[0] = 116 + (i % 7) as u8;
+        for (j, v) in b[1..].iter_mut().enumerate() {
+            *v = (i * 13 + j * 7) as u8;
+        }
+    }
+    let w = weights.as_slice();
+    let specs = [(w, 0.75, w, 1.), (w, 1., w, 0.5)];
+    let got = decode_experts(&x, ff, &specs).unwrap();
+    for (row, &(u, us, d, ds)) in got.chunks_exact(lat).zip(&specs) {
+        let mut a = decode_many(&[(0, u, ff, lat, us, 0)], &[&x], ff, true).unwrap();
+        activate_slice(&mut a);
+        let y = decode_many(&[(0, d, lat, ff, ds, 0)], &[&a], lat, false).unwrap();
+        assert_eq!(row, y);
     }
 }

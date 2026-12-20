@@ -75,6 +75,9 @@ pub(super) fn mix(
     let group = q.len() / hd / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
     if fast && cells.len() >= 2 * CELLS {
+        if group == 8 && hd == DIM && cells.len() >= 256 && rayon::current_num_threads() > 4 {
+            return mix_qwen4(q, k, v, nkv, cells, sinks, scale);
+        }
         // Qwen4 heads are 256 wide (group 8), Nanbeige 128 (group 6), LFM3 128 (group 4).
         if group.is_multiple_of(4) {
             match hd {
@@ -130,6 +133,43 @@ pub(super) fn mix(
             for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
         }
     }
+    out
+}
+
+// Split selected positions across workers even when there are only two KV heads.
+// A tile shares each key across all eight queries. Keep the two reductions in
+// cell order so parallel scheduling cannot change the logits.
+fn mix_qwen4(
+    q: &[f32], k: &[f32], v: &[f32], nkv: usize,
+    cells: &[usize], sinks: &[f32], scale: f32,
+) -> Vec<f32> {
+    const H: usize = 8;
+    let (blocks, tail) = cells.as_chunks::<CELLS>();
+    let tiles: Vec<_> = (0..nkv * blocks.len()).into_par_iter().with_min_len(4).map(|i| {
+        let g = i / blocks.len();
+        let keys = blocks[i % blocks.len()].map(|t| {
+            k[(t * nkv + g) * DIM..][..DIM].try_into().unwrap()
+        });
+        dots_h::<H, DIM>(&q[g * H * DIM..], keys)
+    }).collect();
+    let mut out = vec![0.; q.len()];
+    out.par_chunks_exact_mut(DIM).enumerate().for_each(|(h, y)| {
+        let g = h / H;
+        let mut scores = Vec::with_capacity(cells.len());
+        for tile in &tiles[g * blocks.len()..][..blocks.len()] {
+            scores.extend(tile[h % H].map(|s| s * scale));
+        }
+        let query = &q[h * DIM..][..DIM];
+        for &t in tail {
+            let key = &k[(t * nkv + g) * DIM..][..DIM];
+            scores.push(query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale);
+        }
+        ops::softmax_sink(&mut scores, sinks.get(h).copied());
+        for (&t, p) in cells.iter().zip(scores) {
+            let value = &v[(t * nkv + g) * DIM..][..DIM];
+            for (o, x) in y.iter_mut().zip(value) { *o += p * x; }
+        }
+    });
     out
 }
 
@@ -205,8 +245,8 @@ fn grouped_attention_keeps_reference_bits() {
     }).collect::<Vec<_>>();
     for d in [DIM, SMALL_DIM] {
         for (nkv, group) in [(2, 8), (4, 6), (2, 2)] {
-            let (q, k, v, sinks) = (random(nkv * group * d), random(128 * nkv * d), random(128 * nkv * d), random(nkv * group));
-            for n in [4, 15, 16, 17, 23, 24] {
+            let (q, k, v, sinks) = (random(nkv * group * d), random(640 * nkv * d), random(640 * nkv * d), random(nkv * group));
+            for n in [4, 15, 16, 17, 23, 24, 256, 263] {
                 let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
                 for sink in [&sinks[..], &[]] {
                     let run = |fast| mix(&q, &k, &v, nkv, d, &cells, sink, fast);

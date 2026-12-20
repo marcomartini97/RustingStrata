@@ -35,6 +35,10 @@ fn transpose(src: &[f32], dst: &mut [f32], to_gpu: bool) {
     }
 }
 
+fn delta_scratch(n: usize) -> [usize; 6] {
+    [C, C, H * V, H, 3 * H, H * V].map(|w| 4 * n * w)
+}
+
 impl Resident {
     fn new(be: &dyn Backend, d: &Delta) -> Result<Self> {
         let current = be.alloc(4 * (STATE + HISTORY))?;
@@ -63,60 +67,19 @@ impl Resident {
         let part = &dev.parts[0];
         let be = &*part.be;
         let n = x.len() / D;
-        let sizes = [D, C, C, H * V, H, 3 * H, H * V, D].map(|w| 4 * n * w);
+        // The last projection runs after every input consumer. Reuse its
+        // staging space, but keep the previous state until readback succeeds.
+        let mut sizes = delta_scratch(n).to_vec();
+        sizes.push(4 * n * D);
         let (b, o) = dev::sections(part, &sizes).context("Nano GPU scratch")?;
-        let at = |i: usize| b.addr() + o[i] as u64;
-        let weight = |i: usize| self.weights.addr() + 4 * i as u64;
-        be.put(x, &b, 0)?;
-        for (i, &m) in ms[..6].iter().enumerate() {
-            let (addr, stride) = match i {
-                0 => (at(1), C),
-                1 => (at(1) + (4 * H * K) as u64, C),
-                2 => (at(1) + (4 * 4 * H * K) as u64, C),
-                _ => (at(i), m.rows),
-            };
-            dev::project(be, dev.tensor(m.gpu.unwrap()), n, at(0), D, addr, stride)?;
-        }
-        // The convolution mutates its history in place. Copy only those three rows.
-        be.dtod(&self.current, 4 * STATE, &self.next, 4 * STATE, 4 * HISTORY)?;
-        be.conv_seq(
-            at(1),
-            self.next.addr() + (4 * STATE) as u64,
-            weight(0),
-            at(2),
-            C,
-            4,
-            n,
-            0,
-            0,
-        )?;
-        be.l2_norm(at(2), K, 4 * H, C, n * 4 * H, 1e-6)?;
-        be.nemo_delta(
-            at(2),
-            self.current.addr(),
-            self.next.addr(),
-            at(4),
-            at(5),
-            weight(DT),
-            weight(A),
-            at(3),
-            weight(NORM),
-            at(6),
-            n,
-        )?;
-        dev::project(
-            be,
-            dev.tensor(ms[6].gpu.unwrap()),
-            n,
-            at(6),
-            H * V,
-            at(7),
-            D,
-        )?;
-        let y = be.get(&b, o[7] / 4, n * D)?;
+        let io = b.addr() + o[6] as u64;
+        be.put(x, &b, o[6] / 4)?;
+        self.project_chunk(dev, ms, io, io, n, &b, &o)?;
+        let y = be.get(&b, o[6] / 4, n * D)?;
         std::mem::swap(&mut self.current, &mut self.next);
         Ok(y)
     }
+
     fn forward_dev(
         &mut self,
         dev: &dev::Dev,
@@ -125,10 +88,23 @@ impl Resident {
         y_addr: u64,
         n: usize,
     ) -> Result<()> {
-        let part = &dev.parts[0];
-        let be = &*part.be;
-        let sizes = [C, C, H * V, H, 3 * H, H * V].map(|w| 4 * n * w);
-        let (b, o) = dev::sections(part, &sizes).context("Nano GPU scratch")?;
+        let (b, o) = dev::sections(&dev.parts[0], &delta_scratch(n)).context("Nano GPU scratch")?;
+        self.project_chunk(dev, ms, x_addr, y_addr, n, &b, &o)?;
+        std::mem::swap(&mut self.current, &mut self.next);
+        Ok(())
+    }
+
+    fn project_chunk(
+        &self,
+        dev: &dev::Dev,
+        ms: [Mat; 7],
+        x_addr: u64,
+        y_addr: u64,
+        n: usize,
+        b: &Buf,
+        o: &[usize],
+    ) -> Result<()> {
+        let be = &*dev.parts[0].be;
         let at = |i: usize| b.addr() + o[i] as u64;
         let weight = |i: usize| self.weights.addr() + 4 * i as u64;
         for (i, &m) in ms[..6].iter().enumerate() {
@@ -140,19 +116,23 @@ impl Resident {
             };
             dev::project(be, dev.tensor(m.gpu.unwrap()), n, x_addr, D, addr, stride)?;
         }
-        be.dtod(&self.current, 4 * STATE, &self.next, 4 * STATE, 4 * HISTORY)?;
-        be.conv_seq(
-            at(0),
-            self.next.addr() + (4 * STATE) as u64,
-            weight(0),
-            at(1),
-            C,
-            4,
-            n,
-            0,
-            0,
-        )?;
-        be.l2_norm(at(1), K, 4 * H, C, n * 4 * H, 1e-6)?;
+        let next_history = self.next.addr() + (4 * STATE) as u64;
+        // The fused kernel maps tokens to grid.y (at most 65,535).
+        if matches!(be.name(), "cuda" | "hip" | "vulkan") && n <= u16::MAX as usize {
+            be.nemo_conv_next(
+                at(0),
+                self.current.addr() + (4 * STATE) as u64,
+                next_history,
+                weight(0),
+                at(1),
+                n,
+            )?;
+        } else {
+            // The generic convolution shifts its history in place.
+            be.dtod(&self.current, 4 * STATE, &self.next, 4 * STATE, 4 * HISTORY)?;
+            be.conv_seq(at(0), next_history, weight(0), at(1), C, 4, n, 0, 0)?;
+            be.l2_norm(at(1), K, 4 * H, C, n * 4 * H, 1e-6)?;
+        }
         be.nemo_delta(
             at(1),
             self.current.addr(),
@@ -175,7 +155,6 @@ impl Resident {
             y_addr,
             D,
         )?;
-        std::mem::swap(&mut self.current, &mut self.next);
         Ok(())
     }
 }
@@ -195,7 +174,8 @@ impl Delta<'_> {
             qkv[0], qkv[1], qkv[2], self.gate, self.alpha, self.beta, out,
         ];
         anyhow::ensure!(
-            ms.iter().all(|m| m.gpu.is_some() && dev.on_first(m)),
+            ms.iter()
+                .all(|m| m.gpu.is_some() && dev.resident_on_first(m)),
             "delta weights not on GPU 0"
         );
         let be = &*dev.parts[0].be;
@@ -219,7 +199,9 @@ impl Delta<'_> {
         }
         let dev = dev::get()?.lock().unwrap();
         let be = &*dev.parts[0].be;
-        if !matches!(be.name(), "cuda" | "vulkan") || !ms.iter().all(|m| dev.on_first(m)) {
+        if !matches!(be.name(), "cuda" | "hip" | "vulkan")
+            || !ms.iter().all(|m| dev.resident_on_first(m))
+        {
             return None;
         }
         if self.resident.is_none() {
@@ -247,7 +229,7 @@ impl Delta<'_> {
 // Compare the entire resident path, including strided Q/K/V projections, against
 // the same GPU matrices with host recurrence, both across and within chunks.
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA or Vulkan"]
+#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA, HIP or Vulkan"]
 fn gpu_chain_matches_host_recurrence() -> Result<()> {
     use crate::quant::GgmlType;
     let dev = dev::get().context("GPU unavailable")?;
@@ -388,6 +370,57 @@ pub(super) struct Prefix {
 }
 
 impl Attention<'_> {
+    pub(super) fn staged(&self, n: usize, top: usize) -> bool {
+        self.index.len() / K + n > top
+            || matches!(self.keys, kv::Cache::Turbo(_))
+            || matches!(self.values, kv::Cache::Turbo(_))
+    }
+
+    /// The host cache stays packed. Rotate each query once before the CUDA
+    /// gather and undo the value transform once after the weighted sum.
+    pub(super) fn turbo_attention(
+        &self,
+        qkv: &[f32],
+        base: usize,
+        top: usize,
+        selections: &[Vec<usize>],
+    ) -> Option<Vec<f32>> {
+        let (kv::Cache::Turbo(k), kv::Cache::Turbo(v)) = (&self.keys, &self.values) else {
+            return None;
+        };
+        let nt = qkv.len() / 4608;
+        if nt < 32 || !matches!(mat::dev_info(), Some(("cuda", ..))) {
+            return None;
+        }
+        let ns = top.min(base + nt);
+        let dense = top.saturating_sub(base).min(nt);
+        let mut ids = vec![0u32; nt * ns];
+        let mut counts = Vec::with_capacity(nt);
+        for (t, row) in ids.chunks_exact_mut(ns).enumerate() {
+            let count = (base + t + 1).min(ns);
+            counts.push(count as i32);
+            if t < dense {
+                for (i, dst) in row[..count].iter_mut().enumerate() {
+                    *dst = i as u32;
+                }
+            } else {
+                for (dst, &id) in row.iter_mut().zip(&selections[t - dense]) {
+                    *dst = id as u32;
+                }
+            }
+        }
+        let mut q: Vec<_> = qkv
+            .chunks_exact(4608)
+            .flat_map(|z| z[..4096].iter().copied())
+            .collect();
+        q.par_chunks_exact_mut(4096)
+            .for_each(|x| self.keys.rotate(x, false));
+        let mut y = turbo_cuda(&q, k, v, &ids, &counts)?;
+        y.par_chunks_exact_mut(4096)
+            .for_each(|x| self.values.rotate(x, true));
+        Some(y)
+    }
+
     pub(super) fn gpu(
         &mut self,
         qkv: [Mat; 3],
@@ -411,7 +444,9 @@ impl Attention<'_> {
         let dev = dev::get()?.lock().unwrap();
         let part = &dev.parts[0];
         let be = &*part.be;
-        if !matches!(be.name(), "cuda" | "vulkan") || !ms.iter().all(|m| dev.on_first(m)) {
+        if !matches!(be.name(), "cuda" | "hip" | "vulkan")
+            || !ms.iter().all(|m| dev.resident_on_first(m))
+        {
             return None;
         }
         if self.prefix.is_none() {
@@ -499,7 +534,8 @@ impl Attention<'_> {
         );
         let ms = [qkv[0], qkv[1], qkv[2], self.ik, out];
         anyhow::ensure!(
-            ms.iter().all(|m| m.gpu.is_some() && dev.on_first(m))
+            ms.iter()
+                .all(|m| m.gpu.is_some() && dev.resident_on_first(m))
                 && self.prefix.as_ref().map_or(0, |p| p.len) == base,
             "attention weights or prefix mismatch"
         );
@@ -657,9 +693,9 @@ impl Ffn<'_> {
         let dev = dev::get()?.lock().unwrap();
         let part = &dev.parts[0];
         let be = &*part.be;
-        if !matches!(be.name(), "cuda" | "vulkan")
-            || !dev.on_first(&self.up)
-            || !dev.on_first(&self.down)
+        if !matches!(be.name(), "cuda" | "hip" | "vulkan")
+            || !dev.resident_on_first(&self.up)
+            || !dev.resident_on_first(&self.down)
         {
             return None;
         }
@@ -678,7 +714,7 @@ impl Ffn<'_> {
         let up = self.up.gpu.context("ffn up not on GPU")?;
         let down = self.down.gpu.context("ffn down not on GPU")?;
         anyhow::ensure!(
-            dev.on_first(&self.up) && dev.on_first(&self.down),
+            dev.resident_on_first(&self.up) && dev.resident_on_first(&self.down),
             "ffn not on GPU 0"
         );
         let part = &dev.parts[0];
@@ -720,11 +756,11 @@ pub(super) struct GpuPipe {
     head: HcReadOff,
     cap: usize,
     s: Buf,
+    // Same stream, ordered lifetimes: (mixer input, router input) ->
+    // (mixer input, mixer output) -> (FFN input, shared output) ->
+    // (expanded routed output, shared output).
     x: Buf,
-    u: Buf,
     y: Buf,
-    shared: Buf,
-    routed: Buf,
     io: Buf,
     pub(super) kvi: Buf,
     exp_stage: Buf,
@@ -792,10 +828,7 @@ impl GpuPipe {
             cap: 0,
             s: empty.clone(),
             x: empty.clone(),
-            u: empty.clone(),
             y: empty.clone(),
-            shared: empty.clone(),
-            routed: empty.clone(),
             io: empty.clone(),
             kvi: empty.clone(),
             exp_stage: empty.clone(),
@@ -806,7 +839,7 @@ impl GpuPipe {
     }
 
     pub(super) fn layer_eligible(&self, dev: &dev::Dev, l: &Layer, n: usize, top: usize) -> bool {
-        let on0 = |m: &Mat| m.gpu.is_some() && dev.on_first(m);
+        let on0 = |m: &Mat| m.gpu.is_some() && dev.resident_on_first(m);
         if !l.qkv.iter().all(on0) || !on0(&l.output) {
             return false;
         }
@@ -818,11 +851,8 @@ impl GpuPipe {
             }
             Mixer::Attention(a) => {
                 let base = a.index.len() / K;
-                if base + n > top
-                    || matches!(a.keys, kv::Cache::Turbo(_))
-                    || matches!(a.values, kv::Cache::Turbo(_))
+                if (!a.staged(n, top) && a.prefix.as_ref().map_or(0, |p| p.len) != base)
                     || !on0(&a.ik)
-                    || a.prefix.as_ref().map_or(0, |p| p.len) != base
                 {
                     return false;
                 }
@@ -845,17 +875,14 @@ impl GpuPipe {
         let part = &dev.parts[0];
         let be = &*part.be;
         // Pre-size part.scr to the largest per-layer temporary (Delta) so async launches never reallocate it.
-        let max_scr = [C, C, H * V, H, 3 * H, H * V].map(|w| 4 * n * w);
+        let max_scr = delta_scratch(n);
         dev::sections(part, &max_scr).context("pre-size GPU scratch")?;
         if n <= self.cap {
             return Ok(());
         }
         self.s = be.alloc(4 * n * D * 3)?;
         self.x = be.alloc(4 * n * D)?;
-        self.u = be.alloc(4 * n * D)?;
         self.y = be.alloc(4 * n * D)?;
-        self.shared = be.alloc(4 * n * D)?;
-        self.routed = be.alloc(4 * n * D)?;
         self.io = be.alloc(4 * n * (n_expert + LAT))?;
         self.kvi = be.alloc(4 * n * (512 + K))?;
         self.cap = n;
@@ -882,13 +909,15 @@ impl GpuPipe {
         let be = &*dev.parts[0].be;
         let hc = self.layers[il];
         let moe_r = hc.moe.unwrap();
-        be.nemo_hc_read(
+        be.nemo_hc_pair(
             self.s.addr(),
+            self.hc_addr(hc.attn.read.w),
+            self.hc_addr(hc.attn.read.norm),
+            self.x.addr(),
             self.hc_addr(moe_r.w),
             self.hc_addr(moe_r.norm),
-            self.u.addr(),
+            self.y.addr(),
             n,
-            D,
         )?;
         let logits_addr = self.io.addr();
         let latent_addr = self.io.addr() + (4 * n * n_expert) as u64;
@@ -896,7 +925,7 @@ impl GpuPipe {
             be,
             dev.tensor(m.router.gpu.unwrap()),
             n,
-            self.u.addr(),
+            self.y.addr(),
             D,
             logits_addr,
             n_expert,
@@ -905,7 +934,7 @@ impl GpuPipe {
             be,
             dev.tensor(m.compress.gpu.unwrap()),
             n,
-            self.u.addr(),
+            self.y.addr(),
             D,
             latent_addr,
             LAT,
@@ -915,37 +944,120 @@ impl GpuPipe {
         Ok((both, latent))
     }
 
-    /// Enqueue mixer + residual + FFN on GPU asynchronously (zero sync, zero PCIe).
+    /// Enqueue mixer + residual + FFN on GPU on the dense path, staging sparse queries on host.
     /// Returns true if an Attention layer wrote `kvi` and needs `finish_kvi` readback.
     pub(super) fn enqueue_main(
         &self,
-        dev: &dev::Dev,
+        dev_mtx: &std::sync::Mutex<dev::Dev>,
         il: usize,
-        l: &mut Layer,
+        mixer: &mut Mixer,
+        qkv_weights: [Mat; 3],
+        output: Mat,
+        ffn: Option<&Ffn>,
         n: usize,
         top: usize,
         apply_ffn_res: bool,
     ) -> Result<bool> {
-        let be = &*dev.parts[0].be;
+        let guard = dev_mtx.lock().unwrap();
+        let be = &*guard.parts[0].be;
         let hc = self.layers[il];
-        be.nemo_hc_read(
-            self.s.addr(),
-            self.hc_addr(hc.attn.read.w),
-            self.hc_addr(hc.attn.read.norm),
-            self.x.addr(),
-            n,
-            D,
-        )?;
-        let is_attn = match &mut l.mixer {
+        // prep_moe already produced the mixer input for routed layers.
+        if hc.moe.is_none() {
+            be.nemo_hc_read(
+                self.s.addr(),
+                self.hc_addr(hc.attn.read.w),
+                self.hc_addr(hc.attn.read.norm),
+                self.x.addr(),
+                n,
+                D,
+            )?;
+        }
+        // Sparse attention calls matrix helpers that take the device lock themselves.
+        // Leave the residual streams on device across the sparse layer.
+        let staged = matches!(&*mixer, Mixer::Attention(a) if a.staged(n, top));
+        let guard = if staged {
+            let Mixer::Attention(a) = mixer else {
+                unreachable!()
+            };
+            a.prefix = None;
+            // Keep the mixer input on device for all four projections. Read the
+            // concatenated result once, before releasing the shared scratch.
+            let words = n * (4608 + K);
+            let (scratch, _) =
+                dev::sections(&guard.parts[0], &[4 * words]).context("staged QKV")?;
+            let mut off = 0;
+            for m in qkv_weights.into_iter().chain([a.ik]) {
+                dev::project(
+                    be,
+                    guard.tensor(m.gpu.unwrap()),
+                    n,
+                    self.x.addr(),
+                    D,
+                    scratch.addr() + (4 * off) as u64,
+                    m.rows,
+                )?;
+                off += n * m.rows;
+            }
+            debug_assert_eq!(off, words);
+            let mut parts = be.get::<f32>(&scratch, 0, words)?;
+            let idx = parts.split_off(n * 4608);
+            // Only sparse rows consume the original input for query normalization.
+            let x = if a.index.len() / K + n > top {
+                be.get::<f32>(&self.x, 0, n * D)?
+            } else {
+                Vec::new()
+            };
+            drop(scratch);
+            drop(guard);
+            let qkv = if n == 1 {
+                parts
+            } else {
+                let mut qkv = vec![0.; n * 4608];
+                qkv.par_chunks_exact_mut(4608)
+                    .enumerate()
+                    .for_each(|(t, row)| {
+                        let mut offset = 0;
+                        for m in qkv_weights {
+                            let start = n * offset + t * m.rows;
+                            row[offset..offset + m.rows]
+                                .copy_from_slice(&parts[start..start + m.rows]);
+                            offset += m.rows;
+                        }
+                    });
+                qkv
+            };
+            let attn = a.run_projected(qkv, &x, top, idx);
+            let guard = dev_mtx.lock().unwrap();
+            let part = &guard.parts[0];
+            let (scratch, _) =
+                dev::sections(part, &[4 * attn.len()]).context("attention output")?;
+            part.be.put(&attn, &scratch, 0)?;
+            dev::project(
+                &*part.be,
+                guard.tensor(output.gpu.unwrap()),
+                n,
+                scratch.addr(),
+                4096,
+                self.y.addr(),
+                D,
+            )?;
+            guard
+        } else {
+            guard
+        };
+        let dev = &*guard;
+        let be = &*dev.parts[0].be;
+        let is_attn = match mixer {
             Mixer::Delta(d) => {
-                d.gpu_dev(dev, l.qkv, l.output, self.x.addr(), self.y.addr(), n)?;
+                d.gpu_dev(dev, qkv_weights, output, self.x.addr(), self.y.addr(), n)?;
                 false
             }
+            Mixer::Attention(_) if staged => false,
             Mixer::Attention(a) => {
                 a.gpu_dev(
                     dev,
-                    l.qkv,
-                    l.output,
+                    qkv_weights,
+                    output,
                     self.x.addr(),
                     self.y.addr(),
                     self.kvi.addr(),
@@ -955,34 +1067,37 @@ impl GpuPipe {
                 true
             }
         };
-        be.nemo_hc_add(
-            self.s.addr(),
-            self.y.addr(),
-            0,
-            self.hc_addr(hc.attn.mix),
-            self.hc_addr(hc.attn.write),
-            n * D,
-        )?;
-        if let (Some(f), Some(fhc)) = (&l.ffn, hc.ffn) {
-            be.nemo_hc_read(
+        if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
+            be.nemo_hc_add_read(
                 self.s.addr(),
+                self.y.addr(),
+                self.hc_addr(hc.attn.mix),
+                self.hc_addr(hc.attn.write),
                 self.hc_addr(fhc.read.w),
                 self.hc_addr(fhc.read.norm),
-                self.u.addr(),
+                self.x.addr(),
                 n,
-                D,
             )?;
-            f.gpu_dev(dev, self.u.addr(), self.shared.addr(), n)?;
+            f.gpu_dev(dev, self.x.addr(), self.y.addr(), n)?;
             if apply_ffn_res {
                 be.nemo_hc_add(
                     self.s.addr(),
-                    self.shared.addr(),
+                    self.y.addr(),
                     0,
                     self.hc_addr(fhc.mix),
                     self.hc_addr(fhc.write),
                     n * D,
                 )?;
             }
+        } else {
+            be.nemo_hc_add(
+                self.s.addr(),
+                self.y.addr(),
+                0,
+                self.hc_addr(hc.attn.mix),
+                self.hc_addr(hc.attn.write),
+                n * D,
+            )?;
         }
         Ok(is_attn)
     }
@@ -1011,13 +1126,13 @@ impl GpuPipe {
             n,
             self.io.addr(),
             LAT,
-            self.routed.addr(),
+            self.x.addr(),
             D,
         )?;
         be.nemo_hc_add(
             self.s.addr(),
-            self.shared.addr(),
-            self.routed.addr(),
+            self.y.addr(),
+            self.x.addr(),
             self.hc_addr(fhc.mix),
             self.hc_addr(fhc.write),
             n * D,
@@ -1372,6 +1487,235 @@ fn checkpoint_ffn_matches_host_activation() -> Result<()> {
             eprintln!("shared={shared} n={n} relative RMS {rel}");
             assert!(rel < 0.015);
         }
+    }
+    Ok(())
+}
+
+fn turbo_cuda(
+    q: &[f32],
+    k: &[[u8; 68]],
+    v: &[[u8; 68]],
+    ids: &[u32],
+    counts: &[i32],
+) -> Option<Vec<f32>> {
+    let dev = dev::get()?.lock().unwrap();
+    let part = &dev.parts[0];
+    let be = &*part.be;
+    let nt = counts.len();
+    let (b, offsets) = dev::sections(
+        part,
+        &[
+            4 * q.len(),
+            68 * k.len(),
+            68 * v.len(),
+            4 * ids.len(),
+            4 * nt,
+            4 * q.len(),
+        ],
+    )?;
+    be.put(q, &b, 0).ok()?;
+    be.put(k.as_flattened(), &b, offsets[1]).ok()?;
+    be.put(v.as_flattened(), &b, offsets[2]).ok()?;
+    be.put(ids, &b, offsets[3] / 4).ok()?;
+    be.put(counts, &b, offsets[4] / 4).ok()?;
+    let at = |i: usize| b.addr() + offsets[i] as u64;
+    be.nemo_attn_turbo4(at(0), at(1), at(2), at(3), at(4), at(5), nt, ids.len() / nt)
+        .ok()?;
+    be.get(&b, offsets[5] / 4, q.len()).ok()
+}
+
+#[test]
+#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA"]
+fn packed_turbo4_attention_matches_host() {
+    let mut keys = kv::Cache::Turbo(vec![]);
+    let mut values = kv::Cache::Turbo(vec![]);
+    for i in 0..23 {
+        keys.push(&std::array::from_fn::<_, 256, _>(|j| {
+            ((i * 13 + j) as f32 * 0.13).sin()
+        }));
+        values.push(&std::array::from_fn::<_, 256, _>(|j| {
+            ((i * 7 + j) as f32 * 0.17).cos()
+        }));
+    }
+    let mut q: Vec<_> = (0..8192).map(|i| (i as f32 * 0.07).cos()).collect();
+    keys.rotate(&mut q, false);
+    let ids: Vec<u32> = (0..34).map(|i| i * 7 % 23).collect();
+    let counts = [9, 17];
+    let (kv::Cache::Turbo(k), kv::Cache::Turbo(v)) = (&keys, &values) else {
+        unreachable!()
+    };
+    let mut got = turbo_cuda(&q, k, v, &ids, &counts).unwrap();
+    values.rotate(&mut got, true);
+    for (h, query) in q.chunks_exact(256).enumerate() {
+        let t = h / 16;
+        let selected: Vec<_> = ids[t * 17..][..counts[t] as usize]
+            .iter()
+            .map(|&x| x as usize)
+            .collect();
+        let (mut ks, mut vs) = (vec![], vec![]);
+        keys.gather(&selected, &mut ks);
+        values.gather(&selected, &mut vs);
+        let mut scores: Vec<_> = ks.chunks_exact(256).map(|x| dot(query, x) / 16.).collect();
+        ops::softmax(&mut scores);
+        let mut expected = [0.; 256];
+        for (row, weight) in vs.chunks_exact(256).zip(scores) {
+            for (dst, x) in expected.iter_mut().zip(row) {
+                *dst += weight * x;
+            }
+        }
+        values.rotate(&mut expected, true);
+        for (a, b) in expected.iter().zip(&got[h * 256..]) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA"]
+fn four_head_decode_scores_match_prefill() -> Result<()> {
+    let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
+    let be = &*dev.parts[0].be;
+    ensure!(be.name() == "cuda", "CUDA only");
+    let nk = 2113;
+    let input = |n: usize, scale: f32| -> Result<Buf> {
+        let b = be.alloc(4 * n)?;
+        let data: Vec<_> = (0..n).map(|i| (i as f32 * scale).sin()).collect();
+        be.put(&data, &b, 0)?;
+        Ok(b)
+    };
+    let q = input(5 * 4 * K, 0.19)?;
+    let w = input(5 * 4, 0.41)?;
+    let k = input(nk * K, 0.07)?;
+    let scores = be.alloc(5 * nk * 4)?;
+    let run = |n| -> Result<Vec<f32>> {
+        be.idx_score_range(
+            q.addr(),
+            w.addr(),
+            k.addr(),
+            scores.addr(),
+            n,
+            nk,
+            4,
+            K,
+            nk - 1,
+            1,
+        )?;
+        be.get(&scores, 0, nk * n)
+    };
+    let reference = run(5)?;
+    for n in [1, 4] {
+        assert_eq!(run(n)?, reference[..nk * n]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA, HIP or Vulkan"]
+fn fused_streams_and_conv_match_separate_kernels() -> Result<()> {
+    let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
+    let be = &*dev.parts[0].be;
+    let input = |n: usize, seed: usize| -> Result<Buf> {
+        let data: Vec<f32> = (0..n)
+            .map(|i| (((i * seed + 11) % 991) as f32 - 495.) / 512.)
+            .collect();
+        let b = be.alloc(4 * n)?;
+        be.put(&data, &b, 0)?;
+        Ok(b)
+    };
+    let same = |a: &Buf, b: &Buf, n: usize| -> Result<()> {
+        let x = be.get::<f32>(a, 0, n)?;
+        let y = be.get::<f32>(b, 0, n)?;
+        for (i, (&a, &b)) in x.iter().zip(&y).enumerate() {
+            ensure!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "mismatch at {i}: {a} vs {b}"
+            );
+        }
+        Ok(())
+    };
+    let (w, mw, norm, mn) = (input(3, 83)?, input(3, 741)?, input(D, 13)?, input(D, 19)?);
+    let (mix, write, conv) = (input(9, 799)?, input(3, 327)?, input(4 * C, 901)?);
+    for n in [1, 2, 3, 17] {
+        if be.name() == "cuda" {
+            let (s, reference) = (input(n * D * 3, 51)?, input(n * D * 3, 51)?);
+            let (x, u, y, r) = (
+                be.alloc(n * D * 4)?,
+                be.alloc(n * D * 4)?,
+                input(n * D, 113)?,
+                be.alloc(n * D * 4)?,
+            );
+            be.nemo_hc_pair(
+                s.addr(),
+                w.addr(),
+                norm.addr(),
+                x.addr(),
+                mw.addr(),
+                mn.addr(),
+                u.addr(),
+                n,
+            )?;
+            for (out, weights, norms) in [(&x, &w, &norm), (&u, &mw, &mn)] {
+                be.nemo_hc_read(
+                    reference.addr(),
+                    weights.addr(),
+                    norms.addr(),
+                    r.addr(),
+                    n,
+                    D,
+                )?;
+                same(out, &r, n * D)?;
+            }
+            be.nemo_hc_add_read(
+                s.addr(),
+                y.addr(),
+                mix.addr(),
+                write.addr(),
+                w.addr(),
+                norm.addr(),
+                x.addr(),
+                n,
+            )?;
+            be.nemo_hc_add(
+                reference.addr(),
+                y.addr(),
+                0,
+                mix.addr(),
+                write.addr(),
+                n * D,
+            )?;
+            be.nemo_hc_read(reference.addr(), w.addr(), norm.addr(), r.addr(), n, D)?;
+            same(&s, &reference, n * D * 3)?;
+            same(&x, &r, n * D)?;
+        }
+        let (qkv, old, history) = (input(n * C, 551)?, input(HISTORY, 7)?, input(HISTORY, 7)?);
+        let (next, z, want) = (
+            be.alloc(4 * HISTORY)?,
+            be.alloc(4 * n * C)?,
+            be.alloc(4 * n * C)?,
+        );
+        be.nemo_conv_next(
+            qkv.addr(),
+            old.addr(),
+            next.addr(),
+            conv.addr(),
+            z.addr(),
+            n,
+        )?;
+        same(&old, &history, HISTORY)?;
+        be.conv_seq(
+            qkv.addr(),
+            history.addr(),
+            conv.addr(),
+            want.addr(),
+            C,
+            4,
+            n,
+            0,
+            0,
+        )?;
+        be.l2_norm(want.addr(), K, 4 * H, C, n * 4 * H, 1e-6)?;
+        same(&next, &history, HISTORY)?;
+        same(&z, &want, n * C)?;
     }
     Ok(())
 }

@@ -51,7 +51,7 @@ pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
     x.chunks(256).map(quantize_q8k_block).collect()
 }
 
-fn quantize_q8k_block(b: &[f32]) -> Q8K {
+pub(crate) fn quantize_q8k_block(b: &[f32]) -> Q8K {
     let mut pad;
     let b: &[f32; 256] = if let Ok(block) = b.try_into() { block } else {
         pad = [0.0; 256];

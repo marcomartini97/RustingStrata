@@ -67,3 +67,139 @@ Merged `origin/main` (`55905881..247a2629`) into `qwen4-2080s-256k`, keeping our
 | `tg 64` decode @ `pp 1024` (tok/s) | 41.6 (41.6–41.7) | **42.9 (42.9–43.0)** | **+3.1% (+1.3 tok/s)** |
 
 **Verdict: Better.** Prefill throughput is unchanged at `~1,138 tok/s` (`pp 1024`), while decode improved by **+3.1% to +3.3%** (`42.9 -> 44.3 tok/s` at `pp 128`, `41.6 -> 42.9 tok/s` at `pp 1024`) from combining upstream's 4-row AVX-512 VBMI+VNNI MXFP4 decode path with our CUDA `GpuPipe` and AVX-512 VNNI fused prefill. Greedy generation (`--temp 0 -n 32`) was verified coherent post-merge.
+
+## 200,000-token CUDA configuration
+
+The CUDA launcher defaults to 2,048-token chunks and Turbo4 KV. The following benchmark uses FP16 for comparison.
+The 1,024-token Q8 calibration sweep gave the highest prefill rate at
+`--cpu-frac 0.75` (942 tok/s versus 878 for auto). The combined calibration
+score retained auto, so the launcher explicitly selects 0.75. The 80% weight
+budget left only 56 MiB free during a long 2,048-chunk run, which was stopped.
+The 70% budget completed the full window.
+
+One timed repetition per length, after a warmup. The benchmark repeats the
+file as necessary to reach the requested length. The 200,000-token window
+includes 32 tokens for generation.
+
+```sh
+STRATA_DS_GPU_FRACTION=0.70 STRATA_NEMO_CHUNK=2048 \
+target/release/rustingstrata bench \
+  --model ~/LLM/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --backend cuda --threads 16 --pin --ctx 200000 --kv f16 --cpu-frac 0.75 \
+  --prompt-file docs/USAGE.md --pp 2048,8192,199968 --tg 32 --reps 1
+```
+
+| Prompt tokens | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|
+| 2,048 | 1,272.6 | 33.3 |
+| 8,192 | 702.9 | 30.6 |
+| 199,968 | 465.4 | 18.7 |
+
+The 1,000 tok/s target remains unmet at long context. Sparse attention still
+uploads the full layer KV history for each prefill chunk, and the indexer
+scores each query against the growing history.
+
+### Turbo4 KV
+
+Run `./run-nemochonk.sh` for Turbo4 on CUDA or `NEMO_KV=f16 ./run-nemochonk.sh` for FP16. To benchmark Turbo4, replace `--kv f16` with
+`--kv turbo4` in the benchmark above. CUDA prefill reads packed keys and
+values directly for batches of at least 32 tokens. Smaller batches and
+decode use host attention. Each 256-value row uses 136 bytes including
+two FP32 norms, compared with 512 bytes for FP16. This saves 73.4% of
+the KV payload. The separate index cache is unchanged.
+
+| Prompt tokens | Turbo4 prefill tok/s | Decode tok/s |
+|---:|---:|---:|
+| 2,048 | 773.4 | 27.8 |
+| 8,192 | 633.0 | 30.7 |
+| 199,968 | 462.2 | 18.6 |
+
+One repetition per length. A separate test build overlapped the start of
+this run, so short-prompt rates may reflect CPU contention.
+
+### Host attention and out-of-order scheduling
+
+The host now splits selected positions among workers. Each worker unpacks
+one key and scores it against all 16 heads while other workers can gather
+values. Softmax and value accumulation retain selection order. This adapts
+the shared KV and history splitting ideas in
+[Loopy's attention kernels](https://github.com/itsthecsguy/loopy/blob/main/crates/loopy-cuda/kernels/attention.cu)
+to CPU execution.
+
+Set `STRATA_NEMO_OOO=1` to try scheduling staged attention alongside CPU
+experts. The router and compressed input are ready before the mixer, so the
+CPU can work during the host attention pass. The residual update waits for
+both branches. Dense layers still enqueue GPU work early. This experiment
+uses the same principle as Basalt's [prefetch across prompt chunks](https://github.com/jesdga95/basalt/blob/main/docs/changelog/0.3.3.md)
+within a single layer. It requires overlap and a hybrid expert path.
+
+Using the command above with `--kv turbo4 --pp 2048,8192 --tg 64 --reps 2`,
+the rates below are prefill / decode in tokens per second.
+
+| Prompt | Previous binary | New default | STRATA_NEMO_OOO=1 |
+|---:|---:|---:|---:|
+| 2,048 | 756.3 / 30.4 | 736.7 / 34.0 | 735.4 / 33.5 |
+| 8,192 | 623.5 / 28.2 | 634.7 / 32.3 | 634.9 / 31.8 |
+
+A release compilation overlapped the previous binary's run, so the baseline
+comparison is approximate. Both final runs were free of build contention.
+Reordering cost 0.5 decode tok/s at both lengths and remains opt-in.
+The 200k window was configured but the full length was not retested.
+
+### Fused expert decode and staged attention projections
+
+The AVX-512 VBMI/VNNI path now computes one 256-row up-projection tile,
+applies the soft-capped activation, and packs the result directly into a
+Q8_K block. An expert can start its down-projection as soon as its own blocks
+are ready. Resident GPU experts and CPU experts use the existing Rayon pool
+during decode. The experimental staged-attention schedule stays off by default.
+
+Staged attention projects Q, K, V and the index key from the device input
+and reads their results in one transfer. The output projection writes to
+the device residual path directly. Turbo4 prompt packing runs in parallel.
+For one to four queries the CUDA indexer uses one warp per head, preserving
+the accumulation order of the larger prefill kernel.
+
+Measured on the RTX 2080 SUPER with the same model, prompt file, 16 pinned
+threads, 200,000-token capacity, 70% GPU weight budget, 2,048-token chunks,
+Turbo4 and CPU fraction 0.75. Both binaries ran without profiling. The short
+runs used `--pp 2048,8192 --tg 64 --reps 2`. The new build also ran
+`--pp 32768 --tg 64 --reps 1`. All rates are tokens per second.
+
+| Prompt | Previous prefill | New prefill | Previous decode | New decode |
+|---:|---:|---:|---:|---:|
+| 2,048 | 779.2 | 844.7 | 34.2 | 39.2 |
+| 8,192 | 635.9 | 698.1 | 32.1 | 36.4 |
+| 32,768 | — | 658.7 | — | 34.3 |
+
+The 2,048-token prefill samples ranged from 799.8 to 889.6 tok/s on the
+new build. The full 200k window has not been rerun with these changes.
+
+### Shared FFN, residual streams and recurrent convolution
+
+The CUDA pipeline reuses two full-width activation buffers across the mixer,
+router, shared FFN and routed output. Removing three FP32 buffers saves
+`3 × 3072 × 4` bytes per chunk token, or 72 MiB at 2,048 tokens. This is
+the allocation difference at the same chunk capacity. It excludes the KV
+cache, expert weights and backend scratch.
+
+The mixer and router read the same residual streams in one kernel. The
+mixer update and normalized shared FFN input also share a kernel. The
+recurrent path combines convolution, SiLU, Q/K normalization and writing
+the next history. It preserves the previous history for rollback. CUDA
+and Vulkan share projection code. Vulkan retains separate convolution and
+normalization kernels.
+
+Same settings as above, with 64 generated tokens. Rates are tokens per
+second. The five-repetition 2K comparison ran the new binary first to
+reverse the initial run order.
+
+| Prompt | Repetitions | Previous prefill | New prefill | Previous decode | New decode |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 2 | 882.1 | 797.8 | 39.2 | 39.6 |
+| 2,048 | 5 | 895.6 | 896.0 | 39.8 | 40.3 |
+| 8,192 | 2 | 703.4 | 707.0 | 36.4 | 36.9 |
+
+The initial 2K prefill slowdown did not repeat. The five-run decode ranges
+overlap (38.9–40.7 before, 40.2–40.5 after). Treat the speed difference as
+small and uncertain. The allocation savings are independent of timing.

@@ -928,6 +928,31 @@ pub(crate) mod dev {
         else if n <= 4 || (m.cols % 64 != 0 && matches!(be.name(), "cuda" | "hip")) { be.gemvn(m, src, xs, dst, ys, n) }
         else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
     }
+    #[test]
+    #[ignore = "run alone with STRATA_DS_GPU=1 STRATA_KV_K=f16 STRATA_KV_V=q8"]
+    fn fp16_attention_rejects_compressed_values() {
+        let dev = get().expect("GPU required").lock().unwrap();
+        let be = &dev.parts[0].be;
+        assert_eq!(be.kv_words(128, 128), 128);
+        assert_ne!(be.kv_words_v(128, 128), 128);
+        let q = [0.; 128];
+        let kv = [0; 128];
+        assert!(dev.attn_rows(&q, &kv, &kv, 0, 1, 1, 1, 128, 0).is_none());
+        assert!(dev.attn_sel(&q, &kv, &kv, &[0], &[1], 1, 1, 1, 128).is_none());
+    }
+
+    #[test]
+    #[ignore = "run alone with STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan"]
+    fn unsupported_indexer_skips_device_cache() {
+        let mut dev = get().expect("GPU required").lock().unwrap();
+        assert!(!dev.parts[0].be.has_indexer());
+        let keys = [0.; 128];
+        let id = keys.as_ptr() as usize;
+        assert!(dev.idx_score(id, 0, &keys, &keys, &[1.], 1, 128).is_none());
+        assert!(dev.idx_topk_on(0, id, 0, &keys, &keys, &[1.], 1, 128, 0, 1, 1, 1, 0, &[]).is_none());
+        assert!(!dev.kv.contains_key(&id));
+    }
+
     impl Dev {
         fn reclaim(&mut self) {
             let n = self.freed.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1392,6 +1417,10 @@ pub(crate) mod dev {
 
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
+        /// Direct tensor access cannot use the per-call staging sentinel.
+        pub(crate) fn resident_on_first(&self, m: &Mat) -> bool {
+            m.gpu.is_some_and(|id| id != STAGED && gpu_of(id) == 0)
+        }
         pub(crate) fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
             Some(if i == STAGED { 0 } else { gpu_of(i) })
@@ -1784,7 +1813,10 @@ pub(crate) mod dev {
         /// (0: all). None when the backend has no kernel for it or the cache is not f16 there.
         pub fn attn_rows(&self, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len(), hd) != k.len() { return None; }
+            if nt == 0 || nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 ||
+                q.len() != nt.checked_mul(nh)?.checked_mul(hd)? || k.len() != v.len() ||
+                be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
+            if k.len() < base.checked_add(nt)?.checked_mul(nkv)?.checked_mul(hd)? { return None; }
             let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
@@ -1799,7 +1831,11 @@ pub(crate) mod dev {
         /// positions a query, `cnt` how many of them count; `k`/`v` are all the f16 rows of the layer.
         pub fn attn_sel(&self, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len(), hd) != k.len() { return None; }
+            if nt == 0 || nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 ||
+                q.len() != nt.checked_mul(nh)?.checked_mul(hd)? || k.len() != v.len() ||
+                be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
+            if idx.is_empty() || idx.len() % nt != 0 || cnt.len() != nt ||
+                cnt.iter().any(|&n| n <= 0 || n as usize > idx.len() / nt) { return None; }
             let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
@@ -2074,12 +2110,14 @@ pub(crate) mod dev {
         /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
         /// on the card under `key` as in `rows_on_card`): [t][key].
         pub fn idx_score(&mut self, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
-            let p0 = (ik.len() / hd).saturating_sub(w.len() / nh);
+            let p0 = ik.len().checked_div(hd)?.saturating_sub(w.len().checked_div(nh)?);
             self.idx_score_on(0, key, new, ik, q, w, nh, hd, p0, 1)
         }
         /// One tile of sparse queries over compressed keys on their source GPU.
         pub fn idx_score_on(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize, p0: usize, ratio: usize) -> Option<Vec<f32>> {
-            if hd != 128 { return None; }
+            if !self.parts.get(d)?.be.has_indexer() || nh == 0 || hd != 128 || ratio == 0 ||
+                w.is_empty() || w.len() % nh != 0 || q.len() != w.len().checked_mul(hd)? ||
+                ik.is_empty() || ik.len() % hd != 0 { return None; }
             let kaddr = self.rows_on(d, key, new, bytes_of(ik), 4 * hd)?;
             let be = &self.parts[d].be;
             let (nt, nk) = (w.len() / nh, ik.len() / hd);
@@ -2095,6 +2133,9 @@ pub(crate) mod dev {
         /// matmul workspaces. Only the compact, sorted ids come back.
         pub fn idx_topk_on(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32],
             nh: usize, hd: usize, p0: usize, ratio: usize, top: usize, width: usize, keep: usize, candidates: &[u32]) -> Option<Vec<u32>> {
+            if !self.parts.get(d)?.be.has_indexer() || nh == 0 || hd != 128 || ratio == 0 ||
+                w.len() % nh != 0 || ik.is_empty() || ik.len() % hd != 0 || width == 0 || top == 0 ||
+                (!candidates.is_empty() && keep == 0) { return None; }
             let (nt, nk) = (w.len() / nh, ik.len() / hd);
             let restrict = !candidates.is_empty();
             let publish = keep > 0 && !restrict;
@@ -2103,7 +2144,7 @@ pub(crate) mod dev {
             let nb = if publish { nt * nk.div_ceil(width) } else { 0 };
             let ny = nt * (top + if publish { keep } else { 0 });
             let nx = q.len() + w.len() + candidates.len();
-            if hd != 128 || nt == 0 || q.len() != nt * nh * hd || nx.max(nb + ny) > SCRATCH || ns > SCRATCH ||
+            if nt == 0 || q.len() != nt * nh * hd || nx.max(nb + ny) > SCRATCH || ns > SCRATCH ||
                 (restrict && (candidates.len() != nt * keep || stride - width + 1 < top)) { return None; }
             let kaddr = self.rows_on(d, key, new, bytes_of(ik), 4 * hd)?;
             let p = &self.parts[d];

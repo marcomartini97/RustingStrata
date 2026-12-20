@@ -6,7 +6,9 @@ layout(local_size_x = 128) in;
 // does for one token: x / sqrt(sum x^2 + 1e-6). qkv and y are [nt][ch]; the state is [3][ch], oldest row first.
 // mode 0: y = conv(qkv). Workgroup (x, t) = channels 128 * x.., token t. Reads the state only.
 // mode 1: the state becomes the last three input rows. Run after mode 0; workgroup x = channels.
-layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint nt; uint nn; uint mode; } p;
+// mode 2: Nano resident recurrence. Preserve the old history for rollback,
+// write the successor separately, and use the same epsilon rule as l2_norm.
+layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint nt; uint nn; uint mode; F32 next_state; } p;
 float inp(uint i, uint c) { return i < 3 ? p.state.v[i * p.ch + c] : p.qkv.v[(i - 3) * p.ch + c]; }
 void main() {
     uint c = gl_GlobalInvocationID.x, ch = p.ch;
@@ -17,6 +19,19 @@ void main() {
         return;
     }
     uint t = gl_WorkGroupID.y;
+    if (p.mode == 2) {
+        // Nano has exactly 132 complete groups. All invocations participate.
+        precise float acc = 0.0;
+        for (uint k = 0; k < 4; k++) {
+            float x = inp(t + k, c);
+            acc = fma(x, p.w.v[c * 4 + k], acc);
+            if (t + 1 == p.nt && k > 0) p.next_state.v[(k - 1) * ch + c] = x;
+        }
+        float z = silu(acc);
+        if (gl_WorkGroupID.x < p.nn) z *= fdiv(1.0, max(sqrt_(block_sum(z * z)), 1e-6));
+        p.y.v[t * ch + c] = z;
+        return;
+    }
     float v = 0.0;
     if (c < ch) {
         float acc = 0.0;

@@ -21,8 +21,8 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 110] = [
-    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add",
+pub(crate) const KERNELS: [&str; 113] = [
+    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next",
     "lora_a", "lora_b", "ds_rope", "ds_turbo4_gather", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -2422,6 +2422,18 @@ impl Backend for Gpu {
         launch!(self, "nemo_hc_read", cfg((n_tok as u32, 1), 256, 0), s, w, norm, out, d as i32);
         Ok(())
     }
+    fn nemo_hc_pair(&self, s: u64, w: u64, norm: u64, x: u64, mw: u64, mn: u64, u: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_hc_pair", cfg((nt as u32, 1), 256, 0), s, w, norm, x, mw, mn, u);
+        Ok(())
+    }
+    fn nemo_hc_add_read(&self, s: u64, y: u64, mix: u64, write: u64, w: u64, norm: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_hc_add_read", cfg((nt as u32, 1), 256, 0), s, y, mix, write, w, norm, out);
+        Ok(())
+    }
+    fn nemo_conv_next(&self, qkv: u64, old: u64, next: u64, w: u64, y: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_next", cfg((132, nt as u32), 128, 0), qkv, old, next, w, y, nt as i32);
+        Ok(())
+    }
     fn nemo_hc_add(&self, s: u64, y: u64, z: u64, mix: u64, write: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "nemo_hc_add", Self::grid(n), s, y, z, mix, write, n as i32);
         Ok(())
@@ -2686,8 +2698,16 @@ impl Backend for Gpu {
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
-        launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, (((per + 64) * hd + per * 32 + 32) * 4) as u32),
-            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale);
+        let tile = if hd == 256 && per == 16 { 8 } else { 32 };
+        launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, (((per + 2 * tile) * hd + per * 32 + tile) * 4) as u32),
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale, 0i32);
+        Ok(())
+    }
+
+    fn nemo_attn_turbo4(&self, q: u64, k: u64, v: u64, ids: u64, counts: u64, out: u64, nt: usize, ns: usize) -> anyhow::Result<()> {
+        let shared = ((16 + 2 * 8) * 256 + 16 * 32 + 8) * 4;
+        launch!(self, "attn_sel", cfg((nt as u32, 1), 512, shared),
+            q, k, v, ids, counts, out, 16i32, 1i32, 256i32, ns as i32, 0.0625f32, 1i32);
         Ok(())
     }
 
@@ -2727,11 +2747,14 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn has_indexer(&self) -> bool { true }
     fn idx_score_range(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize, p0: usize, ratio: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128 && ratio > 0, "idx_score: head dim {hd} not supported");
         // A few queries: the old tile wastes the threads of the missing queries and has too few blocks.
-        if nt <= 4 && nh % 8 == 0 && nh <= 64 {
-            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32, 0u64, 1i32, nk as i32);
+        if nt <= 4 && (nh == 4 || (nh % 8 == 0 && nh <= 64)) {
+            // One warp per head for NemoChonk. Keep the 128 FMA steps in order.
+            let threads = if nh == 4 { 128 } else { 256 };
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), threads, 0), q, w, k, out, nk as i32, nh as i32, 0u64, 1i32, nk as i32);
         } else {
             launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32, p0 as i32, ratio as i32);
         }
@@ -3470,9 +3493,11 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 624);
-        assert_eq!(sm70.len(), 549);
-        for name in ["nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add"] { assert!(sm70.iter().any(|n| n == name)); }
+        // Include the fixed kernels plus the architecture-specific generated names.
+        assert_eq!(sm80.len(), super::KERNELS.len() + 515);
+        assert_eq!(sm80.iter().collect::<std::collections::HashSet<_>>().len(), sm80.len());
+        assert_eq!(sm70.len(), super::KERNELS.len() + 440);
+        for name in ["nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next"] { assert!(sm70.iter().any(|n| n == name)); }
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3487,7 +3512,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599);
+        assert_eq!(tu11x.len(), super::KERNELS.len() + 490);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

@@ -4015,8 +4015,8 @@ extern "C" __global__ void idx_score_dec(const float* __restrict__ q, const floa
                                          const unsigned* blocks, int width, int nkeys) {
     __shared__ float ks[32 * 129];
     __shared__ float ds[64 * 32];
-    int j0 = blockIdx.x * 32, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, hpw = nh >> 3, h0 = (tid >> 5) * hpw;
-    for (int i = tid; i < 32 * 128; i += 256) {
+    int j0 = blockIdx.x * 32, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, hpw = nh == 4 ? 1 : nh >> 3, h0 = (tid >> 5) * hpw;
+    for (int i = tid; i < 32 * 128; i += blockDim.x) {
         int r = i >> 7, d = i & 127;
         int j = j0 + r;
         if (blocks && j < nk) j = blocks[((size_t)t * nk + j) / width] * width + j % width;
@@ -4079,29 +4079,41 @@ extern "C" __global__ void mla_combine(const float* part, float* out, int vd, in
 // valid. Online softmax: each head keeps its running maximum m, sum l and weighted V sum (hd / 32 values a thread).
 // A key row of the tile takes hd + 1 floats, so the 32 lanes that read one dimension of 32 keys hit 32 banks.
 // Shared memory: (per + 64) * hd + per * 32 + 32 floats.
+static __constant__ float TQ_C4[16] = {
+    -0.241529f,-0.182877f,-0.143016f,-0.111036f,-0.083292f,-0.058050f,-0.034299f,-0.011349f,
+     0.011349f, 0.034299f, 0.058050f, 0.083292f, 0.111036f, 0.143016f, 0.182877f, 0.241529f};
+
+__device__ __forceinline__ float nemo_turbo4_at(const u16* cache, size_t i) {
+    const unsigned char* block = (const unsigned char*)cache + (i / 128) * 68;
+    unsigned code = (block[(i & 127) / 2] >> ((i & 1) * 4)) & 15;
+    return TQ_C4[code] * *(const float*)(block + 64);
+}
+
 extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc, const unsigned* idx, const int* cnt,
-                                    float* out, int nh, int nkv, int hd, int ns, float scale) {
+                                    float* out, int nh, int nkv, int hd, int ns, float scale, int turbo4) {
     extern __shared__ float sm[];
     int t = blockIdx.x, g = blockIdx.y, per = nh / nkv;
     int tid = threadIdx.x, h = tid >> 5, c = tid & 31, nthr = per * 32, n = cnt[t], nd = hd / 32;
+    // Keep 16 heads of width 256 below Turing's 48 KiB shared memory limit.
+    int tile = hd == 256 && per == 16 ? 8 : 32;
     float* qs = sm;
     float* kt = qs + per * hd;
-    float* vt = kt + 32 * (hd + 1);
-    float* ps = vt + 32 * hd;
+    float* vt = kt + tile * (hd + 1);
+    float* ps = vt + tile * hd;
     const float* qg = q + ((size_t)t * nh + (size_t)g * per) * hd;
     for (int i = tid; i < per * hd; i += nthr) qs[i] = qg[i];
     const unsigned* sel = idx + (size_t)t * ns;
     float acc[8];
     for (int i = 0; i < 8; i++) acc[i] = 0.0f;
     float m = __int_as_float(0xff800000), l = 0.0f;
-    for (int j0 = 0; j0 < n; j0 += 32) {
+    for (int j0 = 0; j0 < n; j0 += tile) {
         __syncthreads();
-        for (int i = tid; i < 32 * hd; i += nthr) {
+        for (int i = tid; i < tile * hd; i += nthr) {
             int j = j0 + i / hd;
             if (j < n) {
                 size_t row = ((size_t)sel[j] * nkv + g) * hd + i % hd;
-                kt[i + i / hd] = h2f(kc[row]);
-                vt[i] = h2f(vc[row]);
+                kt[i + i / hd] = turbo4 ? nemo_turbo4_at(kc, row) : h2f(kc[row]);
+                vt[i] = turbo4 ? nemo_turbo4_at(vc, row) : h2f(vc[row]);
             } else {
                 kt[i + i / hd] = 0.0f;
                 vt[i] = 0.0f;
@@ -4109,7 +4121,24 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
         }
         __syncthreads();
         float s = __int_as_float(0xff800000);
-        if (j0 + c < n) {
+        if (tile == 8) {
+            // Four lanes per selected key. Independent accumulators shorten
+            // the 256-element dot, and all lanes participate in the shuffle.
+            const float* qh = qs + h * 256 + (c >> 3) * 64;
+            const float* kr = kt + (c & 7) * 257 + (c >> 3) * 64;
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 64; i += 4) {
+                d0 = fmaf(qh[i], kr[i], d0);
+                d1 = fmaf(qh[i+1], kr[i+1], d1);
+                d2 = fmaf(qh[i+2], kr[i+2], d2);
+                d3 = fmaf(qh[i+3], kr[i+3], d3);
+            }
+            float d = (d0 + d1) + (d2 + d3);
+            d += __shfl_xor_sync(0xffffffff, d, 16);
+            d += __shfl_xor_sync(0xffffffff, d, 8);
+            if (c < 8 && j0 + c < n) s = d * scale;
+        } else if (j0 + c < n) {
             const float* qh = qs + h * hd;
             const float* kr = kt + c * (hd + 1);
             float d = 0.0f;
@@ -4130,7 +4159,7 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
         const float* ph = ps + h * 32;
         for (int r = 0; r < nd; r++) {
             float v = 0.0f;
-            for (int k = 0; k < 32; k++) v = fmaf(ph[k], vt[k * hd + c + 32 * r], v);
+            for (int k = 0; k < tile; k++) v = fmaf(ph[k], vt[k * hd + c + 32 * r], v);
             acc[r] = acc[r] * a + v;
         }
     }
@@ -5071,9 +5100,6 @@ template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, i
 // reconstruction-corrected norm; K/V stay rotated and only the attention output is de-rotated.
 static __constant__ unsigned TQ_S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
 static __constant__ unsigned TQ_S2[4] = {0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u};
-static __constant__ float TQ_C4[16] = {
-    -0.241529f,-0.182877f,-0.143016f,-0.111036f,-0.083292f,-0.058050f,-0.034299f,-0.011349f,
-     0.011349f, 0.034299f, 0.058050f, 0.083292f, 0.111036f, 0.143016f, 0.182877f, 0.241529f};
 static __constant__ float TQ_M4[15] = {
     -0.212203f,-0.162947f,-0.127026f,-0.097164f,-0.070671f,-0.046174f,-0.022824f,0.0f,
      0.022824f, 0.046174f, 0.070671f, 0.097164f, 0.127026f, 0.162947f, 0.212203f};
@@ -9440,4 +9466,69 @@ extern "C" __global__ void nemo_hc_add(float* s, const float* y, const float* z,
         s[3 * k + 1] = s0 * mix[3] + s1 * mix[4] + s2 * mix[5] + write[1] * u;
         s[3 * k + 2] = s0 * mix[6] + s1 * mix[7] + s2 * mix[8] + write[2] * u;
     }
+}
+
+// One block per 128 channels. The previous history stays immutable until
+// the layer commits its new recurrent state. Only the last token writes next.
+extern "C" __global__ void nemo_conv_next(const float* qkv, const float* old, float* next,
+                                          const float* w, float* y, int nt) {
+    constexpr int ch = 16896;
+    int t = blockIdx.y, c = blockIdx.x * 128 + threadIdx.x;
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int row = t - 3 + k;
+        float x = row < 0 ? old[(row + 3) * ch + c] : qkv[(size_t)row * ch + c];
+        acc += x * w[c * 4 + k];
+        if (k && t == nt - 1) next[(k - 1) * ch + c] = x;
+    }
+    float v = silu(acc);
+    if (blockIdx.x < 96) v *= 1.f / fmaxf(sqrtf(block_sum(v * v)), 1e-6f);
+    y[(size_t)t * ch + c] = v;
+}
+
+// Two reads of the same three streams before either branch writes to them.
+extern "C" __global__ void nemo_hc_pair(const float* s, const float* w, const float* norm,
+                                         float* x, const float* mw, const float* mn, float* u) {
+    int base = blockIdx.x * 3072 + threadIdx.x;
+    float a[12], b[12], sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const float* p = s + 3 * (base + k * 256);
+        a[k] = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+        b[k] = p[0] * mw[0] + p[1] * mw[1] + p[2] * mw[2];
+        sa += a[k] * a[k];
+        sb += b[k] * b[k];
+    }
+    float ax = rsqrtf(block_sum(sa) * (1.f / 3072.f) + 1e-5f);
+    float bx = rsqrtf(block_sum(sb) * (1.f / 3072.f) + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        int d = threadIdx.x + k * 256;
+        x[base + k * 256] = a[k] * ax * norm[d];
+        u[base + k * 256] = b[k] * bx * mn[d];
+    }
+}
+
+// Commit the mixer residual and form the shared FFN input from the new values.
+extern "C" __global__ void nemo_hc_add_read(float* s, const float* y, const float* mix,
+                                             const float* write, const float* w, const float* norm, float* out) {
+    int base = blockIdx.x * 3072 + threadIdx.x;
+    float tmp[12], ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        int i = base + k * 256;
+        float* p = s + 3 * i;
+        float a = p[0], b = p[1], c = p[2], u = y[i] + 0.f;
+        float x0 = a * mix[0] + b * mix[1] + c * mix[2] + write[0] * u;
+        float x1 = a * mix[3] + b * mix[4] + c * mix[5] + write[1] * u;
+        float x2 = a * mix[6] + b * mix[7] + c * mix[8] + write[2] * u;
+        p[0] = x0; p[1] = x1; p[2] = x2;
+        tmp[k] = x0 * w[0] + x1 * w[1] + x2 * w[2];
+        ss += tmp[k] * tmp[k];
+    }
+    float scale = rsqrtf(block_sum(ss) * (1.f / 3072.f) + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < 12; ++k)
+        out[base + k * 256] = tmp[k] * scale * norm[threadIdx.x + k * 256];
 }

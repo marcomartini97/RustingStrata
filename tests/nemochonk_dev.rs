@@ -176,3 +176,36 @@ fn nemo_gdp_chunk_matches_host() {
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
     }
 }
+
+#[test]
+#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA, f16 KV"]
+fn cuda_sparse_attention_matches_host_across_tile_tail() {
+    use rusting_strata::deepseek::mat;
+    assert_eq!(mat::dev_info().unwrap().0, "cuda");
+    let mut seed = 59;
+    let q = rand(2 * 16 * 256, &mut seed, 1.);
+    let mut cache = || rand(23 * 256, &mut seed, 1.).into_iter()
+        .map(|x| f16::from_f32(x).to_bits()).collect::<Vec<_>>();
+    let (k, v) = (cache(), cache());
+    let ids: Vec<u32> = (0..34).map(|i| (i * 7) % 23).collect();
+    let counts = [9, 17];
+    let got = mat::attn_sel(&q, &k, &v, &ids, &counts, 2, 16, 1, 256).unwrap();
+    let mut expected = vec![0.; q.len()];
+    for (h, (query, out)) in q.chunks_exact(256).zip(expected.chunks_exact_mut(256)).enumerate() {
+        let t = h / 16;
+        let selected = &ids[t * 17..][..counts[t] as usize];
+        let mut sum = 0.;
+        for &id in selected {
+            let at = id as usize * 256;
+            let score = query.iter().zip(&k[at..])
+                .map(|(x, &y)| x * f16::from_bits(y).to_f32()).sum::<f32>();
+            let weight = (score / 16.).exp();
+            sum += weight;
+            for (dst, &val) in out.iter_mut().zip(&v[at..]) {
+                *dst += weight * f16::from_bits(val).to_f32();
+            }
+        }
+        for x in out { *x /= sum; }
+    }
+    assert!(rel(&got, &expected) < 1e-5);
+}

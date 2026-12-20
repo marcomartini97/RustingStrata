@@ -223,6 +223,8 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
+    /// Check before allocating a persistent index cache or transferring any rows.
+    fn has_indexer(&self) -> bool { false }
     /// The GPU's name as the driver reports it.
     fn device(&self) -> String;
     /// Create a lightweight handle sharing the same underlying GPU device/context for an auxiliary draft model.
@@ -571,6 +573,19 @@ pub trait Backend: Send {
     fn nemo_act(&self, _x: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_act not implemented", self.name()) }
     fn nemo_hc_init(&self, _x: u64, _s: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_init not implemented", self.name()) }
     fn nemo_hc_read(&self, _s: u64, _w: u64, _norm: u64, _out: u64, _n_tok: usize, _d: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_read not implemented", self.name()) }
+    /// Nano's 3072-wide mixer and router read the same residual streams.
+    fn nemo_hc_pair(&self, s: u64, w: u64, norm: u64, x: u64, mw: u64, mn: u64, u: u64, nt: usize) -> anyhow::Result<()> {
+        self.nemo_hc_read(s, w, norm, x, nt, 3072)?;
+        self.nemo_hc_read(s, mw, mn, u, nt, 3072)
+    }
+    fn nemo_hc_add_read(&self, s: u64, y: u64, mix: u64, write: u64, w: u64, norm: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        self.nemo_hc_add(s, y, 0, mix, write, nt * 3072)?;
+        self.nemo_hc_read(s, w, norm, out, nt, 3072)
+    }
+    /// Four-tap Nano convolution with separate three-row histories and normalized Q/K.
+    fn nemo_conv_next(&self, _qkv: u64, _old: u64, _next: u64, _w: u64, _y: u64, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_next not implemented", self.name())
+    }
     fn nemo_hc_add(&self, _s: u64, _y: u64, _z: u64, _mix: u64, _write: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_hc_add not implemented", self.name()) }
     fn softcap(&self, _x: u64, _n: usize, _cap: f32) -> anyhow::Result<()> { anyhow::bail!("{}: softcap not implemented", self.name()) }
     /// Inkling's activation on `rows` rows of 2n floats at `y`, n gates then n ups: each gate becomes
@@ -685,6 +700,10 @@ pub trait Backend: Send {
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
     /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
+    /// NemoChonk MQA with rotated queries and packed Turbo4 rows (two 68-byte blocks).
+    fn nemo_attn_turbo4(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _counts: u64, _out: u64, _nt: usize, _ns: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk Turbo4 attention unavailable", self.name())
+    }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.

@@ -1780,6 +1780,23 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    // Nano kernels are compiled from the shared CUDA source in wave32 mode.
+    fn nemo_act(&self, x: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_act", Self::grid(n), x, n as i32);
+        Ok(())
+    }
+
+    fn nemo_conv_next(&self, qkv: u64, old: u64, next: u64, w: u64, y: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_next", cfg((132, nt as u32), 128, 0), qkv, old, next, w, y, nt as i32);
+        Ok(())
+    }
+
+    fn nemo_delta(&self, y: u64, old: u64, next: u64, alpha: u64, beta: u64, dt: u64, a: u64, gate: u64, norm: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_delta", cfg((24, 8), 256, 0), y, old, next, alpha, beta, dt, a, gate, out, nt as i32);
+        launch!(self, "nemo_norm", cfg(((nt * 24) as u32, 1), 64, 0), out, norm);
+        Ok(())
+    }
+
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         launch!(self, "conv_seq", Self::grid(t * ch), qkv, state, w, y, ch as i32, kw as i32, t as i32);
         launch!(self, "conv_state", Self::grid(ch), qkv, state, ch as i32, kw as i32, t as i32, snap, nsnap as i32);
@@ -2055,14 +2072,29 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        let per = nh / nkv.max(1);
+        anyhow::ensure!(nkv > 0 && nh % nkv == 0 && (1..=32).contains(&per) && hd > 0 && hd <= 256 && hd % 32 == 0,
+            "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        let tile = if hd == 256 && per == 16 { 8 } else { 32 };
+        let shared = ((per + 2 * tile) * hd + per * 32 + tile) * 4;
+        anyhow::ensure!(shared <= self.max_smem, "attn_sel: {shared} bytes of shared memory required");
+        launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, shared as u32),
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale, 0i32);
+        Ok(())
+    }
+
+    fn has_indexer(&self) -> bool { true }
+
     /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
     /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
     /// which keys a query selects where scores are close (docs/HIP.md).
     fn idx_score_range(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize, p0: usize, ratio: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128 && ratio > 0, "idx_score: head dim {hd} not supported");
         // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
-        if nt <= 4 && nh % 8 == 0 && nh <= 64 {
-            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32, 0u64, 1i32, nk as i32);
+        if nt <= 4 && (nh == 4 || (nh % 8 == 0 && nh <= 64)) && !(nh == 4 && self.idx_wmma) {
+            let threads = if nh == 4 { 128 } else { 256 };
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), threads, 0), q, w, k, out, nk as i32, nh as i32, 0u64, 1i32, nk as i32);
         } else {
             // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
             let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };

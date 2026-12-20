@@ -238,7 +238,9 @@ What the RTX Turing path (sm_75, not TU11x) does for this model:
   cores. The pooled index keys are fp16 (`STRATA_QSA_F32=1` keeps fp32), which halves their reads and leaves ~176 MB
   more VRAM for experts.
 - The prefill chunk is dynamic by default (`--chunk N` fixes it): the expert slots are lent to a prompt's buffer and
-  restored from the RAM copy afterwards. `./run-qwen4-2080s.sh` starts `serve` this way.
+  restored from the RAM copy afterwards. `./run-qwen4-2080s.sh` starts `serve` with `--gpu` by default.
+  Pass `--fast-cpu` for CPU inference. With more than four workers and at least 256 selected positions, the
+  fast CPU attention path splits positions across workers and scores all eight queries per key together.
 - Large dense projections in a prompt go through cuBLAS with fp16 inputs and fp32 sums (`STRATA_CUBLAS=0` keeps the
   fused kernels).
 - Decode reads the hyper-connections in three launches instead of five (`STRATA_HC_FUSED=0` keeps five).
