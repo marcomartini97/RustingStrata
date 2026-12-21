@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve NemoChonk-Nano-95B-A7B-Preview GSQ-RCO-IQ3_XXS on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
+# Serve Concise NemoChonk-Nano-95B-A7B-Derisked GSQ-RCO-IQ3_XXS on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
 # Override the model with NEMO_MODEL, projector with NEMO_MMPROJ (unset auto-discovers sibling mmproj*.gguf),
 # backend with NEMO_BACKEND, threads with NEMO_THREADS, KV format with NEMO_KV, or fixed CPU/GPU expert split
 # with NEMO_CPU_FRAC (auto uses calibration). Override the context with NEMO_CTX.
@@ -8,7 +8,9 @@
 # Extra arguments go to `serve`, e.g. ./run-nemochonk.sh --addr 0.0.0.0:8080
 set -euo pipefail
 cd "$(dirname "$0")"
-model=${NEMO_MODEL:-$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf}
+derisked=$HOME/LLM/Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf
+model=${NEMO_MODEL:-$derisked}
+if [[ $model == concise ]]; then model=$derisked; fi
 shards=("$model")
 if [[ $model == *-00001-of-00002* ]]; then
     shards+=("${model/-00001-of-00002/-00002-of-00002}")
@@ -34,6 +36,13 @@ fi
 frac=${NEMO_CPU_FRAC:-$frac}
 if [[ $frac != auto ]]; then args+=(--cpu-frac "$frac"); fi
 args+=(--ctx "${NEMO_CTX:-200000}")
+# Leave room for an answer when rereading an image. Set to 0 for unlimited reasoning.
+export STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET=${STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET:-512}
+for arg in "$@"; do
+    if [[ $arg == --thinking-budget || $arg == --thinking-budget=* ]]; then
+        unset STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET
+    fi
+done
 if [[ -n ${NEMO_MMPROJ:-} ]]; then args+=(--mmproj "$NEMO_MMPROJ"); fi
 exec target/release/rustingstrata serve --model "$model" --gpu --backend "${NEMO_BACKEND:-cuda}" \
     --threads "${NEMO_THREADS:-16}" --kv "${NEMO_KV:-$kv}" "${args[@]}" "$@"

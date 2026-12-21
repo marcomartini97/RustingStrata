@@ -497,6 +497,16 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     Ok(smp)
 }
 
+// On rereads the model can spend the whole reply reconsidering a transcription.
+// Reserve answer space for short replies too, accounting for both THINK markers.
+fn followup_budget(q: &crate::serve::ChatRequest, server: usize, cap: usize, n: usize) -> usize {
+    let Some((last, history)) = q.messages.split_last() else { return server };
+    if server != 0 || cap == 0 || last.role != "user" || !history.iter().any(|m| !m.images.is_empty()) {
+        return server;
+    }
+    cap.min((n.saturating_sub(2) / 2).max(1))
+}
+
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images encode through a Pixtral
@@ -517,16 +527,19 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let mut seq = 0u64;
     let mut cached_imgs: Vec<u64> = Vec::new();
     let mut img_cache: std::collections::HashMap<u64, Vec<Vec<f32>>> = std::collections::HashMap::new();
+    let image_cap = std::env::var("STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET").ok()
+        .map(|s| s.parse::<usize>()).transpose().context("invalid STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET")?.unwrap_or(0);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
-        let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
-        steer.think_open = continues_thinking(&q.messages);
         seq += 1;
         let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
         let hashes = image_hashes(&imgs);
         let (ids, features) = encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut img_cache))?;
         ensure!(!ids.is_empty(), "cannot encode prompt");
+        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
+        let mut steer = Steer::for_request(tok, q, followup_budget(q, budget, image_cap, n))?;
+        steer.think_open = continues_thinking(&q.messages);
         let t = std::time::Instant::now();
         let same_imgs = hashes.starts_with(&cached_imgs) && (imgs.is_empty() || hashes == cached_imgs);
         let keep = if same_imgs && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
@@ -560,7 +573,6 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 slot.n_cache_tokens = ids.len();
             }
         }
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
@@ -842,6 +854,34 @@ mod tests {
             steer.took(t, was, parts.part, smp);
         }
         out
+    }
+
+    #[test]
+    fn image_followup_reserves_answer_space() {
+        let tok = tekken();
+        let mut q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"describe"}]}"#).unwrap();
+        q.messages[0].images.push("image".into());
+        assert_eq!(followup_budget(&q, 0, 512, 650), 0);
+        q.messages.push(Msg::new("assistant", "a card"));
+        assert_eq!(followup_budget(&q, 0, 512, 650), 0);
+        q.messages.push(Msg::new("user", "read it again"));
+        assert_eq!(followup_budget(&q, 0, 512, 650), 324);
+        assert_eq!(followup_budget(&q, 0, 512, 4096), 512);
+        assert_eq!(followup_budget(&q, 0, 0, 650), 0);
+        assert_eq!(followup_budget(&q, 900, 512, 4096), 900);
+        let default = followup_budget(&q, 0, 512, 10);
+        let mut st = Steer::for_request(&tok, &q, default).unwrap();
+        let mut script = vec![tok.encode(" a").unwrap()[0]; 10];
+        script[0] = tok.token_id(THINK).unwrap();
+        let out = steered(&tok, &mut st, &mut Sampler::greedy(), &script);
+        assert_eq!(out[5], tok.token_id(THINK_END).unwrap());
+        assert_eq!(out[6..], script[6..]);
+        for requested in [0, 12] {
+            q.thinking_budget = Some(requested);
+            assert_eq!(Steer::for_request(&tok, &q, default).unwrap().budget, requested);
+        }
+        q.messages[0].images.clear();
+        assert_eq!(followup_budget(&q, 0, 512, 650), 0);
     }
 
     #[test]
