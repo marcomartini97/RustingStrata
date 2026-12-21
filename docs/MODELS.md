@@ -16,6 +16,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [LFM3](#lfm3-vl-2b-on-cpu) | `lfm3` | CPU only | sampling | images with `--mmproj`; `--fast-cpu` |
 | [Nanbeige4.3](#nanbeige43-3b-on-cpu) | `nanbeige` | CPU only | sampling | looped 22×2 layers; `--fast-cpu` |
 | Recursive Flint | `flint` | same | sampling | |
+| [Kaze-T1-10M-A7M](#kaze-t1-10m-a7m) | `kazet` | CPU only | sampling | Chat and Base, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [NemoChonk Nano 95B A7B Preview](#nemochonk-nano-95b-a7b-preview) | `nemochonk` | CUDA or Vulkan with CPU fallback | sampling | images with Pixtral `--mmproj`, tool calls, two shards |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
@@ -25,7 +26,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | CUDA and Vulkan tested, HIP untested | sampling | images with Pixtral `--mmproj`, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | CUDA and Vulkan tested, HIP kernels from upstream untested here | sampling | images with Pixtral `--mmproj`, tool calls |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
 The rows from Gemma 4 down have their own forward:
@@ -36,7 +37,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4, NemoChonk Nano and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -63,9 +64,10 @@ depending on the space left for KV and scratch. A pair such as
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan and the CPU; CUDA and HIP have no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on Vulkan, HIP and the CPU; CUDA has no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
-f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there.
+f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
+(`mxfp4_scale_exponents_match_cpu` passes on both GPU backends).
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -73,6 +75,29 @@ types.
 - `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on CPU, CUDA and Vulkan. `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` is a 58 GB file.
 - `Gyro-M-TQ2_0` (TQ2_T) has the same layout but was not run here.
 - Gyro-L (TQP5 to TQP7) is not supported yet.
+
+## Kaze-T1-10M-A7M
+
+Use the Chat GGUF for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
+The Base model works with raw prompts in `generate`, `score` and `perplexity`. Its auxiliary MTP head is unused.
+
+```bash
+M=Kaze-T1-10M-A7M-chat-F32.gguf
+rustingstrata check --model "$M"
+rustingstrata chat --model "$M" --temp 0
+rustingstrata serve --model "$M" --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --pp 32,384 --tg 128
+```
+
+With F32 and greedy decoding, asking `Tell me something cool` gives `A day on Venus is longer than its year.`
+F8, Q6_K and Q4_K can give different replies. The CPU forward expands the transformer weights to F32 once
+and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs KazeT on the CPU.
+
+The default context is 512 tokens including the reply. Explicit `--ctx` values up to 2048 are supported,
+but the model was trained at 512. The benchmark counts all requested decode steps even across end markers.
+
+To check all four Chat files against native reference results, set `STRATA_KAZET_DIR` to their folder and run
+`cargo test --release --lib kazet:: -- --include-ignored`.
 
 ## MiniCPM5-15B-A2.5B
 
@@ -319,8 +344,9 @@ with `--draft-model`. The target does not have an MTP head. Use the chat complet
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan and on
-the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
+stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -349,7 +375,7 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. HIP remains untested.
+- The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. The Q4_K_M file was run on an RX 9070 XT with Vulkan and HIP.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
@@ -418,6 +444,25 @@ family so that a long prefill does not hold back the desktop, and this workload 
 the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256 tokens, the same prompts prefilled at
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
 chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These figures cover RustingStrata on the RX 9070 XT.
+
+On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
+`runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
+The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
+`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap was the
+expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
+1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
+(1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
+the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
+dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
+`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
+arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
+15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
+24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
+6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
+found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
+them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+--vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
+`score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
