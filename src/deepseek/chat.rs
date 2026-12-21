@@ -267,6 +267,7 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
     slots.push(m);
     let pool = Arc::new(Mutex::new(slots.into_iter().map(|model| Some(Seq { model, owner: None, used: 0 })).collect::<Vec<_>>()));
     let clock = Arc::new(AtomicU64::new(0));
+    let report_progress = count == 1;
     Ok((0..count).map(|_| {
         let mmproj = mmproj.clone();
         let (stats, pool, clock) = (stats.clone(), pool.clone(), clock.clone());
@@ -292,7 +293,7 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
                 slot.n_cache_tokens = model.toks.len();
                 slot.n_ctx_processed = model.toks.len();
             }
-            let result = respond(&mut model, tok, name, ctx, c, q, &ids, &features);
+            let result = respond(&mut model, tok, name, ctx, c, q, &ids, &features, report_progress);
             model.save_lookup();
             if result.is_err() || !images.is_empty() { model.reset(); }
             {
@@ -309,7 +310,7 @@ pub fn workers_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, chunk:
 }
 
 fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
-    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, ids: &[u32], features: &[Vec<f32>]) -> anyhow::Result<crate::serve::Done> {
+    c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, ids: &[u32], features: &[Vec<f32>], report_progress: bool) -> anyhow::Result<crate::serve::Done> {
     use serde_json::json;
     let eos = tok.eos_ids();
     let mut lim = crate::grammar::Constraint::new(q, tok)?;
@@ -323,7 +324,11 @@ fn respond(m: &mut DsModel, tok: &Tokenizer, name: &str, ctx: usize,
     let mut logits = match ready {
         Some(l) => l,
         None => {
-            let l = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], features))?;
+            let l = if report_progress {
+                crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], features) })?
+            } else {
+                crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], features))?
+            };
             if features.is_empty() { m.mark(Some(&l)); }
             l
         }

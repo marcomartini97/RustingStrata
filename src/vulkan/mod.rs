@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -111,6 +111,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_select", include_bytes!("spv/nemo_select.spv")),
+    ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -235,6 +238,7 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 const XQ: usize = 4 << 20;
 
 struct Inner {
+    timeline: Arc<()>,
     _entry: ash::Entry,
     instance: ash::Instance,
     pd: vk::PhysicalDevice,
@@ -703,7 +707,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -764,6 +768,34 @@ impl Vk {
         self.sync()?;
         Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
     }
+}
+
+// Adapted from Andrey Svininykh's #472 (6354065e).
+// Only submitted signals are safe to wait on during recovery.
+fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
+    let next = value.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
+    submit(next)?;
+    *value = next;
+    Ok(())
+}
+
+#[test]
+fn failed_submit_preserves_last_waitable_signal() {
+    let mut value = 7;
+    let result = submit_signal(&mut value, |signal| {
+        assert_eq!(signal, 8);
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    });
+    assert!(result.is_err());
+    assert_eq!(value, 7);
+    submit_signal(&mut value, |signal| { assert_eq!(signal, 8); Ok(()) }).unwrap();
+    assert_eq!(value, 8);
+}
+
+fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyhow::Result<()> {
+    ensure!(!graph && !batch && !beside, "host readback inside a graph, batch or beside operation");
+    ensure!(pending, "host readback requires pending compute work");
+    Ok(())
 }
 
 impl Inner {
@@ -878,19 +910,33 @@ impl Inner {
         Ok(())
     }
 
+    /// Wait on the compute timeline semaphore without locking `State` (Vulkan `vkWaitSemaphores` is thread-safe).
+    fn wait_signal(&self, signal: HostSignal) -> anyhow::Result<()> {
+        ensure!(Arc::ptr_eq(&signal.timeline, &self.timeline), "host signal belongs to another timeline");
+        let val = signal.value();
+        unsafe {
+            self.dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[val]),
+                u64::MAX,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Submit the open command buffer, then `graph`; with `wait`, wait for all submitted work.
     fn submit(&self, st: &mut State, graph: Option<vk::CommandBuffer>, wait: bool) -> anyhow::Result<()> {
         self.enqueue_cb(st, graph)?;
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
-        st.cval += 1;
-        let (wv, sv, ws, ss, wst) = ([st.twait], [st.cval], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
-        let n = (st.twait > 0) as usize;
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(self.queue, &[si], fence) }?;
+        submit_signal(&mut st.cval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
+            let n = (st.twait > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(self.queue, &[si], fence) }
+        })?;
         st.twait = 0;
         st.busy = true;
         if wait {
@@ -1574,6 +1620,21 @@ impl Backend for Vk {
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
     }
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> {
+        let mut st = self.0.st();
+        check_readback(st.rec.is_some(), st.batch, st.beside, st.cur.is_some() || !st.queued.is_empty())?;
+        // Include queued command buffers too. All HOST, BAR and BAR_AMD choices require
+        // HOST_COHERENT, so the host needs no mapped-range invalidation after the wait.
+        let cb = self.0.open_cb(&mut st)?;
+        self.0.barrier(cb, true);
+        self.0.submit(&mut st, None, false)?;
+        let value = std::num::NonZeroU64::new(st.cval).ok_or_else(|| anyhow::anyhow!("missing compute signal"))?;
+        Ok(Some(HostSignal { timeline: self.0.timeline.clone(), value }))
+    }
+    fn signal_waiter(&self) -> Option<SignalWaiter> {
+        let inner = Arc::clone(&self.0);
+        Some(Arc::new(move |signal| inner.wait_signal(signal)))
+    }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();
@@ -1619,6 +1680,7 @@ impl Backend for Vk {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
     /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
@@ -1800,6 +1862,15 @@ impl Backend for Vk {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+    }
+
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
         self.run("nemo_attn_chunk", &[], [nh, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
@@ -2437,4 +2508,57 @@ mod tests {
             assert_eq!(actual, expect, "row {r} mismatch");
         }
     }
+}
+
+#[test]
+fn host_readback_requires_pending_work_outside_recording() {
+    assert!(check_readback(false, false, false, true).is_ok());
+    assert!(check_readback(false, false, false, false).is_err());
+    assert!(check_readback(true, false, false, true).is_err());
+    assert!(check_readback(false, true, false, true).is_err());
+    assert!(check_readback(false, false, true, true).is_err());
+}
+
+/// Hold the second submission behind the unused transfer timeline. Even if the
+/// waiter regresses to waiting for all work, release the gate before asserting.
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()> {
+    let gpu = Vk::new(0)?;
+    assert!(!gpu.copy_beside_overlaps());
+    gpu.sync()?;
+    assert!(gpu.kick_signal().is_err());
+    gpu.batch(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    gpu.graph(42, &mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    if gpu.beside_overlaps() {
+        gpu.beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    }
+    let (a, pa) = gpu.host_mailbox(64)?;
+    let (b, pb) = gpu.host_mailbox(64)?;
+    let ones = (&gpu as &dyn Backend).zeros::<f32>(64)?;
+    (&gpu as &dyn Backend).put(&[1.0f32; 64], &ones, 0)?;
+    gpu.add(a.addr(), ones.addr(), 64)?;
+    let first = gpu.kick_signal()?.unwrap();
+    let wait = gpu.signal_waiter().unwrap();
+    let foreign = HostSignal { timeline: Arc::new(()), value: first.value };
+    assert!(wait(foreign).is_err());
+    gpu.add(b.addr(), ones.addr(), 64)?;
+    let gate = gpu.0.st().tval + 1;
+    gpu.0.st().twait = gate;
+    let second = gpu.kick_signal()?.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let value = first.value();
+    let worker = wait.clone();
+    std::thread::spawn(move || { let _ = tx.send(worker(first)); });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    unsafe {
+        gpu.0.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gpu.0.tsem).value(gate))?;
+    }
+    result??;
+    assert!(second.value() > value && value > 0);
+    for i in 0..64 { assert_eq!(unsafe { pa.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    drop(gpu);
+    wait(second)?;
+    for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    Ok(())
 }

@@ -563,7 +563,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             }
         }
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], &features[skip_feats..]))?;
+        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features[skip_feats..]) })?;
         let prefill_s = t.elapsed().as_secs_f64();
         {
             let mut st = stats.lock().unwrap();

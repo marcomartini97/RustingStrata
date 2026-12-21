@@ -54,7 +54,7 @@ pub fn rope_neox_cs(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// Standard Llama-style rotary embedding on the first `n_rot` dims: adjacent pairs (2i, 2i + 1).
+/// Standard Llama-style NORM rotary embedding on the first `n_rot` dims: adjacent pairs `(2i, 2i + 1)`.
 pub fn rope_norm(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     let half = n_rot / 2;
     for i in 0..half {
@@ -84,6 +84,20 @@ pub fn rope_neox_factors(x: &mut [f32], n_rot: usize, pos: usize, base: f32, fac
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
+    }
+}
+
+/// Muse Glimmer vision 2D NORM rope: adjacent pairs in the first half use `pos_w`, the second half `pos_h`.
+pub fn rope_vision_norm(x: &mut [f32], pos_w: i32, pos_h: i32, base: f32) {
+    let half = x.len() / 2;
+    for (off, pos) in [(0usize, pos_w), (half, pos_h)] {
+        for i in 0..half / 2 {
+            let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / half as f64);
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let (a, b) = (x[off + 2 * i], x[off + 2 * i + 1]);
+            x[off + 2 * i] = a * c - b * s;
+            x[off + 2 * i + 1] = a * s + b * c;
+        }
     }
 }
 

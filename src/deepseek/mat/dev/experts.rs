@@ -98,13 +98,10 @@ impl Part {
         let p = self;
         let w0 = ws.first()?;
         if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
-        let base = ws.iter().map(|w| w.ptr).min()?;
-        let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
-        let g = ws.iter().fold(0, |g, w| gcd(g, w.ptr - base)).max(1);
-        let ids = ws.iter().map(|w| i32::try_from((w.ptr - base) / g).ok()).collect::<Option<Vec<_>>>()?;
+        let (base, g, ids) = expert_offsets(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>())?;
         let at = p.y.len() / 4 - IDS;
         p.be.put(&ids, &p.y, at).ok()?;
-        p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g as usize, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
+        p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
     }
     pub(crate) fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
         use crate::backend::GEMM_BM;

@@ -106,6 +106,7 @@ impl Cache {
         -> (Vec<f32>, usize)
     {
         let reused = self.resume(st, ids);
+        term::reused(reused);
         live.prefill_total(ids.len() - reused);
         live.prefill_cached(reused);
         if reused == 0 {
@@ -143,6 +144,7 @@ impl Cache {
                              embs: &[Vec<Vec<f32>>], keys: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)>
     {
         let reused = self.resume(st, keys);
+        term::reused(reused);
         live.prefill_total(keys.len() - reused);
         live.prefill_cached(reused);
         if reused == 0 {

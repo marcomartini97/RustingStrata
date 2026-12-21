@@ -121,8 +121,13 @@ fn nemo_attn_chunk_matches_host() {
 /// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
 #[test]
 fn nemo_gdp_chunk_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        eprintln!("testing {name} recurrent scan");
+        check_gdp(&*gpu);
+    }
+}
+
+fn check_gdp(g: &dyn Backend) {
     let (h, dk, dv, r, eps) = (4usize, 128usize, 64usize, 3usize, 1e-5f32);
     let ch = h * (dk + r * (dk + dv));
     let mut s = 21;
@@ -132,13 +137,18 @@ fn nemo_gdp_chunk_matches_host() {
     let (mut hc, mut hs) = (vec![0f32; 3 * ch], vec![0f32; h * dv * dk]);
     let silu = |x: f32| x / (1.0 + (-x).exp());
     let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
-    for nt in [37usize, 5] {
+    for nt in [37usize, 5, 1, 2] {
         let (qkv, al, be, gt) = (rand(nt * ch, &mut s, 2.0), rand(nt * h, &mut s, 1.0), rand(nt * r * h, &mut s, 2.0), rand(nt * h * dv, &mut s, 2.0));
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
         let (mb, ob) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap());
-        g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
-        g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
-        g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        if nt == 1 {
+            g.conv_silu(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, 4, 0, 1e-6).unwrap();
+            g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        } else {
+            g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
+            g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
+            g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        }
         // Host: conv, l2 norm of q and the k updates, then the core per token.
         let inp: Vec<f32> = hc.iter().chain(&qkv).copied().collect();
         let mut mixed = vec![0f32; nt * ch];
@@ -208,4 +218,88 @@ fn cuda_sparse_attention_matches_host_across_tile_tail() {
         for x in out { *x /= sum; }
     }
     assert!(rel(&got, &expected) < 1e-5);
+}
+
+#[test]
+fn nemo_relu_sqr_matches_host_with_partial_block() {
+    let mut seed = 63;
+    let input = rand(1031, &mut seed, 80.0);
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        for lim in [0.0f32, 16.0] {
+            let buf = common::up(&*gpu, &input);
+            gpu.relu_sqr(buf.addr(), input.len(), lim).unwrap();
+            let got = gpu.get::<f32>(&buf, 0, input.len()).unwrap();
+            for (&x, y) in input.iter().zip(got) {
+                let v = if lim > 0.0 { lim * (x / lim).tanh() } else { x };
+                let expected = v.max(0.0).powi(2);
+                assert!((y - expected).abs() <= 2e-6 * expected.max(1.0), "{name} {x} {y} {expected}");
+            }
+        }
+    }
+}
+
+/// Check a chunk straddling the cutoff, a non-aligned prefix and single-token
+/// decode. Integer-valued projections give exact rankings including ties.
+#[test]
+fn nemo_sparse_keys_and_attention_match_host() {
+    for (name, gpu) in common::backends_except(&["hip"]) {
+        eprintln!("checking sparse attention on {name}");
+        let g = &*gpu;
+        for (n, nt) in [(2051usize, 6usize), (4099, 3), (8193, 1)] {
+            let (nh, hd, top) = (2, 256, 2048);
+            let mut keys = vec![0f32; n * 128];
+            let mut queries = vec![0f32; nt * 4 * 128];
+            let mut weights = vec![0f32; nt * 4];
+            for j in 0..n {
+                for h in 0..4 { keys[j * 128 + h * 33] = ((j * (17 + h) % 79) as f32) - 25.0; }
+            }
+            for t in 0..nt {
+                for h in 0..4 {
+                    queries[(t * 4 + h) * 128 + h * 33] = (1 + t + h) as f32;
+                    weights[t * 4 + h] = if nt > 1 && t + 1 == nt { 0.0 } else { [1., -2., 3., -4.][h] };
+                }
+            }
+            let (qb, wb, kb) = (common::up(g, &queries), common::up(g, &weights), common::up(g, &keys));
+            let (scratch, ids) = (g.zeros::<u32>(nt*n).unwrap(), g.zeros::<u32>(nt*top).unwrap());
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), scratch.addr(), ids.addr(), nt, n, 0.5).unwrap();
+            let selected: Vec<u32> = common::down(g, &ids);
+            let mut seed = 43;
+            let (q, k, v) = (rand(nt*nh*hd, &mut seed, 1.5), rand(n*hd, &mut seed, 1.5), rand(n*hd, &mut seed, 1.0));
+            let (qdev, kdev, vdev) = (common::up(g, &q), common::up(g, &k), common::up(g, &v));
+            let out = g.zeros::<f32>(q.len()).unwrap();
+            let mut want = vec![0.0; q.len()];
+            for t in 0..nt {
+                let valid = n - nt + t + 1;
+                let mut ranked: Vec<_> = (0..valid).map(|j| {
+                    let s: f32 = (0..4).map(|h| {
+                        let i = t * 4 + h;
+                        (queries[i * 128 + h * 33] * keys[j * 128 + h * 33]).max(0.0) * weights[i] * 0.5
+                    }).sum();
+                    (s, j as u32)
+                }).collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut positions: Vec<_> = ranked.iter().take(top).map(|p| p.1).collect();
+                positions.sort_unstable();
+                let got = &selected[t*top..t*top+positions.len()];
+                assert!(got == positions, "{name} n={n} t={t} first mismatch {:?}", got.iter().zip(&positions).position(|(a,b)| a != b));
+                for h in 0..nh {
+                    let at = (t*nh+h)*hd;
+                    let scores: Vec<_> = positions.iter().map(|&j| {
+                        q[at..at+hd].iter().zip(&k[j as usize*hd..]).map(|(x,y)| x*y).sum::<f32>() / 16.0
+                    }).collect();
+                    let max = scores.iter().copied().fold(f32::MIN, f32::max);
+                    let z: f32 = scores.iter().map(|s| (s-max).exp()).sum();
+                    for (&j, score) in positions.iter().zip(scores) {
+                        let prob = (score-max).exp()/z;
+                        for d in 0..hd { want[at+d] += prob*v[j as usize*hd+d]; }
+                    }
+                }
+            }
+            g.nemo_attend(qdev.addr(), kdev.addr(), vdev.addr(), ids.addr(), out.addr(), n-nt, nt, nh, 1.0/16.0).unwrap();
+            let got: Vec<f32> = common::down(g, &out);
+            let err = rel(&got, &want);
+            eprintln!("{name} n={n} nt={nt} relative error {err:e}");
+            assert!(err < 1e-4);
+        }
+    }
 }
