@@ -2890,7 +2890,7 @@ mod tests {
         let scale = "blk.0.ffn_gate_exps.scale";
         let weight = "blk.0.ffn_gate_exps.weight";
         for (name, ty, dims) in [(weight, 40, vec![64, 1, 256]), (scale, 0, vec![256])] {
-            g.tensors.insert(name.into(), TensorInfo { name: name.into(), dims, ty, offset: 0, file: 0 });
+            g.tensors.insert(name.into(), TensorInfo { name: name.into(), dims, ty, offset: 0, file: 0, expert_stride: 0, nvfp4_scale_off: None });
         }
         let err = Model::load(&g).err().unwrap().to_string();
         assert!(err.contains("NVFP4") && err.contains(scale), "{err}");

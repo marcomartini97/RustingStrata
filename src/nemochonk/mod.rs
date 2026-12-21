@@ -225,9 +225,10 @@ impl<'a> Model<'a> {
         let vocab = num("vocab_size")?;
         ensure!(
             vocab > 0
-                && g.get("tokenizer.ggml.tokens")?
-                    .as_arr()
-                    .is_some_and(|t| t.len() == vocab),
+                && g.meta
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(|v| v.as_arr())
+                    .map_or(g.hf_tokenizer_json.is_some(), |t| t.len() == vocab),
             "NemoChonk vocabulary size mismatch"
         );
         for name in ["token_embd.weight", "output.weight"] {
@@ -372,8 +373,11 @@ impl<'a> Model<'a> {
         let lens = layers
             .iter()
             .filter_map(|l| l.ffn.as_ref()?.moe.as_ref())
-            .flat_map(|m| [m.up.data.len(), m.down.data.len()])
-            .flat_map(|bytes| std::iter::repeat_n(bytes / cfg.n_expert, cfg.n_expert))
+            .flat_map(|m| [
+                m.up.expert_host(0, cfg.n_expert).data.len(),
+                m.down.expert_host(0, cfg.n_expert).data.len(),
+            ])
+            .flat_map(|bytes| std::iter::repeat_n(bytes, cfg.n_expert))
             .collect::<Vec<_>>();
         // An anonymous arena already owns the weights, even with page-cache preload off.
         let host = if mapped {
@@ -404,7 +408,11 @@ impl<'a> Model<'a> {
                         && gpu_expert_ty(m.down.ty)
                         && m.up.scale == 1.0
                         && m.down.scale == 1.0)
-                        .then_some((i, (m.up.data.len() + m.down.data.len()) / cfg.n_expert))
+                        .then_some((
+                            i,
+                            m.up.expert_host(0, cfg.n_expert).data.len()
+                                + m.down.expert_host(0, cfg.n_expert).data.len(),
+                        ))
                 })
                 .collect();
             if !moe_layers.is_empty() {

@@ -250,7 +250,7 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
         "inkling2" | "gigachat4" | "llama4" => &[GPT4O_RE],
         "raon" => &[RAON_RE],
-        "tekken-num3" => &[TEKKEN_NUM3_RE],
+        "tekken-num3" | "mistral5" => &[TEKKEN_NUM3_RE],
         _ => return None,
     })
 }
@@ -259,9 +259,10 @@ impl Tokenizer {
     /// Whether `g`'s tokenizer metadata (`tokenizer.ggml.model` and `tokenizer.ggml.pre`), when present,
     /// is supported by `from_gguf`. Omitted keys remain allowed for minimal header-only test fixtures.
     pub fn supports_gguf(g: &Gguf) -> bool {
+        if g.hf_tokenizer_json.is_some() { return true; }
         let Some(val) = g.meta.get("tokenizer.ggml.model") else { return true };
         let Some(model) = val.as_str() else { return false };
-        if model == "gemma4" { return true; }
+        if model == "gemma4" || model == "llama" { return true; }
         if model != "gpt2" { return false; }
         match g.meta.get("tokenizer.ggml.pre") {
             None => true,
@@ -269,7 +270,42 @@ impl Tokenizer {
         }
     }
 
+    /// Build a tokenizer directly from embedded HuggingFace `tokenizer.json` bytes (`.basalt` / `.strata`).
+    fn from_hf_json(g: &Gguf, json_bytes: &[u8]) -> anyhow::Result<Tokenizer> {
+        let inner = tokenizers::Tokenizer::from_bytes(json_bytes)
+            .map_err(|e| anyhow!("embedded tokenizer.json: {e}"))?;
+        let vocab_size = inner.get_vocab_size(true);
+        let mut special = vec![false; vocab_size];
+        for (id, tok) in inner.get_added_tokens_decoder() {
+            if tok.special && (id as usize) < special.len() {
+                special[id as usize] = true;
+            }
+        }
+        let mut eos: Vec<u32> = g.meta.get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.as_u64()).map(|v| v as u32).into_iter().collect();
+        if let Some(a) = g.meta.get("tokenizer.ggml.eog_token_ids").and_then(|v| v.as_arr()) {
+            for v in a { if let Some(id) = v.as_u64().map(|x| x as u32) && !eos.contains(&id) { eos.push(id); } }
+        }
+        for t in ["<|im_end|>", "<|endoftext|>", "<|content_model_end_sampling|>", "<|eot|>", "<turn|>", "<eos>", "</s>"] {
+            if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
+        }
+        Ok(Tokenizer {
+            inner: Inner::Hf(inner),
+            eos,
+            bos: add_bos(g),
+            special,
+            spm: false,
+            bytes: Default::default(),
+            gbytes: Default::default(),
+        })
+    }
+
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
+        if g.meta.get("tokenizer.ggml.tokens").is_none()
+            && let Some(json_bytes) = &g.hf_tokenizer_json
+        {
+            return Self::from_hf_json(g, json_bytes);
+        }
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
         if model == "llama" { return Self::spm(g); }
@@ -288,7 +324,7 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3" | "mistral5")).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {

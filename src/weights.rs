@@ -132,7 +132,17 @@ impl<'a> Tensor<'a> {
     pub fn expert(&self, e: usize, n_expert: usize) -> Tensor<'a> {
         let rows = self.rows / n_expert;
         let rb = self.row_bytes();
-        Tensor { rows, data: &self.data[e * rows * rb..(e + 1) * rows * rb], ..*self }
+        let sz = rows * rb;
+        if self.data.len() == n_expert * sz {
+            return Tensor { rows, data: &self.data[e * sz..(e + 1) * sz], ..*self };
+        }
+        let (stride, scale_off) = crate::gguf::strided_layout(self.data, sz);
+        let off = e * stride;
+        let scale = match scale_off {
+            Some(so) => self.scale * f32::from_le_bytes(self.data[off + so..off + so + 4].try_into().unwrap()),
+            None => self.scale,
+        };
+        Tensor { rows, data: &self.data[off..off + sz], scale, ..*self }
     }
 
     pub fn to_f32(&self) -> Vec<f32> {

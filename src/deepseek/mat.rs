@@ -2815,7 +2815,16 @@ impl<'a> Mat<'a> {
     pub fn expert_host(&self, e: usize, n_expert: usize) -> Mat<'a> {
         let rows = self.rows / n_expert;
         let sz = rows * self.ty.row_bytes(self.cols as u64);
-        Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale }
+        if self.data.len() == n_expert * sz {
+            return Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale };
+        }
+        let (stride, scale_off) = crate::gguf::strided_layout(self.data, sz);
+        let off = e * stride;
+        let scale = match scale_off {
+            Some(so) => self.scale * f32::from_le_bytes(self.data[off + so..off + so + 4].try_into().unwrap()),
+            None => self.scale,
+        };
+        Mat { data: &self.data[off..off + sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale }
     }
 
     /// Whether this matrix has no VRAM copy and must be read from the mapped file (CPU or staged expert).
@@ -2836,10 +2845,12 @@ impl<'a> Mat<'a> {
         // those reads are queued the call would only cost its page-table walk, about 4 us per expert matrix.
         if crate::weights::preloaded() { return; }
         let sz = self.rows / n_expert * self.ty.row_bytes(self.cols as u64);
+        let stride = if self.data.len() == n_expert * sz { sz } else { crate::gguf::strided_layout(self.data, sz).0 };
+        let off = e * stride;
         // An expert with a VRAM slot runs from there: its host pages are not needed, and reading them would push
         // other experts out of the page cache.
-        if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[e * sz..])) { return; }
-        let a = self.data[e * sz..].as_ptr() as usize;
+        if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[off..])) { return; }
+        let a = self.data[off..].as_ptr() as usize;
         if whole { return crate::weights::will_need(a, sz); }
         unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
         let start = a & !4095;

@@ -81,7 +81,15 @@ impl HostShare {
             ) else {
                 continue;
             };
-            if g.ty != u.ty || g.data.len() != u.data.len() {
+            let sz_g = g.rows / c.n_expert * g.row_bytes();
+            let sz_u = u.rows / c.n_expert * u.row_bytes();
+            let sz_d = d.rows / c.n_expert * d.row_bytes();
+            let (stride_g, g_so) = if g.data.len() == c.n_expert * sz_g { (sz_g, None) } else { crate::gguf::strided_layout(g.data, sz_g) };
+            let (stride_u, u_so) = if u.data.len() == c.n_expert * sz_u { (sz_u, None) } else { crate::gguf::strided_layout(u.data, sz_u) };
+            let (stride_d, d_so) = if d.data.len() == c.n_expert * sz_d { (sz_d, None) } else { crate::gguf::strided_layout(d.data, sz_d) };
+            if g.ty != u.ty || g.rows != u.rows || g.cols != u.cols || stride_g != stride_u
+                || g_so.is_some() || u_so.is_some() || d_so.is_some()
+            {
                 continue;
             }
             let (Some(gate), Some(up), Some(down)) = (
@@ -95,8 +103,8 @@ impl HostShare {
                 gate,
                 up_off: up.wrapping_sub(gate) as i64,
                 down,
-                stride_gu: g.data.len() / c.n_expert,
-                stride_d: d.data.len() / c.n_expert,
+                stride_gu: stride_g,
+                stride_d,
             });
         }
         let n = layers.iter().flatten().count();

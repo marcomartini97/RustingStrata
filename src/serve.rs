@@ -772,20 +772,46 @@ pub fn exit_if_gpu_dead(err: &anyhow::Error) {
 /// A projector filename (`mmproj*`, `*-mmproj.gguf`), matching `vision::is_mmproj` without reading the header.
 fn is_mmproj_name(name: &str) -> bool { name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-") }
 
-/// The models among files given as (name, bytes): .gguf files, complete split models once by their first shard
-/// with the bytes of their shards, vision projectors (`mmproj*`, `*-mmproj.gguf`) left out.
+/// Supported model container file extensions (`.gguf`, `.basalt`, `.strata`).
+pub fn is_model_ext(name: &str) -> bool {
+    name.ends_with(".gguf") || name.ends_with(".basalt") || name.ends_with(".strata")
+}
+
+/// The models among files given as (name, bytes): `.gguf`, `.basalt` and `.strata` files, complete split/multi-part
+/// models once by their first shard/part with total bytes across all parts, vision projectors (`mmproj*`, `*-mmproj.*`)
+/// left out.
 pub fn models(files: &[(String, u64)]) -> Vec<(String, u64)> {
     let sizes: std::collections::HashMap<&str, u64> = files.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
-    files.iter().filter(|(n, _)| n.ends_with(".gguf") && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
-        .filter_map(|(n, b)| match shard_parts(n) {
-            Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => {
-                (1..=total).try_fold(0u64, |bytes, i| {
-                    sizes.get(format!("{stem}-{i:05}-of-{total:05}.gguf").as_str())
-                        .and_then(|part| bytes.checked_add(*part))
-                }).map(|bytes| (n.clone(), bytes))
+    files.iter().filter(|(n, _)| is_model_ext(n) && !is_mmproj_name(n.rsplit('/').next().unwrap_or(n)))
+        .filter_map(|(n, b)| {
+            if n.ends_with(".basalt") {
+                return match crate::basalt::part_info(n) {
+                    Some((stem, 1)) => {
+                        let mut total = *b;
+                        for idx in 2..=99u32 {
+                            let part_name = format!("{stem}-{idx:02}.basalt");
+                            let Some(&ps) = sizes.get(part_name.as_str()) else { break };
+                            total = total.checked_add(ps)?;
+                        }
+                        Some((n.clone(), total))
+                    }
+                    Some(_) => None,
+                    None => Some((n.clone(), *b)),
+                };
             }
-            Some(_) => None,
-            None => Some((n.clone(), *b)),
+            if n.ends_with(".strata") {
+                return Some((n.clone(), *b));
+            }
+            match shard_parts(n) {
+                Some((stem, 1, total)) if total > 0 && total as usize <= files.len() => {
+                    (1..=total).try_fold(0u64, |bytes, i| {
+                        sizes.get(format!("{stem}-{i:05}-of-{total:05}.gguf").as_str())
+                            .and_then(|part| bytes.checked_add(*part))
+                    }).map(|bytes| (n.clone(), bytes))
+                }
+                Some(_) => None,
+                None => Some((n.clone(), *b)),
+            }
         }).collect()
 }
 
@@ -815,11 +841,25 @@ fn hf_choices_explain_incomplete_splits() {
     assert_eq!(hf_choices(&[("readme.md".into(), 1), ("q/mmproj-00001-of-00002.gguf".into(), 2)]), json!({"files": []}));
     assert_eq!(hf_choices(&[first.clone(), ("ok.gguf".into(), 7)]), json!({"files": [{"file": "ok.gguf", "bytes": 7}]}));
     assert_eq!(hf_choices(&[first, second]), json!({"files": [{"file": "q/model-00001-of-00002.gguf", "bytes": 30}]}));
+    // Multi-part .basalt (part 1 sums parts, part 2 hidden), single .basalt, and .strata discovery.
+    assert_eq!(
+        models(&[
+            ("single.basalt".into(), 100),
+            ("pack-01.basalt".into(), 40),
+            ("pack-02.basalt".into(), 60),
+            ("hy4.strata".into(), 200),
+        ]),
+        vec![
+            ("single.basalt".into(), 100),
+            ("pack-01.basalt".into(), 100),
+            ("hy4.strata".into(), 200),
+        ]
+    );
 }
 
-/// "dir/name-00002-of-00003.gguf" gives ("dir/name", 2).
+/// "dir/name-00002-of-00003.gguf" -> ("dir/name", 2), and "dir/name-02.basalt" -> ("dir/name", 2).
 pub fn shard(n: &str) -> Option<(&str, u32)> {
-    shard_parts(n).map(|(stem, i, _)| (stem, i))
+    shard_parts(n).map(|(stem, i, _)| (stem, i)).or_else(|| crate::basalt::part_info(n))
 }
 
 fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {

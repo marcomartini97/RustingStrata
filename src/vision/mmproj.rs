@@ -199,7 +199,15 @@ pub struct ClipModel {
 }
 
 impl ClipModel {
-    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open(path)?, path) }
+    pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
+        if let Ok(head) = Gguf::head(path)
+            && let Some((ref part_path, off, len)) = head.embedded_mmproj
+        {
+            let g = Gguf::open_embedded_gguf(part_path, off, len)?;
+            return Self::of(g, path);
+        }
+        Self::of(Gguf::open(path)?, path)
+    }
 
     /// `open` of an opened file; `find_sibling` gives it `Gguf::head`, which asks what the file is without reading it.
     fn of(g: Gguf, path: &Path) -> anyhow::Result<ClipModel> {
@@ -281,11 +289,16 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
     if found.len() == 1 { found.pop() } else { None }
 }
 
-/// The `mmproj*.gguf` files in `dir`, by name.
+/// The `mmproj*.gguf` (or `.strata` vision shard) files in `dir`, by name.
 fn mmproj_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut found: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
+        .filter(|p| {
+            let ext_gguf = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"));
+            let ext_strata = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("strata"));
+            (ext_gguf && is_mmproj(p))
+                || (ext_strata && Gguf::head(p).is_ok_and(|g| g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj")))
+        })
         .collect();
     found.sort();
     found
@@ -297,10 +310,10 @@ fn has_embedded_vision(g: &Gguf) -> bool {
         && g.meta.contains_key("clip.vision.embedding_length")
 }
 
-/// `model` itself when it embeds a vision tower (see `has_embedded_vision`), so no `--mmproj` is needed.
+/// `model` itself when it embeds a vision tower (see `has_embedded_vision` or `.basalt` `vision/mmproj`), so no `--mmproj` is needed.
 pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
     let g = Gguf::head(model).ok()?;
-    has_embedded_vision(&g).then(|| model.to_path_buf())
+    (has_embedded_vision(&g) || g.embedded_mmproj.is_some()).then(|| model.to_path_buf())
 }
 
 /// Validate that the projector's output width matches the text model's embedding width.

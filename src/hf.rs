@@ -36,12 +36,12 @@ pub fn valid_repo(r: &str) -> bool {
     r.split_once('/').is_some_and(|(a, b)| ok(a) && ok(b))
 }
 
-/// The name a repo file is saved under: its last path component, if that is a plain .gguf file name. The name comes
-/// from the repo, so `\` (a separator on Windows), `:` (a drive or stream on Windows) and control characters are
-/// refused.
+/// The name a repo file is saved under: its last path component, if that is a plain model file name
+/// (`.gguf`, `.basalt`, or `.strata`). The name comes from the repo, so `\` (a separator on Windows), `:` (a drive or
+/// stream on Windows) and control characters are refused.
 pub fn local_name(f: &str) -> Option<&str> {
     let n = f.rsplit('/').next()?;
-    (n.ends_with(".gguf") && !n.starts_with('.') && !n.chars().any(|c| c == '\\' || c == ':' || c.is_control()))
+    (crate::serve::is_model_ext(n) && !n.starts_with('.') && !n.chars().any(|c| c == '\\' || c == ':' || c.is_control()))
         .then_some(n)
 }
 
@@ -69,7 +69,7 @@ pub fn list_for_web(repo: &str) -> anyhow::Result<serde_json::Value> { Ok(crate:
 /// Each file goes through a `.part` file that a later attempt resumes. `p` tracks the bytes; `p.cancel` stops it.
 pub fn download(repo: &str, file: &str, dir: &Path, p: &Mutex<Progress>) -> anyhow::Result<()> {
     let all = files(repo)?;
-    let want: Vec<_> = all.into_iter().filter(|(f, _)| f.ends_with(".gguf") && match shard(file) {
+    let want: Vec<_> = all.into_iter().filter(|(f, _)| crate::serve::is_model_ext(f) && match shard(file) {
         Some((stem, _)) => shard(f).is_some_and(|(s, _)| s == stem),
         None => f == file,
     }).collect();

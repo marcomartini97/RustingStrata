@@ -49,7 +49,43 @@ pub fn is_matrix(dims: &[u64]) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub offset: u64, /** Shard index. */ pub file: usize }
+pub struct TensorInfo {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    pub offset: u64,
+    /** Shard or backing-buffer index. */
+    pub file: usize,
+    /// Stride in bytes between consecutive experts in a 3-D expert tensor when experts are interleaved
+    /// inside a per-expert blob (e.g. `.basalt` `experts` section). `0` means standard contiguous GGUF.
+    pub expert_stride: usize,
+    /// Optional byte offset from each expert's matrix start to a per-expert FP32 scale
+    /// (`.basalt` v6 NVFP4 16-byte tail `{s_gate, s_up, s_down, 0}`).
+    pub nvfp4_scale_off: Option<usize>,
+}
+
+/// Registry of strided expert tensor slices (`(ptr, len) -> (stride, nvfp4_scale_off)`).
+/// Standard contiguous GGUF tensors never touch this map (`data.len() == n_expert * sz` fast path).
+static STRIDED_EXPERTS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<(usize, usize), (usize, Option<usize>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Look up `(expert_stride, nvfp4_scale_off)` for a strided expert slice.
+pub(crate) fn strided_layout(data: &[u8], default_stride: usize) -> (usize, Option<usize>) {
+    let key = (data.as_ptr() as usize, data.len());
+    STRIDED_EXPERTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or((default_stride, None))
+}
+
+/// Backing storage passed by foreign container loaders (`.basalt`, `.strata`) to `Gguf::from_foreign`.
+pub(crate) enum Backing {
+    File { mmap: Mmap, path: PathBuf, counted: bool },
+    Owned { data: Vec<u8>, path: PathBuf },
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeOptions {
@@ -74,6 +110,25 @@ pub struct Gguf {
     ple_preload: Option<PlePreload>,
     /// Active / deferred background page-cache preload handles, cancelled non-blockingly on drop.
     preloads: std::sync::Mutex<PreloadState>,
+    /// Optional HuggingFace `tokenizer.json` bytes embedded in `.basalt` or `.strata` containers.
+    pub hf_tokenizer_json: Option<Vec<u8>>,
+    /// Embedded `vision/mmproj` GGUF byte slice `(part_path, offset, bytes)` inside a `.basalt` pack.
+    pub embedded_mmproj: Option<(PathBuf, u64, u64)>,
+    /// Embedded drafter GGUF byte slice `(part_path, offset, bytes)` inside a `.basalt` pack (`dspark/gguf`, `dflash2`).
+    pub embedded_drafter: Option<(PathBuf, u64, u64)>,
+    /// Keys registered in `STRIDED_EXPERTS` for this `Gguf`, removed on drop.
+    strided_keys: Vec<(usize, usize)>,
+}
+
+impl Drop for Gguf {
+    fn drop(&mut self) {
+        if !self.strided_keys.is_empty() {
+            let mut map = STRIDED_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
+            for k in &self.strided_keys {
+                map.remove(k);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -125,12 +180,14 @@ impl Drop for PlePreload {
 /// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
 struct Map(Bytes, PathBuf, bool);
 
-/// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`).
-enum Bytes { File(Mmap), Anon(memmap2::MmapMut) }
+/// A model file's bytes: the file mapped, a copy in anonymous memory (`arena`), or an owned buffer.
+enum Bytes { File(Mmap), Anon(memmap2::MmapMut), Owned(Vec<u8>) }
 
 impl std::ops::Deref for Bytes {
     type Target = [u8];
-    fn deref(&self) -> &[u8] { match self { Bytes::File(m) => m, Bytes::Anon(m) => m } }
+    fn deref(&self) -> &[u8] {
+        match self { Bytes::File(m) => m, Bytes::Anon(m) => m, Bytes::Owned(v) => v }
+    }
 }
 
 impl Drop for Map {
@@ -194,6 +251,18 @@ impl Gguf {
 
     /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
     pub fn open_with_ple(path: &Path, mut moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
+        if crate::basalt::is_basalt_magic(path) {
+            if moe.arena { moe.arena = Self::model_fits_arena(path); }
+            let mut g = crate::basalt::open_basalt(path, moe, false)?;
+            g.add_ple(path, ple)?;
+            return Ok(g);
+        }
+        if crate::strata_fmt::is_strata_magic(path) {
+            if moe.arena { moe.arena = Self::model_fits_arena(path); }
+            let mut g = crate::strata_fmt::open_strata(path, moe, false)?;
+            g.add_ple(path, ple)?;
+            return Ok(g);
+        }
         // Decided once for the whole model, before any shard is read: a shard that fits on its own does not mean the
         // model does, and anonymous memory can only be swapped out, where the page cache would simply be reclaimed.
         if moe.arena { moe.arena = Self::model_fits_arena(path); }
@@ -396,7 +465,7 @@ impl Gguf {
         for t in self.tensors.values() {
             if !is_expert(&t.name) { continue; }
             let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
-            let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+            let n = Self::tensor_span_bytes(t, ty);
             if n == 0 { continue; }
             let (m, data_offset) = &self.files[t.file];
             let (start, end) = page_range(m.0.as_ptr() as usize + data_offset + t.offset as usize, n);
@@ -449,6 +518,12 @@ impl Gguf {
     /// together (`arena_wanted`), less a file holding only the n-gram table, which is read a few rows at a time and
     /// stays mapped. A single file is checked when it opens. True when the files cannot be read: opening them reports it.
     fn model_fits_arena(path: &Path) -> bool {
+        if crate::basalt::is_basalt_magic(path) {
+            return crate::basalt::total_bytes(path).is_none_or(|b| arena_fits(b as usize, "the model"));
+        }
+        if crate::strata_fmt::is_strata_magic(path) {
+            return std::fs::metadata(path).ok().is_none_or(|m| arena_fits(m.len() as usize, "the model"));
+        }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return true };
         let Some((stem, n)) = name.strip_suffix(".gguf").and_then(|s| s.rsplit_once("-of-"))
             .and_then(|(a, n)| Some((a.strip_suffix("-00001")?, n.parse::<usize>().ok()?))).filter(|&(_, n)| n > 1) else { return true };
@@ -459,7 +534,139 @@ impl Gguf {
     }
 
     /// Open only the first header and tensor list, without starting any background reads.
-    pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
+    pub fn head(path: &Path) -> anyhow::Result<Gguf> {
+        if crate::basalt::is_basalt_magic(path) {
+            return crate::basalt::open_basalt(path, MoeOptions::default(), true);
+        }
+        if crate::strata_fmt::is_strata_magic(path) {
+            return crate::strata_fmt::open_strata(path, MoeOptions::default(), true);
+        }
+        Self::open_one(path, 0, false, MoeOptions::default())
+    }
+
+    /// Construct a `Gguf` from a foreign container reader (`.basalt` or `.strata`).
+    pub(crate) fn from_foreign(
+        moe: MoeOptions,
+        meta: BTreeMap<String, Value>,
+        tensors: BTreeMap<String, TensorInfo>,
+        backings: Vec<(Backing, usize)>,
+        hf_tokenizer_json: Option<Vec<u8>>,
+        embedded_mmproj: Option<(PathBuf, u64, u64)>,
+        embedded_drafter: Option<(PathBuf, u64, u64)>,
+    ) -> Gguf {
+        let files: Vec<(Map, usize)> = backings
+            .into_iter()
+            .map(|(b, off)| match b {
+                Backing::File { mmap, path, counted } => (Map(Bytes::File(mmap), path, counted), off),
+                Backing::Owned { data, path } => (Map(Bytes::Owned(data), path, false), off),
+            })
+            .collect();
+        let mut strided_keys = Vec::new();
+        {
+            let mut reg = STRIDED_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
+            for t in tensors.values() {
+                if t.expert_stride == 0 {
+                    continue;
+                }
+                let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+                let Some((m, data_offset)) = files.get(t.file) else { continue };
+                let n = Self::tensor_span_bytes(t, ty);
+                let o = data_offset + t.offset as usize;
+                if let Some(slice) = m.0.get(o..o + n) {
+                    let key = (slice.as_ptr() as usize, slice.len());
+                    reg.insert(key, (t.expert_stride, t.nvfp4_scale_off));
+                    strided_keys.push(key);
+                }
+            }
+        }
+        Gguf {
+            moe,
+            meta,
+            tensors,
+            files,
+            ple_preload: None,
+            preloads: std::sync::Mutex::default(),
+            hf_tokenizer_json,
+            embedded_mmproj,
+            embedded_drafter,
+            strided_keys,
+        }
+    }
+
+    /// Start background page-cache preloading / `mlock_experts` for a foreign container opened with `!head_only`.
+    pub(crate) fn finish_open_preloads(&mut self, path: &Path) {
+        let defer = cfg!(target_os = "linux") && self.moe.defer_preload;
+        let st = self.preloads.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (m, _) in &self.files {
+            if !m.2 || !matches!(m.0, Bytes::File(_)) || crate::weights::net_fs(&m.1) { continue; }
+            if defer {
+                if crate::weights::fits_ram() {
+                    st.deferred_files.push((m.1.clone(), m.0.len(), crate::weights::PreloadPermit::acquire()));
+                }
+            } else if let Some(h) = crate::weights::warm_file(&m.0, &m.1) {
+                st.handles.push(h);
+            }
+        }
+        if crate::weights::mlock_experts_on() && crate::weights::fits_ram() {
+            self.mlock_experts();
+        }
+        let _ = path;
+    }
+
+    /// Open a complete GGUF embedded at `[base_offset .. base_offset + byte_len)` inside another file
+    /// (e.g. a `.basalt` pack's `vision/mmproj`, `dspark/gguf`, or `dflash2` section), zero-copy.
+    pub fn open_embedded_gguf(path: &Path, base_offset: u64, byte_len: u64) -> anyhow::Result<Gguf> {
+        let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mmap = unsafe { Mmap::map(&f)? };
+        let base = usize::try_from(base_offset).context("embedded GGUF offset out of range")?;
+        let len = usize::try_from(byte_len).context("embedded GGUF length out of range")?;
+        let end = base.checked_add(len).context("embedded GGUF span overflow")?;
+        let slice = mmap.get(base..end).with_context(|| format!("{}: embedded GGUF out of bounds", path.display()))?;
+        let mut c = Cur { b: slice, p: 0 };
+        if c.take(4)? != b"GGUF" { bail!("{}: embedded section at {base_offset} is not a GGUF file", path.display()); }
+        let ver = c.u32()?;
+        if !(2..=3).contains(&ver) { bail!("unsupported embedded GGUF version {ver}"); }
+        let (nt, nkv) = (c.u64()?, c.u64()?);
+        let mut meta = BTreeMap::new();
+        for _ in 0..nkv {
+            let k = c.str()?;
+            let t = c.u32()?;
+            meta.insert(k, c.val(t)?);
+        }
+        let mut tensors = BTreeMap::new();
+        for _ in 0..nt {
+            let name = c.str()?;
+            let nd = c.u32()?;
+            let dims = (0..nd).map(|_| c.u64()).collect::<anyhow::Result<Vec<_>>>()?;
+            let (ty, offset) = (c.u32()?, c.u64()?);
+            tensors.insert(name.clone(), TensorInfo {
+                name,
+                dims,
+                ty,
+                offset,
+                file: 0,
+                expert_stride: 0,
+                nvfp4_scale_off: None,
+            });
+        }
+        let align = usize::try_from(meta.get("general.alignment").and_then(Value::as_u64).unwrap_or(32))
+            .context("embedded GGUF alignment out of range")?;
+        let rel_data_offset = c.p.checked_next_multiple_of(align).context("invalid embedded GGUF alignment")?;
+        let data_offset = base + rel_data_offset;
+        let map = Map(Bytes::File(mmap), path.to_path_buf(), false);
+        Ok(Gguf {
+            moe: MoeOptions::default(),
+            meta,
+            tensors,
+            files: vec![(map, data_offset)],
+            ple_preload: None,
+            preloads: std::sync::Mutex::default(),
+            hf_tokenizer_json: None,
+            embedded_mmproj: None,
+            embedded_drafter: None,
+            strided_keys: Vec::new(),
+        })
+    }
 
     /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
     pub fn is_mtp_head(&self) -> bool {
@@ -492,7 +699,15 @@ impl Gguf {
             let nd = c.u32()?;
             let dims = (0..nd).map(|_| c.u64()).collect::<anyhow::Result<Vec<_>>>()?;
             let (ty, offset) = (c.u32()?, c.u64()?);
-            tensors.insert(name.clone(), TensorInfo { name, dims, ty, offset, file });
+            tensors.insert(name.clone(), TensorInfo {
+                name,
+                dims,
+                ty,
+                offset,
+                file,
+                expert_stride: 0,
+                nvfp4_scale_off: None,
+            });
         }
         let align = usize::try_from(meta.get("general.alignment").and_then(Value::as_u64).unwrap_or(32))
             .context("GGUF alignment out of range")?;
@@ -524,7 +739,18 @@ impl Gguf {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
             crate::weights::anon(&mmap.0);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::default() })
+        Ok(Gguf {
+            moe,
+            meta,
+            tensors,
+            files: vec![(mmap, data_offset)],
+            ple_preload: None,
+            preloads: std::sync::Mutex::default(),
+            hf_tokenizer_json: None,
+            embedded_mmproj: None,
+            embedded_drafter: None,
+            strided_keys: Vec::new(),
+        })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -536,17 +762,30 @@ impl Gguf {
     pub fn header_hash(&self) -> (u64, u64) {
         let (mut size, mut bytes) = (0u64, Vec::new());
         for (m, off) in &self.files {
+            if matches!(m.0, Bytes::Owned(_)) { continue; }
             size += m.0.len() as u64;
-            bytes.extend_from_slice(&m.0[..*off]);
+            let hlen = if *off > 0 { (*off).min(m.0.len()) } else { m.0.len().min(65536) };
+            bytes.extend_from_slice(&m.0[..hlen]);
             bytes.extend_from_slice(&(m.0.len() as u64).to_le_bytes());
         }
         (size, fnv1a64(&bytes))
     }
 
+    fn tensor_span_bytes(t: &TensorInfo, ty: GgmlType) -> usize {
+        if t.expert_stride > 0 {
+            let n_expert = t.dims.get(2).copied().unwrap_or(1) as usize;
+            let single = ty.row_bytes(t.dims[0]) * t.dims.get(1).copied().unwrap_or(1) as usize;
+            let tail = t.nvfp4_scale_off.map_or(single, |off| single.max(off + 4));
+            if n_expert == 0 { 0 } else { (n_expert - 1) * t.expert_stride + tail }
+        } else {
+            ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize
+        }
+    }
+
     /// Raw bytes of a tensor. Panics on an unsupported type; `Weights::validate` checks types first.
     pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
         let ty = GgmlType::from_u32(t.ty).unwrap();
-        let n = ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize;
+        let n = Self::tensor_span_bytes(t, ty);
         let (mmap, data_offset) = &self.files[t.file];
         let o = data_offset + t.offset as usize;
         &mmap.0[o..o + n]
@@ -1276,9 +1515,20 @@ mod tests {
             (ROUTER, vec![64, 4]),
             (BIAS, vec![4]),
         ].into_iter().map(|(name, dims)| {
-            (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
+            (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0, expert_stride: 0, nvfp4_scale_off: None })
         }).collect();
-        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
+        let mut gguf = Gguf {
+            moe: MoeOptions::default(),
+            meta,
+            tensors,
+            files: Vec::new(),
+            ple_preload: None,
+            preloads: std::sync::Mutex::new(PreloadState::default()),
+            hf_tokenizer_json: None,
+            embedded_mmproj: None,
+            embedded_drafter: None,
+            strided_keys: Vec::new(),
+        };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 
         let bias = gguf.tensors.get_mut(BIAS).unwrap();

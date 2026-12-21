@@ -761,8 +761,13 @@ impl Engine {
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
-        // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        // A model without an MTP head takes an embedded `.basalt` drafter or the head file next to it,
+        // unless a draft file is given or `--mtp 0`.
+        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && g.embedded_drafter.is_some() {
+            say!("MTP/draft head: embedded in {}", path.display());
+            self.mtp_model = Some(path.to_path_buf());
+            self.mtp_auto = true;
+        } else if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -6743,6 +6748,12 @@ impl Serving {
 /// `config.json` are present, converts natively in Rust.
 fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
     let Some(p) = path else { return Ok(None) };
+    if p.is_file()
+        && let Ok(head) = Gguf::head(p)
+        && let Some((ref part_path, off, len)) = head.embedded_drafter
+    {
+        return Ok(Some(Gguf::open_embedded_gguf(part_path, off, len)?));
+    }
     let reconvert = std::env::var_os("STRATA_DFLASH_RECONVERT").is_some()
         || std::env::var_os("STRATA_EAGLE3_RECONVERT").is_some();
     let cfg_probe = if p.is_dir() {
@@ -6812,10 +6823,17 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
 /// A model file's name without `.gguf`: its name in `/v1/models` and in the replies unless `--alias` gives one.
 fn stem(p: &Path) -> String { model_name(p.file_name().and_then(|n| n.to_str()).unwrap_or("strata.gguf")) }
 
-/// A model file's name as the server shows it: without `.gguf` and without the `-00001-of-0000N` of a split model's
-/// first shard (issue #210).
+/// A model file's name as the server shows it: without `.gguf`/`.basalt`/`.strata` and without the `-00001-of-0000N`
+/// or `-01` of a split/multi-part model's first shard (issue #210).
 fn model_name(file: &str) -> String {
-    serve::shard(file).map_or(file.strip_suffix(".gguf").unwrap_or(file), |(stem, _)| stem).to_string()
+    if let Some((stem, _)) = serve::shard(file) {
+        return stem.to_string();
+    }
+    file.strip_suffix(".gguf")
+        .or_else(|| file.strip_suffix(".basalt"))
+        .or_else(|| file.strip_suffix(".strata"))
+        .unwrap_or(file)
+        .to_string()
 }
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
@@ -6844,8 +6862,8 @@ fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf
         Some((repo, tag)) => (repo, None, tag),
         None => match model.match_indices('/').nth(1) { Some((i, _)) => (&model[..i], Some(&model[i + 1..]), ""), None => (model, None, "") },
     };
-    anyhow::ensure!(hf::valid_repo(repo) && (file.is_some_and(|f| f.ends_with(".gguf")) || !tag.is_empty()),
-        "{model}: no such file ({}), and not a Hugging Face model (owner/repo/file.gguf or owner/repo:Q4_K_M)", p.display());
+    anyhow::ensure!(hf::valid_repo(repo) && (file.is_some_and(serve::is_model_ext) || !tag.is_empty()),
+        "{model}: no such file ({}), and not a Hugging Face model (owner/repo/file.gguf|.basalt|.strata or owner/repo:Q4_K_M)", p.display());
     let hub = serve::cached_models();
     let (prefix, owner) = (format!("hf/{repo}/"), repo.split('/').next().unwrap_or_default());
     let local = |f: &str| hub.iter().find(|m| m.0.strip_prefix(&prefix) == Some(f)).map(|m| m.1.clone())
