@@ -14,6 +14,7 @@ const A: usize = DT + H;
 const NORM: usize = A + H;
 
 pub(super) struct Resident {
+    part: usize,
     current: Buf,
     next: Buf,
     weights: Buf,
@@ -45,7 +46,7 @@ fn delta_scratch(n: usize) -> [usize; 6] {
 }
 
 impl Resident {
-    fn new(be: &dyn Backend, d: &Delta) -> Result<Self> {
+    fn new(part: usize, be: &dyn Backend, d: &Delta) -> Result<Self> {
         let current = be.alloc(4 * (STATE + HISTORY))?;
         let next = be.alloc(current.len())?;
         let weights = be.alloc(4 * (NORM + H * V))?;
@@ -57,6 +58,7 @@ impl Resident {
             be.put(values, &weights, offset)?;
         }
         Ok(Self {
+            part,
             current,
             next,
             weights,
@@ -69,7 +71,7 @@ impl Resident {
         Ok(())
     }
     fn forward(&mut self, dev: &dev::Dev, ms: [Mat; 7], x: &[f32]) -> Result<Vec<f32>> {
-        let part = &dev.parts[0];
+        let part = &dev.parts[self.part];
         let be = &*part.be;
         let n = x.len() / D;
         // The last projection runs after every input consumer. Reuse its
@@ -93,7 +95,7 @@ impl Resident {
         y_addr: u64,
         n: usize,
     ) -> Result<()> {
-        let (b, o) = dev::sections(&dev.parts[0], &delta_scratch(n)).context("Nano GPU scratch")?;
+        let (b, o) = dev::sections(&dev.parts[self.part], &delta_scratch(n)).context("Nano GPU scratch")?;
         self.project_chunk(dev, ms, x_addr, y_addr, n, &b, &o)?;
         std::mem::swap(&mut self.current, &mut self.next);
         Ok(())
@@ -109,7 +111,7 @@ impl Resident {
         b: &Buf,
         o: &[usize],
     ) -> Result<()> {
-        let be = &*dev.parts[0].be;
+        let be = &*dev.parts[self.part].be;
         let at = |i: usize| b.addr() + o[i] as u64;
         let weight = |i: usize| self.weights.addr() + 4 * i as u64;
         if n == 1 && be.name() == "cuda" && ms[..6].iter().all(|m| is_quant_gemv_ty(m.ty)) {
@@ -214,19 +216,118 @@ impl Delta<'_> {
         let ms = [
             qkv[0], qkv[1], qkv[2], self.gate, self.alpha, self.beta, out,
         ];
+        let card = dev
+            .resident_part(&ms[0])
+            .context("delta weights not on GPU")?;
         anyhow::ensure!(
-            ms.iter()
-                .all(|m| m.gpu.is_some() && dev.resident_on_first(m)),
-            "delta weights not on GPU 0"
+            ms.iter().all(|m| dev.resident_on(m, card)),
+            "delta weights split across GPUs"
         );
-        let be = &*dev.parts[0].be;
-        if self.resident.is_none() {
-            self.resident = Some(Resident::new(be, self)?);
+        let be = &*dev.parts[card].be;
+        if self.resident.as_ref().is_none_or(|r| r.part != card) {
+            self.resident = Some(Resident::new(card, be, self)?);
         }
         self.resident
             .as_mut()
             .unwrap()
             .forward_dev(dev, ms, x_addr, y_addr, n)
+    }
+
+    /// Batched decode across `deltas.len()` independent sequences: runs all 6 input projections
+    /// and the output projection ONCE across all `B` tokens, and steps each sequence's independent
+    /// GPU recurrent state asynchronously in between (zero extra weight reads).
+    pub(super) fn gpu_dev_batch(
+        deltas: &mut [&mut Delta<'_>],
+        dev: &dev::Dev,
+        qkv: [Mat; 3],
+        out: Mat,
+        x_addr: u64,
+        y_addr: u64,
+    ) -> Result<()> {
+        let n = deltas.len();
+        anyhow::ensure!(n > 0, "empty delta batch");
+        anyhow::ensure!(deltas.iter().all(|d| !d.disabled), "GPU delta disabled");
+        let ms = [
+            qkv[0],
+            qkv[1],
+            qkv[2],
+            deltas[0].gate,
+            deltas[0].alpha,
+            deltas[0].beta,
+            out,
+        ];
+        let card = dev
+            .resident_part(&ms[0])
+            .context("delta weights not on GPU")?;
+        anyhow::ensure!(
+            ms.iter().all(|m| dev.resident_on(m, card)),
+            "delta weights split across GPUs"
+        );
+        let part = &dev.parts[card];
+        let be = &*part.be;
+        let (b, o) = dev::sections(part, &delta_scratch(n)).context("Nano GPU batch scratch")?;
+        let at = |i: usize| b.addr() + o[i] as u64;
+        for (i, &m) in ms[..6].iter().enumerate() {
+            let (addr, stride) = match i {
+                0 => (at(0), C),
+                1 => (at(0) + (4 * H * K) as u64, C),
+                2 => (at(0) + (4 * 4 * H * K) as u64, C),
+                _ => (at(i - 1), m.rows),
+            };
+            dev::project(be, dev.tensor(m.gpu.unwrap()), n, x_addr, D, addr, stride)?;
+        }
+        for (t, d) in deltas.iter_mut().enumerate() {
+            if d.resident.as_ref().is_none_or(|r| r.part != card) {
+                d.resident = Some(Resident::new(card, be, d)?);
+            }
+            let r = d.resident.as_mut().unwrap();
+            let weight = |i: usize| r.weights.addr() + 4 * i as u64;
+            let qkv_t = at(0) + (4 * t * C) as u64;
+            let conv_t = at(1) + (4 * t * C) as u64;
+            let gate_t = at(2) + (4 * t * H * V) as u64;
+            let alpha_t = at(3) + (4 * t * H) as u64;
+            let beta_t = at(4) + (4 * t * 3 * H) as u64;
+            let out_t = at(5) + (4 * t * H * V) as u64;
+            let next_history = r.next.addr() + (4 * STATE) as u64;
+            if matches!(be.name(), "cuda" | "hip" | "vulkan") {
+                be.nemo_conv_next(
+                    qkv_t,
+                    r.current.addr() + (4 * STATE) as u64,
+                    next_history,
+                    weight(0),
+                    conv_t,
+                    1,
+                )?;
+            } else {
+                be.dtod(&r.current, 4 * STATE, &r.next, 4 * STATE, 4 * HISTORY)?;
+                be.conv_seq(qkv_t, next_history, weight(0), conv_t, C, 4, 1, 0, 0)?;
+                be.l2_norm(conv_t, K, 4 * H, C, 4 * H, 1e-6)?;
+            }
+            be.nemo_delta(
+                conv_t,
+                r.current.addr(),
+                r.next.addr(),
+                alpha_t,
+                beta_t,
+                weight(DT),
+                weight(A),
+                gate_t,
+                weight(NORM),
+                out_t,
+                1,
+            )?;
+            std::mem::swap(&mut r.current, &mut r.next);
+        }
+        dev::project(
+            be,
+            dev.tensor(ms[6].gpu.unwrap()),
+            n,
+            at(5),
+            H * V,
+            y_addr,
+            D,
+        )?;
+        Ok(())
     }
     pub(super) fn gpu(&mut self, qkv: [Mat; 3], out: Mat, x: &[f32]) -> Option<Vec<f32>> {
         if self.disabled {
@@ -239,14 +340,15 @@ impl Delta<'_> {
             return None;
         }
         let dev = dev::get()?.lock().unwrap();
-        let be = &*dev.parts[0].be;
+        let card = dev.resident_part(&ms[0])?;
+        let be = &*dev.parts[card].be;
         if !matches!(be.name(), "cuda" | "hip" | "vulkan")
-            || !ms.iter().all(|m| dev.resident_on_first(m))
+            || !ms.iter().all(|m| dev.resident_on(m, card))
         {
             return None;
         }
-        if self.resident.is_none() {
-            self.resident = Resident::new(be, self).ok();
+        if self.resident.as_ref().is_none_or(|r| r.part != card) {
+            self.resident = Resident::new(card, be, self).ok();
             if self.resident.is_none() {
                 self.disabled = true;
                 return None;
@@ -406,6 +508,7 @@ fn checkpoint_first_recurrent_layer() -> Result<()> {
 /// Only the causal prefix is contiguous. Mirror its K/V and index rows on
 /// the host for sparse selection and for continuing after a device fallback.
 pub(super) struct Prefix {
+    part: usize,
     k: Buf,
     v: Buf,
     len: usize,
@@ -462,7 +565,8 @@ impl Attention<'_> {
                 dst.copy_from_slice(&z[..4096]);
                 self.keys.rotate(dst, false);
             });
-        let mut y = turbo_cuda(&q, k, v, &ids, &counts)?;
+        let card = self.ik.gpu.map(dev::gpu_of).unwrap_or(0);
+        let mut y = turbo_cuda_on(card, &q, k, v, &ids, &counts)?;
         y.par_chunks_exact_mut(4096)
             .with_min_len(8)
             .for_each(|x| self.values.rotate(x, true));
@@ -490,17 +594,19 @@ impl Attention<'_> {
             return None;
         }
         let dev = dev::get()?.lock().unwrap();
-        let part = &dev.parts[0];
+        let card = dev.resident_part(&ms[0])?;
+        let part = &dev.parts[card];
         let be = &*part.be;
         if !matches!(be.name(), "cuda" | "hip" | "vulkan")
-            || !ms.iter().all(|m| dev.resident_on_first(m))
+            || !ms.iter().all(|m| dev.resident_on(m, card))
         {
             return None;
         }
-        if self.prefix.is_none() {
+        if self.prefix.as_ref().is_none_or(|p| p.part != card) {
             // The preview selects at most 2048 positions. Bound allocations even for a malformed header.
             let capacity = top.min(2048);
             self.prefix = Some(Prefix {
+                part: card,
                 k: be.alloc(2 * be.kv_words(capacity * 256, 256)).ok()?,
                 v: be.alloc(2 * be.kv_words_v(capacity * 256, 256)).ok()?,
                 len: 0,
@@ -581,17 +687,20 @@ impl Attention<'_> {
             "attention prefix ineligible"
         );
         let ms = [qkv[0], qkv[1], qkv[2], self.ik, out];
+        let card = dev
+            .resident_part(&ms[0])
+            .context("attention weights not on GPU")?;
         anyhow::ensure!(
-            ms.iter()
-                .all(|m| m.gpu.is_some() && dev.resident_on_first(m))
+            ms.iter().all(|m| dev.resident_on(m, card))
                 && self.prefix.as_ref().map_or(0, |p| p.len) == base,
             "attention weights or prefix mismatch"
         );
-        let part = &dev.parts[0];
+        let part = &dev.parts[card];
         let be = &*part.be;
-        if self.prefix.is_none() {
+        if self.prefix.as_ref().is_none_or(|p| p.part != card) {
             let capacity = top.min(2048);
             self.prefix = Some(Prefix {
+                part: card,
                 k: be.alloc(2 * be.kv_words(capacity * 256, 256))?,
                 v: be.alloc(2 * be.kv_words_v(capacity * 256, 256))?,
                 len: 0,
@@ -739,11 +848,11 @@ impl Ffn<'_> {
         let up = self.up.gpu?;
         let down = self.down.gpu?;
         let dev = dev::get()?.lock().unwrap();
-        let part = &dev.parts[0];
+        let card = dev.resident_part(&self.up)?;
+        let part = &dev.parts[card];
         let be = &*part.be;
         if !matches!(be.name(), "cuda" | "hip" | "vulkan")
-            || !dev.resident_on_first(&self.up)
-            || !dev.resident_on_first(&self.down)
+            || !dev.resident_on(&self.down, card)
         {
             return None;
         }
@@ -761,11 +870,14 @@ impl Ffn<'_> {
     pub(super) fn gpu_dev(&self, dev: &dev::Dev, x_addr: u64, y_addr: u64, n: usize) -> Result<()> {
         let up = self.up.gpu.context("ffn up not on GPU")?;
         let down = self.down.gpu.context("ffn down not on GPU")?;
+        let card = dev
+            .resident_part(&self.up)
+            .context("ffn up not resident on GPU")?;
         anyhow::ensure!(
-            dev.resident_on_first(&self.up) && dev.resident_on_first(&self.down),
-            "ffn not on GPU 0"
+            dev.resident_on(&self.down, card),
+            "ffn up/down split across GPUs"
         );
-        let part = &dev.parts[0];
+        let part = &dev.parts[card];
         let be = &*part.be;
         let width = self.up.rows;
         let (b, o) = dev::sections(part, &[4 * n * width]).context("ffn dev scratch")?;
@@ -796,13 +908,8 @@ struct LayerHc {
     moe_norm: Option<usize>,
 }
 
-/// Keeps the 3-stream hyper-connection state `s` and working activations resident on GPU 0 (CUDA)
-/// across all 40 layers, eliminating intermediate PCIe transfers and allowing async GPU `main_branch`
-/// execution while all 16 CPU cores run routed experts.
-pub(super) struct GpuPipe {
+struct PipePart {
     hc: Buf,
-    layers: Vec<LayerHc>,
-    head: HcReadOff,
     cap: usize,
     s: Buf,
     // Same stream, ordered lifetimes: (mixer input, router input) ->
@@ -811,12 +918,29 @@ pub(super) struct GpuPipe {
     x: Buf,
     y: Buf,
     io: Buf,
-    pub(super) kvi: Buf,
+    kvi: Buf,
     attn_q: Buf,
     exp_stage: Buf,
     exp_stage_slot: usize,
     exp_work: Buf,
     exp_meta: Buf,
+}
+
+impl PipePart {
+    fn hc_addr(&self, off: usize) -> u64 {
+        self.hc.addr() + (4 * off) as u64
+    }
+}
+
+/// Keeps the 3-stream hyper-connection state `s` and working activations resident on CUDA across
+/// all 40 layers (on one GPU or split across multiple GPUs by `layer_card`), eliminating
+/// intermediate PCIe transfers within each GPU and allowing async GPU `main_branch` execution
+/// while all CPU cores run routed experts.
+pub(super) struct GpuPipe {
+    layer_card: Vec<usize>,
+    layers: Vec<LayerHc>,
+    head: HcReadOff,
+    parts: Vec<Option<PipePart>>,
 }
 
 /// One expert assigned to the GPU for a prompt chunk.
@@ -828,14 +952,24 @@ pub(super) struct GpuExpertJob<'a> {
 }
 
 impl GpuPipe {
-    pub(super) fn try_new(layers: &[Layer], head: &Read) -> Option<Self> {
+    pub(super) fn try_new(layers: &[Layer], head: &Read, layer_card: &[usize]) -> Option<Self> {
         if std::env::var("STRATA_NEMO_GPU_PIPE").as_deref() == Ok("0") {
             return None;
         }
-        let dev = dev::get()?.lock().unwrap();
-        let part = dev.parts.first()?;
-        if part.be.name() != "cuda" {
+        if layer_card.len() != layers.len() || layers.is_empty() {
             return None;
+        }
+        let dev = dev::get()?.lock().unwrap();
+        let n_parts = dev.parts.len();
+        if n_parts == 0 || layer_card.iter().any(|&c| c >= n_parts) {
+            return None;
+        }
+        let mut active = vec![false; n_parts];
+        for &c in layer_card {
+            if dev.parts[c].be.name() != "cuda" {
+                return None;
+            }
+            active[c] = true;
         }
         let mut flat = Vec::new();
         fn push(flat: &mut Vec<f32>, v: &[f32]) -> usize {
@@ -878,53 +1012,89 @@ impl GpuPipe {
             });
         }
         let head_off = push_read(&mut flat, head);
-        let hc = part.be.alloc(4 * flat.len()).ok()?;
-        part.be.put(&flat, &hc, 0).ok()?;
         let empty = Buf::new(0, 0, ());
+        let mut parts = Vec::with_capacity(n_parts);
+        for (card, &used) in active.iter().enumerate() {
+            if !used {
+                parts.push(None);
+                continue;
+            }
+            let be = &*dev.parts[card].be;
+            let hc = be.alloc(4 * flat.len()).ok()?;
+            be.put(&flat, &hc, 0).ok()?;
+            parts.push(Some(PipePart {
+                hc,
+                cap: 0,
+                s: empty.clone(),
+                x: empty.clone(),
+                y: empty.clone(),
+                io: empty.clone(),
+                kvi: empty.clone(),
+                attn_q: empty.clone(),
+                exp_stage: empty.clone(),
+                exp_stage_slot: 0,
+                exp_work: empty.clone(),
+                exp_meta: empty.clone(),
+            }));
+        }
         Some(Self {
-            hc,
+            layer_card: layer_card.to_vec(),
             layers: lhc,
             head: head_off,
-            cap: 0,
-            s: empty.clone(),
-            x: empty.clone(),
-            y: empty.clone(),
-            io: empty.clone(),
-            kvi: empty.clone(),
-            attn_q: empty.clone(),
-            exp_stage: empty.clone(),
-            exp_stage_slot: 0,
-            exp_work: empty.clone(),
-            exp_meta: empty,
+            parts,
         })
     }
 
-    pub(super) fn layer_eligible(&self, dev: &dev::Dev, l: &Layer, n: usize, top: usize) -> bool {
-        let on0 = |m: &Mat| m.gpu.is_some() && dev.resident_on_first(m);
-        if !l.qkv.iter().all(on0) || !on0(&l.output) {
+    pub(super) fn card_of(&self, il: usize) -> usize {
+        self.layer_card[il]
+    }
+
+    pub(super) fn first_card(&self) -> usize {
+        self.layer_card.first().copied().unwrap_or(0)
+    }
+
+    pub(super) fn last_card(&self) -> usize {
+        self.layer_card.last().copied().unwrap_or(0)
+    }
+
+    pub(super) fn kvi_buf(&self, il: usize) -> &Buf {
+        &self.parts[self.layer_card[il]].as_ref().unwrap().kvi
+    }
+
+    pub(super) fn layer_eligible(
+        &self,
+        dev: &dev::Dev,
+        il: usize,
+        l: &Layer,
+        n: usize,
+        top: usize,
+    ) -> bool {
+        let card = self.layer_card[il];
+        let on_card = |m: &Mat| dev.resident_on(m, card);
+        if !l.qkv.iter().all(on_card) || !on_card(&l.output) {
             return false;
         }
         match &l.mixer {
             Mixer::Delta(d) => {
-                if d.disabled || !on0(&d.gate) || !on0(&d.alpha) || !on0(&d.beta) {
+                if d.disabled || !on_card(&d.gate) || !on_card(&d.alpha) || !on_card(&d.beta) {
                     return false;
                 }
             }
             Mixer::Attention(a) => {
                 let base = a.index.len() / K;
                 if (!a.staged(n, top) && a.prefix.as_ref().map_or(0, |p| p.len) != base)
-                    || !on0(&a.ik)
+                    || !on_card(&a.ik)
                 {
                     return false;
                 }
             }
         }
         if let Some(f) = &l.ffn {
-            if !on0(&f.up) || !on0(&f.down) {
+            if !on_card(&f.up) || !on_card(&f.down) {
                 return false;
             }
             if let Some(m) = &f.moe
-                && (!on0(&m.router) || !on0(&m.compress) || !on0(&m.expand))
+                && (!on_card(&m.router) || !on_card(&m.compress) || !on_card(&m.expand))
             {
                 return false;
             }
@@ -933,33 +1103,52 @@ impl GpuPipe {
     }
 
     pub(super) fn ensure(&mut self, dev: &dev::Dev, n: usize, n_expert: usize) -> Result<()> {
-        let part = &dev.parts[0];
-        let be = &*part.be;
-        // Pre-size part.scr to the largest per-layer temporary (Delta) so async launches never reallocate it.
         let max_scr = delta_scratch(n);
-        dev::sections(part, &max_scr).context("pre-size GPU scratch")?;
-        if n <= self.cap {
-            return Ok(());
+        for (card, slot) in self.parts.iter_mut().enumerate() {
+            let Some(pp) = slot.as_mut() else { continue };
+            let part = &dev.parts[card];
+            let be = &*part.be;
+            // Pre-size part.scr to the largest per-layer temporary (Delta) so async launches never reallocate it.
+            dev::sections(part, &max_scr).context("pre-size GPU scratch")?;
+            if n <= pp.cap {
+                continue;
+            }
+            pp.s = be.alloc(4 * n * D * 3)?;
+            pp.x = be.alloc(4 * n * D)?;
+            pp.y = be.alloc(4 * n * D)?;
+            pp.io = be.alloc(4 * n * (n_expert + LAT))?;
+            pp.kvi = be.alloc(4 * n * (512 + K))?;
+            if n >= 32 {
+                pp.attn_q = be.alloc(4 * n * 4096)?;
+            }
+            pp.cap = n;
         }
-        self.s = be.alloc(4 * n * D * 3)?;
-        self.x = be.alloc(4 * n * D)?;
-        self.y = be.alloc(4 * n * D)?;
-        self.io = be.alloc(4 * n * (n_expert + LAT))?;
-        self.kvi = be.alloc(4 * n * (512 + K))?;
-        if n >= 32 {
-            self.attn_q = be.alloc(4 * n * 4096)?;
-        }
-        self.cap = n;
         Ok(())
     }
 
-    fn hc_addr(&self, off: usize) -> u64 {
-        self.hc.addr() + (4 * off) as u64
+    pub(super) fn init_streams(&self, dev: &dev::Dev, emb_flat: &[f32], n: usize) -> Result<()> {
+        let card = self.first_card();
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
+        be.put(emb_flat, &pp.x, 0)?;
+        be.nemo_hc_init(pp.x.addr(), pp.s.addr(), n * D)
     }
 
-    pub(super) fn init_streams(&self, be: &dyn Backend, emb_flat: &[f32], n: usize) -> Result<()> {
-        be.put(emb_flat, &self.x, 0)?;
-        be.nemo_hc_init(self.x.addr(), self.s.addr(), n * D)
+    /// Copy the 3-stream hyper-connection state `s` across GPUs when consecutive layers live on different cards.
+    pub(super) fn transfer_streams(
+        &self,
+        dev: &dev::Dev,
+        from: usize,
+        to: usize,
+        n: usize,
+    ) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        let src = self.parts[from].as_ref().unwrap();
+        let dst = self.parts[to].as_ref().unwrap();
+        let host = dev.parts[from].be.get::<f32>(&src.s, 0, n * D * 3)?;
+        dev.parts[to].be.put(&host, &dst.s, 0)
     }
 
     pub(super) fn prep_moe_into(
@@ -973,26 +1162,28 @@ impl GpuPipe {
         logits_out: &mut Vec<f32>,
         latent_out: &mut Vec<f32>,
     ) -> Result<bool> {
-        let be = &*dev.parts[0].be;
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
         let hc = self.layers[il];
         let moe_r = hc.moe.unwrap();
         be.nemo_hc_pair(
-            self.s.addr(),
-            self.hc_addr(hc.attn.read.w),
-            self.hc_addr(hc.attn.read.norm),
-            self.x.addr(),
-            self.hc_addr(moe_r.w),
-            self.hc_addr(moe_r.norm),
-            self.y.addr(),
+            pp.s.addr(),
+            pp.hc_addr(hc.attn.read.w),
+            pp.hc_addr(hc.attn.read.norm),
+            pp.x.addr(),
+            pp.hc_addr(moe_r.w),
+            pp.hc_addr(moe_r.norm),
+            pp.y.addr(),
             n,
         )?;
-        let logits_addr = self.io.addr();
-        let latent_addr = self.io.addr() + (4 * n * n_expert) as u64;
+        let logits_addr = pp.io.addr();
+        let latent_addr = pp.io.addr() + (4 * n * n_expert) as u64;
         dev::project(
             be,
             dev.tensor(m.router.gpu.unwrap()),
             n,
-            self.y.addr(),
+            pp.y.addr(),
             D,
             logits_addr,
             n_expert,
@@ -1001,7 +1192,7 @@ impl GpuPipe {
             be,
             dev.tensor(m.compress.gpu.unwrap()),
             n,
-            self.y.addr(),
+            pp.y.addr(),
             D,
             latent_addr,
             LAT,
@@ -1010,32 +1201,32 @@ impl GpuPipe {
         let n_log = n * n_expert;
         let n_lat = n * LAT;
         if n >= 32
-            && let Some(read) = be.begin_prefill_read(&self.io, 0, total)?
+            && let Some(read) = be.begin_prefill_read(&pp.io, 0, total)?
         {
-            // Pinned D2H of `self.io` is now queued on a forked stream right after `compress`.
+            // Pinned D2H of `pp.io` is now queued on a forked stream right after `compress`.
             // Immediately queue Delta + shared FFN on the main stream so GPU never drains while
-            // `self.io` transfers to host!
+            // `pp.io` transfers to host!
             let ran_main = if let Some((d, qkv_weights, output, ffn)) = overlap_delta {
-                d.gpu_dev(dev, qkv_weights, output, self.x.addr(), self.y.addr(), n)?;
+                d.gpu_dev(dev, qkv_weights, output, pp.x.addr(), pp.y.addr(), n)?;
                 if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
                     be.nemo_hc_add_read(
-                        self.s.addr(),
-                        self.y.addr(),
-                        self.hc_addr(hc.attn.mix),
-                        self.hc_addr(hc.attn.write),
-                        self.hc_addr(fhc.read.w),
-                        self.hc_addr(fhc.read.norm),
-                        self.x.addr(),
+                        pp.s.addr(),
+                        pp.y.addr(),
+                        pp.hc_addr(hc.attn.mix),
+                        pp.hc_addr(hc.attn.write),
+                        pp.hc_addr(fhc.read.w),
+                        pp.hc_addr(fhc.read.norm),
+                        pp.x.addr(),
                         n,
                     )?;
-                    f.gpu_dev(dev, self.x.addr(), self.y.addr(), n)?;
+                    f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
                 } else {
                     be.nemo_hc_add(
-                        self.s.addr(),
-                        self.y.addr(),
+                        pp.s.addr(),
+                        pp.y.addr(),
                         0,
-                        self.hc_addr(hc.attn.mix),
-                        self.hc_addr(hc.attn.write),
+                        pp.hc_addr(hc.attn.mix),
+                        pp.hc_addr(hc.attn.write),
                         n * D,
                     )?;
                 }
@@ -1050,7 +1241,7 @@ impl GpuPipe {
             latent_out.copy_from_slice(&rows[n_log..total]);
             return Ok(ran_main);
         }
-        let both = be.get::<f32>(&self.io, 0, total)?;
+        let both = be.get::<f32>(&pp.io, 0, total)?;
         logits_out.resize(n_log, 0.0);
         latent_out.resize(n_lat, 0.0);
         logits_out.copy_from_slice(&both[..n_log]);
@@ -1072,16 +1263,18 @@ impl GpuPipe {
         top: usize,
         apply_ffn_res: bool,
     ) -> Result<bool> {
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
         let guard = dev_mtx.lock().unwrap();
-        let be = &*guard.parts[0].be;
+        let be = &*guard.parts[card].be;
         let hc = self.layers[il];
         // prep_moe already produced the mixer input for routed layers.
         if hc.moe.is_none() {
             be.nemo_hc_read(
-                self.s.addr(),
-                self.hc_addr(hc.attn.read.w),
-                self.hc_addr(hc.attn.read.norm),
-                self.x.addr(),
+                pp.s.addr(),
+                pp.hc_addr(hc.attn.read.w),
+                pp.hc_addr(hc.attn.read.norm),
+                pp.x.addr(),
                 n,
                 D,
             )?;
@@ -1095,36 +1288,35 @@ impl GpuPipe {
             };
             a.prefix = None;
             let need_sparse = a.index.len() / K + n > top;
-            let fuse_proj =
-                need_sparse && a.proj.gpu.is_some() && guard.resident_on_first(&a.proj);
+            let fuse_proj = need_sparse && guard.resident_on(&a.proj, card);
             // GPU-resident Turbo4 path (n >= 32, CUDA): keep Q and attention output on GPU,
             // rotating both in place with `tq_wht_128` — eliminates 64–128 MiB of Q/Y PCIe
             // round-trips and CPU FWHT work per attention layer!
             if n >= 32
                 && be.name() == "cuda"
-                && self.attn_q.len() >= 4 * n * 4096
+                && pp.attn_q.len() >= 4 * n * 4096
                 && matches!((&a.keys, &a.values), (kv::Cache::Turbo(_), kv::Cache::Turbo(_)))
             {
                 dev::project(
                     be,
                     guard.tensor(qkv_weights[0].gpu.unwrap()),
                     n,
-                    self.x.addr(),
+                    pp.x.addr(),
                     D,
-                    self.attn_q.addr(),
+                    pp.attn_q.addr(),
                     4096,
                 )?;
-                be.tq_wht_128(self.attn_q.addr(), n * 32, false)?;
+                be.tq_wht_128(pp.attn_q.addr(), n * 32, false)?;
                 let words = n * (512 + K + if fuse_proj { 4 } else { 0 });
                 let (scratch, _) =
-                    dev::sections(&guard.parts[0], &[4 * words]).context("staged Turbo4 KV")?;
+                    dev::sections(&guard.parts[card], &[4 * words]).context("staged Turbo4 KV")?;
                 let mut off = 0;
                 for m in [qkv_weights[1], qkv_weights[2], a.ik] {
                     dev::project(
                         be,
                         guard.tensor(m.gpu.unwrap()),
                         n,
-                        self.x.addr(),
+                        pp.x.addr(),
                         D,
                         scratch.addr() + (4 * off) as u64,
                         m.rows,
@@ -1136,7 +1328,7 @@ impl GpuPipe {
                         be,
                         guard.tensor(a.proj.gpu.unwrap()),
                         n,
-                        self.x.addr(),
+                        pp.x.addr(),
                         D,
                         scratch.addr() + (4 * off) as u64,
                         a.proj.rows,
@@ -1152,7 +1344,7 @@ impl GpuPipe {
                 };
                 let idx = parts.split_off(n * 512);
                 let x = if need_sparse {
-                    be.get::<f32>(&self.x, 0, n * D)?
+                    be.get::<f32>(&pp.x, 0, n * D)?
                 } else {
                     Vec::new()
                 };
@@ -1165,7 +1357,7 @@ impl GpuPipe {
                     unreachable!()
                 };
                 let guard = dev_mtx.lock().unwrap();
-                let part = &guard.parts[0];
+                let part = &guard.parts[card];
                 let be = &*part.be;
                 let (b, offsets) = dev::sections(
                     part,
@@ -1184,7 +1376,7 @@ impl GpuPipe {
                 be.put(&counts, &b, offsets[3] / 4)?;
                 let at = |i: usize| b.addr() + offsets[i] as u64;
                 be.nemo_attn_turbo4(
-                    self.attn_q.addr(),
+                    pp.attn_q.addr(),
                     at(0),
                     at(1),
                     at(2),
@@ -1200,7 +1392,7 @@ impl GpuPipe {
                     n,
                     at(4),
                     4096,
-                    self.y.addr(),
+                    pp.y.addr(),
                     D,
                 )?;
                 guard
@@ -1213,7 +1405,7 @@ impl GpuPipe {
             } else {
                 0
             };
-            let (scratch, so) = dev::sections(&guard.parts[0], &[4 * words, xq_bytes])
+            let (scratch, so) = dev::sections(&guard.parts[card], &[4 * words, xq_bytes])
                 .context("staged QKV")?;
             if n == 1
                 && be.name() == "cuda"
@@ -1221,11 +1413,11 @@ impl GpuPipe {
                 && is_quant_gemv_ty(a.ik.ty)
             {
                 let xq = scratch.addr() + so[1] as u64;
-                be.quant_xq(self.x.addr(), D, D, 1, xq)?;
+                be.quant_xq(pp.x.addr(), D, D, 1, xq)?;
                 be.gemvq2(
                     guard.tensor(qkv_weights[0].gpu.unwrap()),
                     guard.tensor(qkv_weights[1].gpu.unwrap()),
-                    self.x.addr(),
+                    pp.x.addr(),
                     D,
                     xq,
                     scratch.addr(),
@@ -1235,7 +1427,7 @@ impl GpuPipe {
                 be.gemvq2(
                     guard.tensor(qkv_weights[2].gpu.unwrap()),
                     guard.tensor(a.ik.gpu.unwrap()),
-                    self.x.addr(),
+                    pp.x.addr(),
                     D,
                     xq,
                     scratch.addr() + (4 * 4352) as u64,
@@ -1246,9 +1438,9 @@ impl GpuPipe {
                     let pt = guard.tensor(a.proj.gpu.unwrap());
                     let pdst = scratch.addr() + (4 * (4608 + K)) as u64;
                     if is_quant_gemv_ty(a.proj.ty) {
-                        be.gemvq(pt, self.x.addr(), D, xq, pdst, 4, 1)?;
+                        be.gemvq(pt, pp.x.addr(), D, xq, pdst, 4, 1)?;
                     } else {
-                        be.gemv(pt, self.x.addr(), pdst)?;
+                        be.gemv(pt, pp.x.addr(), pdst)?;
                     }
                 }
             } else {
@@ -1258,7 +1450,7 @@ impl GpuPipe {
                         be,
                         guard.tensor(m.gpu.unwrap()),
                         n,
-                        self.x.addr(),
+                        pp.x.addr(),
                         D,
                         scratch.addr() + (4 * off) as u64,
                         m.rows,
@@ -1270,7 +1462,7 @@ impl GpuPipe {
                         be,
                         guard.tensor(a.proj.gpu.unwrap()),
                         n,
-                        self.x.addr(),
+                        pp.x.addr(),
                         D,
                         scratch.addr() + (4 * off) as u64,
                         a.proj.rows,
@@ -1288,7 +1480,7 @@ impl GpuPipe {
             let idx = parts.split_off(n * 4608);
             // Only sparse rows consume the original input for query normalization.
             let x = if need_sparse {
-                be.get::<f32>(&self.x, 0, n * D)?
+                be.get::<f32>(&pp.x, 0, n * D)?
             } else {
                 Vec::new()
             };
@@ -1313,7 +1505,7 @@ impl GpuPipe {
             };
             let attn = a.run_projected(qkv, &x, top, idx, proj_w);
             let guard = dev_mtx.lock().unwrap();
-            let part = &guard.parts[0];
+            let part = &guard.parts[card];
             let (scratch, _) =
                 dev::sections(part, &[4 * attn.len()]).context("attention output")?;
             part.be.put(&attn, &scratch, 0)?;
@@ -1323,7 +1515,7 @@ impl GpuPipe {
                 n,
                 scratch.addr(),
                 4096,
-                self.y.addr(),
+                pp.y.addr(),
                 D,
             )?;
             guard
@@ -1332,10 +1524,10 @@ impl GpuPipe {
             guard
         };
         let dev = &*guard;
-        let be = &*dev.parts[0].be;
+        let be = &*dev.parts[card].be;
         let is_attn = match mixer {
             Mixer::Delta(d) => {
-                d.gpu_dev(dev, qkv_weights, output, self.x.addr(), self.y.addr(), n)?;
+                d.gpu_dev(dev, qkv_weights, output, pp.x.addr(), pp.y.addr(), n)?;
                 false
             }
             Mixer::Attention(_) if staged => false,
@@ -1344,9 +1536,9 @@ impl GpuPipe {
                     dev,
                     qkv_weights,
                     output,
-                    self.x.addr(),
-                    self.y.addr(),
-                    self.kvi.addr(),
+                    pp.x.addr(),
+                    pp.y.addr(),
+                    pp.kvi.addr(),
                     n,
                     top,
                 )?;
@@ -1355,42 +1547,44 @@ impl GpuPipe {
         };
         if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
             be.nemo_hc_add_read(
-                self.s.addr(),
-                self.y.addr(),
-                self.hc_addr(hc.attn.mix),
-                self.hc_addr(hc.attn.write),
-                self.hc_addr(fhc.read.w),
-                self.hc_addr(fhc.read.norm),
-                self.x.addr(),
+                pp.s.addr(),
+                pp.y.addr(),
+                pp.hc_addr(hc.attn.mix),
+                pp.hc_addr(hc.attn.write),
+                pp.hc_addr(fhc.read.w),
+                pp.hc_addr(fhc.read.norm),
+                pp.x.addr(),
                 n,
             )?;
-            f.gpu_dev(dev, self.x.addr(), self.y.addr(), n)?;
+            f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
             if apply_ffn_res {
                 be.nemo_hc_add(
-                    self.s.addr(),
-                    self.y.addr(),
+                    pp.s.addr(),
+                    pp.y.addr(),
                     0,
-                    self.hc_addr(fhc.mix),
-                    self.hc_addr(fhc.write),
+                    pp.hc_addr(fhc.mix),
+                    pp.hc_addr(fhc.write),
                     n * D,
                 )?;
             }
         } else {
             be.nemo_hc_add(
-                self.s.addr(),
-                self.y.addr(),
+                pp.s.addr(),
+                pp.y.addr(),
                 0,
-                self.hc_addr(hc.attn.mix),
-                self.hc_addr(hc.attn.write),
+                pp.hc_addr(hc.attn.mix),
+                pp.hc_addr(hc.attn.write),
                 n * D,
             )?;
         }
         Ok(is_attn)
     }
 
-    pub(super) fn finish_attn_kvi(&self, be: &dyn Backend, l: &mut Layer, n: usize) -> Result<()> {
+    pub(super) fn finish_attn_kvi(&self, dev: &dev::Dev, il: usize, l: &mut Layer, n: usize) -> Result<()> {
         if let Mixer::Attention(a) = &mut l.mixer {
-            a.finish_kvi(be, &self.kvi, n)?;
+            let card = self.layer_card[il];
+            let pp = self.parts[card].as_ref().unwrap();
+            a.finish_kvi(&*dev.parts[card].be, &pp.kvi, n)?;
         }
         Ok(())
     }
@@ -1404,18 +1598,20 @@ impl GpuPipe {
         n: usize,
         gpu_combine_norm: Option<bool>,
     ) -> Result<()> {
-        let be = &*dev.parts[0].be;
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
         let hc = self.layers[il];
         let fhc = hc.ffn.unwrap();
-        be.put(routed_latent, &self.io, 0)?;
+        be.put(routed_latent, &pp.io, 0)?;
         if let Some(has_gpu_y) = gpu_combine_norm {
-            let norm_addr = self.hc_addr(hc.moe_norm.unwrap());
-            let res = if has_gpu_y { self.exp_work.addr() } else { 0 };
+            let norm_addr = pp.hc_addr(hc.moe_norm.unwrap());
+            let res = if has_gpu_y { pp.exp_work.addr() } else { 0 };
             be.rms_norm_q(
-                self.io.addr(),
+                pp.io.addr(),
                 LAT,
                 norm_addr,
-                self.io.addr(),
+                pp.io.addr(),
                 LAT,
                 LAT,
                 n,
@@ -1428,43 +1624,243 @@ impl GpuPipe {
             be,
             dev.tensor(m.expand.gpu.unwrap()),
             n,
-            self.io.addr(),
+            pp.io.addr(),
             LAT,
-            self.x.addr(),
+            pp.x.addr(),
             D,
         )?;
         be.nemo_hc_add(
-            self.s.addr(),
-            self.y.addr(),
-            self.x.addr(),
-            self.hc_addr(fhc.mix),
-            self.hc_addr(fhc.write),
+            pp.s.addr(),
+            pp.y.addr(),
+            pp.x.addr(),
+            pp.hc_addr(fhc.mix),
+            pp.hc_addr(fhc.write),
             n * D,
         )
     }
 
     pub(super) fn finish_last(&self, dev: &dev::Dev, n: usize) -> Result<Vec<f32>> {
-        let be = &*dev.parts[0].be;
-        let last_s = self.s.addr() + (4 * (n - 1) * D * 3) as u64;
+        let card = self.last_card();
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
+        let last_s = pp.s.addr() + (4 * (n - 1) * D * 3) as u64;
         be.nemo_hc_read(
             last_s,
-            self.hc_addr(self.head.w),
-            self.hc_addr(self.head.norm),
-            self.x.addr(),
+            pp.hc_addr(self.head.w),
+            pp.hc_addr(self.head.norm),
+            pp.x.addr(),
             1,
             D,
         )?;
-        be.get::<f32>(&self.x, 0, D)
+        be.get::<f32>(&pp.x, 0, D)
     }
 
-    /// Queue a subset of routed experts for a prompt chunk on GPU 0, reading `latent` already
-    /// present in `self.io` (zero activation H2D!) and leaving the per-token weighted sum
-    /// `[n * LAT]` in `self.exp_work` (zero D2H and zero stream sync — `finish_moe` fuses the
+    /// Read all `n` normalized head hidden vectors `[n * D]` from `pp.s` (for batched decode).
+    pub(super) fn finish_all(&self, dev: &dev::Dev, n: usize) -> Result<Vec<f32>> {
+        let card = self.last_card();
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
+        be.nemo_hc_read(
+            pp.s.addr(),
+            pp.hc_addr(self.head.w),
+            pp.hc_addr(self.head.norm),
+            pp.x.addr(),
+            n,
+            D,
+        )?;
+        be.get::<f32>(&pp.x, 0, n * D)
+    }
+
+    /// Batched `enqueue_main` for `B = mixers.len()` independent decode sequences sharing weights
+    /// on layer `il`: batches all QKV/indexer/output/shared-FFN projections ONCE across all `B`
+    /// tokens, stepping each sequence's Delta recurrence on GPU or Attention KV lookup in parallel
+    /// across CPU cores.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_main_batch(
+        &self,
+        dev_mtx: &std::sync::Mutex<dev::Dev>,
+        il: usize,
+        mixers: &mut [&mut Mixer<'_>],
+        qkv_weights: [Mat; 3],
+        output: Mat,
+        ffn: Option<&Ffn>,
+        top: usize,
+        apply_ffn_res: bool,
+    ) -> Result<()> {
+        let n = mixers.len();
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        let hc = self.layers[il];
+        let guard = dev_mtx.lock().unwrap();
+        let be = &*guard.parts[card].be;
+        if hc.moe.is_none() {
+            be.nemo_hc_read(
+                pp.s.addr(),
+                pp.hc_addr(hc.attn.read.w),
+                pp.hc_addr(hc.attn.read.norm),
+                pp.x.addr(),
+                n,
+                D,
+            )?;
+        }
+        let guard = if matches!(mixers[0], Mixer::Delta(_)) {
+            let mut deltas: Vec<&mut Delta<'_>> = mixers
+                .iter_mut()
+                .map(|m| match m {
+                    Mixer::Delta(d) => d,
+                    Mixer::Attention(_) => unreachable!(),
+                })
+                .collect();
+            Delta::gpu_dev_batch(&mut deltas, &guard, qkv_weights, output, pp.x.addr(), pp.y.addr())?;
+            guard
+        } else {
+            let mut attns: Vec<&mut Attention<'_>> = mixers
+                .iter_mut()
+                .map(|m| match m {
+                    Mixer::Attention(a) => a,
+                    Mixer::Delta(_) => unreachable!(),
+                })
+                .collect();
+            for a in &mut attns {
+                a.prefix = None;
+            }
+            let need_sparse = attns.iter().any(|a| a.index.len() / K + 1 > top);
+            let ik = attns[0].ik;
+            let proj = attns[0].proj;
+            let fuse_proj = need_sparse && guard.resident_on(&proj, card);
+            let words = n * (4608 + K + if fuse_proj { 4 } else { 0 });
+            let (scratch, _) =
+                dev::sections(&guard.parts[card], &[4 * words]).context("batch staged QKV")?;
+            let mut off = 0;
+            for m in qkv_weights.into_iter().chain([ik]) {
+                dev::project(
+                    be,
+                    guard.tensor(m.gpu.unwrap()),
+                    n,
+                    pp.x.addr(),
+                    D,
+                    scratch.addr() + (4 * off) as u64,
+                    m.rows,
+                )?;
+                off += n * m.rows;
+            }
+            if fuse_proj {
+                dev::project(
+                    be,
+                    guard.tensor(proj.gpu.unwrap()),
+                    n,
+                    pp.x.addr(),
+                    D,
+                    scratch.addr() + (4 * off) as u64,
+                    proj.rows,
+                )?;
+                off += n * proj.rows;
+            }
+            debug_assert_eq!(off, words);
+            let mut parts = be.get::<f32>(&scratch, 0, words)?;
+            let proj_w = if fuse_proj {
+                Some(parts.split_off(n * (4608 + K)))
+            } else {
+                None
+            };
+            let idx = parts.split_off(n * 4608);
+            let x_all = if need_sparse {
+                be.get::<f32>(&pp.x, 0, n * D)?
+            } else {
+                Vec::new()
+            };
+            drop(scratch);
+            drop(guard);
+
+            // Unpack per-sequence QKV rows and run all B independent KV lookups in parallel!
+            let per_seq: Vec<Vec<f32>> = attns
+                .into_par_iter()
+                .enumerate()
+                .map(|(t, a)| {
+                    let mut qkv_t = Vec::with_capacity(4608);
+                    let mut offset = 0;
+                    for m in qkv_weights {
+                        let start = n * offset + t * m.rows;
+                        qkv_t.extend_from_slice(&parts[start..start + m.rows]);
+                        offset += m.rows;
+                    }
+                    let idx_t = idx[t * K..(t + 1) * K].to_vec();
+                    let x_t = if need_sparse {
+                        &x_all[t * D..(t + 1) * D]
+                    } else {
+                        &[]
+                    };
+                    let proj_t = proj_w.as_ref().map(|p| p[t * 4..(t + 1) * 4].to_vec());
+                    a.run_projected(qkv_t, x_t, top, idx_t, proj_t)
+                })
+                .collect();
+            let mut attn_flat = Vec::with_capacity(n * 4096);
+            for row in per_seq {
+                attn_flat.extend_from_slice(&row);
+            }
+            let guard = dev_mtx.lock().unwrap();
+            let part = &guard.parts[card];
+            let (scratch, _) =
+                dev::sections(part, &[4 * attn_flat.len()]).context("batch attn output")?;
+            part.be.put(&attn_flat, &scratch, 0)?;
+            dev::project(
+                &*part.be,
+                guard.tensor(output.gpu.unwrap()),
+                n,
+                scratch.addr(),
+                4096,
+                pp.y.addr(),
+                D,
+            )?;
+            guard
+        };
+        let dev = &*guard;
+        let be = &*dev.parts[card].be;
+        if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
+            be.nemo_hc_add_read(
+                pp.s.addr(),
+                pp.y.addr(),
+                pp.hc_addr(hc.attn.mix),
+                pp.hc_addr(hc.attn.write),
+                pp.hc_addr(fhc.read.w),
+                pp.hc_addr(fhc.read.norm),
+                pp.x.addr(),
+                n,
+            )?;
+            f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
+            if apply_ffn_res {
+                be.nemo_hc_add(
+                    pp.s.addr(),
+                    pp.y.addr(),
+                    0,
+                    pp.hc_addr(fhc.mix),
+                    pp.hc_addr(fhc.write),
+                    n * D,
+                )?;
+            }
+        } else {
+            be.nemo_hc_add(
+                pp.s.addr(),
+                pp.y.addr(),
+                0,
+                pp.hc_addr(hc.attn.mix),
+                pp.hc_addr(hc.attn.write),
+                n * D,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Queue a subset of routed experts for a prompt chunk on layer `il`'s GPU, reading `latent`
+    /// already present in `pp.io` (zero activation H2D!) and leaving the per-token weighted sum
+    /// `[n * LAT]` in `pp.exp_work` (zero D2H and zero stream sync — `finish_moe` fuses the
     /// addition with CPU experts and `rms_norm` directly on GPU).
-    /// Returns `true` if `self.exp_work` contains GPU expert outputs.
+    /// Returns `true` if `pp.exp_work` contains GPU expert outputs.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_experts_chunk_async(
         &mut self,
         dev: &dev::Dev,
+        il: usize,
         up_ty: crate::quant::GgmlType,
         down_ty: crate::quant::GgmlType,
         jobs: &[GpuExpertJob<'_>],
@@ -1476,8 +1872,10 @@ impl GpuPipe {
         if jobs.is_empty() {
             return Ok(false);
         }
-        let be = &*dev.parts[0].be;
-        let latent_addr = self.io.addr() + (4 * n * n_expert) as u64;
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_mut().unwrap();
+        let be = &*dev.parts[card].be;
+        let latent_addr = pp.io.addr() + (4 * n * n_expert) as u64;
         let np: usize = jobs.iter().map(|j| j.pairs.len()).sum();
 
         // Order resident experts first, then streamed experts packed into 3 staging slots.
@@ -1495,12 +1893,12 @@ impl GpuPipe {
         if has_streamed {
             // 3 slots of 16 MiB (each holds 4 MXFP4 or 6-7 IQ2/IQ3 experts) -> 48 MiB total.
             const SLOT_BYTES: usize = 16 << 20;
-            if self.exp_stage.len() < 3 * SLOT_BYTES {
-                self.exp_stage = be.alloc(3 * SLOT_BYTES)?;
-                self.exp_stage_slot = SLOT_BYTES;
+            if pp.exp_stage.len() < 3 * SLOT_BYTES {
+                pp.exp_stage = be.alloc(3 * SLOT_BYTES)?;
+                pp.exp_stage_slot = SLOT_BYTES;
             }
-            let slot = self.exp_stage_slot;
-            let sb = self.exp_stage.addr();
+            let slot = pp.exp_stage_slot;
+            let sb = pp.exp_stage.addr();
             let mut fill = slot;
             for (o, &i) in order.iter().enumerate() {
                 if let Some((ug, dg)) = jobs[i].resident {
@@ -1585,22 +1983,22 @@ impl GpuPipe {
         // Upload metadata into reusable `exp_meta` (u32 words: tiles, xrow, wts, inv).
         let ints = 2 * tiles.len();
         let meta_words = ints + np + 2 * n * k;
-        if self.exp_meta.len() < 4 * meta_words {
-            self.exp_meta = be.alloc(4 * meta_words.next_multiple_of(1024))?;
+        if pp.exp_meta.len() < 4 * meta_words {
+            pp.exp_meta = be.alloc(4 * meta_words.next_multiple_of(1024))?;
         }
-        be.put(&tiles, &self.exp_meta, 0)?;
-        be.put(&xrow, &self.exp_meta, ints)?;
-        be.put(&wts, &self.exp_meta, ints + np)?;
-        be.put(&inv, &self.exp_meta, ints + np + n * k)?;
+        be.put(&tiles, &pp.exp_meta, 0)?;
+        be.put(&xrow, &pp.exp_meta, ints)?;
+        be.put(&wts, &pp.exp_meta, ints + np)?;
+        be.put(&inv, &pp.exp_meta, ints + np + n * k)?;
 
         // Workspace: [sum (n*LAT) | act (max_act*FF) | down (np*LAT)].
         let work_floats = n * LAT + max_act * FF + np * LAT;
-        if self.exp_work.len() < 4 * work_floats {
-            self.exp_work = be.alloc(4 * work_floats.next_multiple_of(1024))?;
+        if pp.exp_work.len() < 4 * work_floats {
+            pp.exp_work = be.alloc(4 * work_floats.next_multiple_of(1024))?;
         }
-        be.memset(&Buf::new(self.exp_work.addr(), 4 * n * LAT, ()))?;
-        let ia = |w: usize| self.exp_meta.addr() + (4 * w) as u64;
-        let ya = |f: usize| self.exp_work.addr() + (4 * f) as u64;
+        be.memset(&Buf::new(pp.exp_work.addr(), 4 * n * LAT, ()))?;
+        let ia = |w: usize| pp.exp_meta.addr() + (4 * w) as u64;
+        let ya = |f: usize| pp.exp_work.addr() + (4 * f) as u64;
         let act_off = n * LAT;
         let down_off = n * LAT + max_act * FF;
 
@@ -1649,7 +2047,7 @@ impl GpuPipe {
             run_range(0, jobs.len())?;
         } else {
             let ng = groups.len();
-            let sb = &self.exp_stage;
+            let sb = &pp.exp_stage;
             for st in 0..ng + 2 {
                 be.beside(&mut || {
                     if st == 1 {
@@ -1670,7 +2068,7 @@ impl GpuPipe {
         }
 
         be.moe_combine_seq(
-            self.exp_work.addr(),
+            pp.exp_work.addr(),
             ya(down_off),
             ia(ints + np),
             ia(ints + np + n * k),
@@ -1683,27 +2081,30 @@ impl GpuPipe {
         Ok(true)
     }
 
-    /// Queue resident routed experts for a single decode token (`n == 1`) asynchronously on GPU 0,
-    /// reading `latent` already in `self.io` (zero weight copy, zero activation H2D!).
+    /// Queue resident routed experts for a single decode token (`n == 1`) asynchronously on layer `il`'s GPU,
+    /// reading `latent` already in `pp.io` (zero weight copy, zero activation H2D!).
     pub(super) fn launch_experts_decode(
         &mut self,
         dev: &dev::Dev,
+        il: usize,
         resident: &[(u32, u32)],
         n_expert: usize,
     ) -> Result<()> {
         if resident.is_empty() {
             return Ok(());
         }
-        let be = &*dev.parts[0].be;
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_mut().unwrap();
+        let be = &*dev.parts[card].be;
         let k = resident.len();
-        let latent_addr = self.io.addr() + (4 * n_expert) as u64;
+        let latent_addr = pp.io.addr() + (4 * n_expert) as u64;
         // Reserve space for: act (k*FF floats) + down (k*LAT floats) + quantized latent xq (LAT + LAT/8 floats).
         let xq_words = (LAT + (LAT / 32) * 4).div_ceil(4);
         let need = k * (FF + LAT) + xq_words;
-        if self.exp_work.len() < 4 * need {
-            self.exp_work = be.alloc(4 * need.next_multiple_of(1024))?;
+        if pp.exp_work.len() < 4 * need {
+            pp.exp_work = be.alloc(4 * need.next_multiple_of(1024))?;
         }
-        let act = self.exp_work.addr();
+        let act = pp.exp_work.addr();
         let down = act + (4 * k * FF) as u64;
         let xq = down + (4 * k * LAT) as u64;
         // Quantize the shared `latent` vector once and pair resident up-projections via `gemvq2`.
@@ -1744,23 +2145,26 @@ impl GpuPipe {
         Ok(())
     }
 
-    pub(super) fn read_experts_decode(&self, dev: &dev::Dev, k: usize) -> Result<Vec<f32>> {
+    pub(super) fn read_experts_decode(&self, dev: &dev::Dev, il: usize, k: usize) -> Result<Vec<f32>> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        dev.parts[0].be.get::<f32>(&self.exp_work, k * FF, k * LAT)
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        dev.parts[card].be.get::<f32>(&pp.exp_work, k * FF, k * LAT)
     }
 
-    /// Run resident routed experts for a single decode token (`n == 1`) directly on GPU 0,
-    /// reading `latent` already in `self.io` (zero weight copy, zero activation H2D!).
+    /// Run resident routed experts for a single decode token (`n == 1`) directly on layer `il`'s GPU,
+    /// reading `latent` already in `pp.io` (zero weight copy, zero activation H2D!).
     pub(super) fn run_experts_decode(
         &mut self,
         dev: &dev::Dev,
+        il: usize,
         resident: &[(u32, u32)],
         n_expert: usize,
     ) -> Result<Vec<f32>> {
-        self.launch_experts_decode(dev, resident, n_expert)?;
-        self.read_experts_decode(dev, resident.len())
+        self.launch_experts_decode(dev, il, resident, n_expert)?;
+        self.read_experts_decode(dev, il, resident.len())
     }
 }
 
@@ -1845,6 +2249,7 @@ fn checkpoint_ffn_matches_host_activation() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn turbo_cuda(
     q: &[f32],
     k: &[[u8; 68]],
@@ -1852,9 +2257,23 @@ fn turbo_cuda(
     ids: &[u32],
     counts: &[i32],
 ) -> Option<Vec<f32>> {
+    turbo_cuda_on(0, q, k, v, ids, counts)
+}
+
+fn turbo_cuda_on(
+    card: usize,
+    q: &[f32],
+    k: &[[u8; 68]],
+    v: &[[u8; 68]],
+    ids: &[u32],
+    counts: &[i32],
+) -> Option<Vec<f32>> {
     let dev = dev::get()?.lock().unwrap();
-    let part = &dev.parts[0];
+    let part = dev.parts.get(card).or_else(|| dev.parts.first())?;
     let be = &*part.be;
+    if be.name() != "cuda" {
+        return None;
+    }
     let nt = counts.len();
     let (b, offsets) = dev::sections(
         part,

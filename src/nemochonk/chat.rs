@@ -507,136 +507,843 @@ fn followup_budget(q: &crate::serve::ChatRequest, server: usize, cap: usize, n: 
     cap.min((n.saturating_sub(2) / 2).max(1))
 }
 
-/// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
-/// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images encode through a Pixtral
-/// `--mmproj` on GPU or CPU. The recurrent state and the K/V cannot be cut back, so the cache is reused only when the
-/// new prompt (and any image sources) starts with every token fed so far, else the model starts over.
+/// A cached sequence slot for `--parallel` serving: its model state, owner, cached image hashes,
+/// and last-used logical timestamp.
+struct Seq<'a> {
+    model: NemoModel<'a>,
+    owner: Option<u64>,
+    cached_imgs: Vec<u64>,
+    used: u64,
+}
+
+/// Pick the best idle sequence slot (`None` while taken) for `owner`: prefer the same owner with
+/// the largest reusable prompt prefix, else fall back to the least recently used idle slot so
+/// other conversations keep their warm caches.
+fn pick(idle: &[Option<(Option<u64>, usize, u64)>], owner: u64) -> Option<usize> {
+    idle.iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|(o, reuse, used)| (i, if o == Some(owner) { reuse } else { 0 }, used)))
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)))
+        .map(|(i, ..)| i)
+}
+
+/// Single-sequence entry point for `rustingstrata serve` (delegates to `workers` with `count = 1`).
 #[allow(clippy::too_many_arguments)]
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<PathBuf>, stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(
+    g: &'a Gguf,
+    tok: &'a Tokenizer,
+    name: &'a str,
+    smp: Sampler,
+    seed: Option<u64>,
+    budget: usize,
+    think_default: bool,
+    mmproj: Option<PathBuf>,
+    stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>,
+) -> Result<crate::serve::Own<'a>> {
+    Ok(workers(g, tok, name, smp, seed, budget, think_default, mmproj, 1, stats)?.pop().unwrap())
+}
+
+pub type Worker<'a> = crate::deepseek::chat::Worker<'a>;
+
+/// Event emitted from the continuous-batching engine to a request's HTTP/SSE worker thread.
+enum BatchEvent {
+    PrefillDone { cached: usize, prefill_s: f64 },
+    Pieces { pieces: Vec<(Part, String)> },
+    Done { completion: usize, stopped: bool },
+    Err(String),
+}
+
+struct PendingReq {
+    owner: u64,
+    ids: Vec<u32>,
+    features: Vec<Vec<f32>>,
+    hashes: Vec<u64>,
+    has_imgs: bool,
+    max_tokens: usize,
+    smp: Sampler,
+    steer: Steer,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<BatchEvent>,
+}
+
+struct PrefillJob {
+    slot_id: usize,
+    owner: u64,
+    ids: Vec<u32>,
+    features: Vec<Vec<f32>>,
+    keep: usize,
+    pos: usize,
+    feat_pos: usize,
+    t0: std::time::Instant,
+    max_tokens: usize,
+    smp: Sampler,
+    steer: Steer,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<BatchEvent>,
+}
+
+struct ActiveDecode {
+    slot_id: usize,
+    pending_tok: u32,
+    generated: usize,
+    max_tokens: usize,
+    base_temp: f32,
+    smp: Sampler,
+    steer: Steer,
+    parts: Parts,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<BatchEvent>,
+}
+
+struct QueueState {
+    incoming: std::collections::VecDeque<PendingReq>,
+    leader: bool,
+}
+
+struct EngineState<'a> {
+    slots: Vec<Seq<'a>>,
+    slot_busy: Vec<bool>,
+    prefilling: std::collections::VecDeque<PrefillJob>,
+    active: Vec<ActiveDecode>,
+}
+
+struct Batcher<'a> {
+    queue: std::sync::Mutex<QueueState>,
+    cv: std::sync::Condvar,
+    engine: std::sync::Mutex<EngineState<'a>>,
+    clock: std::sync::atomic::AtomicU64,
+    eos: Vec<u32>,
+}
+
+impl<'a> Batcher<'a> {
+    fn new(slots: Vec<Seq<'a>>, eos: Vec<u32>) -> Self {
+        let n = slots.len();
+        Self {
+            queue: std::sync::Mutex::new(QueueState {
+                incoming: std::collections::VecDeque::new(),
+                leader: false,
+            }),
+            cv: std::sync::Condvar::new(),
+            engine: std::sync::Mutex::new(EngineState {
+                slots,
+                slot_busy: vec![false; n],
+                prefilling: std::collections::VecDeque::new(),
+                active: Vec::new(),
+            }),
+            clock: std::sync::atomic::AtomicU64::new(0),
+            eos,
+        }
+    }
+
+    fn finish_slot(
+        &self,
+        eng: &mut EngineState<'a>,
+        slot_id: usize,
+        reset: bool,
+        stats: &std::sync::Mutex<crate::serve::Stats>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if reset {
+            eng.slots[slot_id].model.reset();
+            eng.slots[slot_id].cached_imgs.clear();
+        }
+        let n_toks = eng.slots[slot_id].model.toks.len();
+        eng.slots[slot_id].used = self.clock.fetch_add(1, Relaxed) + 1;
+        eng.slot_busy[slot_id] = false;
+        let mut st = stats.lock().unwrap();
+        if let Some(slot) = st.slot_list.get_mut(slot_id) {
+            slot.is_processing = false;
+            slot.n_cache_tokens = n_toks;
+            slot.n_ctx_processed = n_toks;
+        }
+    }
+
+    fn emit_sampled(
+        &self,
+        tok: &Tokenizer,
+        logits: &mut [f32],
+        step_idx: usize,
+        base_temp: f32,
+        smp: &mut Sampler,
+        steer: &mut Steer,
+        parts: &mut Parts,
+        tx: &std::sync::mpsc::Sender<BatchEvent>,
+        stats: &std::sync::Mutex<crate::serve::Stats>,
+    ) -> Result<Option<u32>, ()> {
+        if smp.think_temp.is_some() || smp.answer_temp.is_some() {
+            smp.temp = smp.phase_temp(parts.part == Part::Think, base_temp);
+        }
+        let next = match steer.next(step_idx, parts.part, logits) {
+            Some(t) => {
+                smp.note(t as usize);
+                t
+            }
+            None => smp
+                .pick(logits)
+                .unwrap_or_else(|_| crate::ops::argmax(logits)) as u32,
+        };
+        if self.eos.contains(&next) {
+            return Ok(None);
+        }
+        crate::term::decoded(1);
+        stats.lock().unwrap().live_tokens += 1;
+        let was = parts.part;
+        let mut pieces = Vec::new();
+        parts.push(tok, next, &mut |p, s: &str| {
+            pieces.push((p, s.to_string()));
+            true
+        });
+        steer.took(next, was, parts.part, smp);
+        if tx.send(BatchEvent::Pieces { pieces }).is_err() {
+            return Err(());
+        }
+        Ok(Some(next))
+    }
+
+    /// Execute one scheduler tick: admit waiting requests into idle slots, advance one prefill
+    /// chunk (if any), and run one batched `step_batch` decode step across all active sequences.
+    fn run_one_tick(&self, tok: &Tokenizer, stats: &std::sync::Mutex<crate::serve::Stats>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut eng = self.engine.lock().unwrap();
+
+        // 1. Admit incoming requests whenever an idle slot is available.
+        loop {
+            let has_idle = eng.slot_busy.iter().any(|&b| !b);
+            if !has_idle {
+                break;
+            }
+            let next_req = self.queue.lock().unwrap().incoming.pop_front();
+            let Some(req) = next_req else { break };
+            if req.cancel.load(Relaxed) {
+                continue;
+            }
+            let idle: Vec<_> = eng
+                .slots
+                .iter()
+                .zip(&eng.slot_busy)
+                .map(|(s, &busy)| {
+                    if busy {
+                        None
+                    } else {
+                        let same_imgs = req.hashes.starts_with(&s.cached_imgs)
+                            && (!req.has_imgs || req.hashes == s.cached_imgs);
+                        let reuse = if same_imgs { s.model.reusable(&req.ids) } else { 0 };
+                        Some((s.owner, reuse, s.used))
+                    }
+                })
+                .collect();
+            let Some(slot_id) = pick(&idle, req.owner) else {
+                self.queue.lock().unwrap().incoming.push_front(req);
+                break;
+            };
+            eng.slot_busy[slot_id] = true;
+            let seq = &mut eng.slots[slot_id];
+            let same_owner = seq.owner == Some(req.owner);
+            let same_imgs = req.hashes.starts_with(&seq.cached_imgs)
+                && (!req.has_imgs || req.hashes == seq.cached_imgs);
+            let keep = if same_owner && same_imgs && seq.model.reusable(&req.ids) > 0 {
+                seq.model.toks.len()
+            } else {
+                seq.model.reset();
+                seq.cached_imgs.clear();
+                seq.owner = Some(req.owner);
+                0
+            };
+            let skip_feats = req.ids[..keep].iter().filter(|&&id| id == IMAGE).count();
+            seq.cached_imgs = req.hashes;
+            let fresh = req.ids.len() - keep;
+            crate::term::add_prefill_total(fresh);
+            crate::term::add_prefill_cached(keep);
+            {
+                let mut st = stats.lock().unwrap();
+                st.start_prefill(fresh);
+                if let Some(slot) = st.slot_list.get_mut(slot_id) {
+                    slot.begin(req.owner, fresh);
+                    slot.n_cache_tokens = keep;
+                }
+            }
+            eng.prefilling.push_back(PrefillJob {
+                slot_id,
+                owner: req.owner,
+                ids: req.ids,
+                features: req.features,
+                keep,
+                pos: keep,
+                feat_pos: skip_feats,
+                t0: std::time::Instant::now(),
+                max_tokens: req.max_tokens,
+                smp: req.smp,
+                steer: req.steer,
+                cancel: req.cancel,
+                tx: req.tx,
+            });
+        }
+
+        // 2. Advance one prefill job by one chunk (full chunk if idle, nimble 512-tok chunk if
+        //    other sequences are actively decoding so streaming latency stays low).
+        if let Some(mut job) = eng.prefilling.pop_front() {
+            if job.cancel.load(Relaxed) {
+                self.finish_slot(&mut eng, job.slot_id, true, stats);
+            } else {
+                let step_chunk = if eng.active.is_empty() {
+                    eng.slots[job.slot_id].model.chunk_size()
+                } else {
+                    eng.slots[job.slot_id].model.chunk_size().min(512)
+                };
+                let end = (job.pos + step_chunk).min(job.ids.len());
+                let slice = &job.ids[job.pos..end];
+                let n_img = slice.iter().filter(|&&id| id == IMAGE).count();
+                let feat_slice = &job.features[job.feat_pos..job.feat_pos + n_img];
+                let res = eng.slots[job.slot_id].model.prefill_images(slice, feat_slice);
+                match res {
+                    Err(e) => {
+                        let _ = job.tx.send(BatchEvent::Err(format!("{e:#}")));
+                        self.finish_slot(&mut eng, job.slot_id, true, stats);
+                    }
+                    Ok(mut logits) => {
+                        let done_n = end - job.pos;
+                        job.pos = end;
+                        job.feat_pos += n_img;
+                        {
+                            let mut st = stats.lock().unwrap();
+                            if let Some(slot) = st.slot_list.get_mut(job.slot_id) {
+                                slot.advance(done_n);
+                                slot.n_cache_tokens = job.pos;
+                            }
+                        }
+                        if job.pos < job.ids.len() {
+                            eng.prefilling.push_back(job);
+                        } else {
+                            let prefill_s = job.t0.elapsed().as_secs_f64();
+                            let fresh = job.ids.len() - job.keep;
+                            {
+                                let mut st = stats.lock().unwrap();
+                                st.finish_prefill(fresh, prefill_s);
+                                if let Some(slot) = st.slot_list.get_mut(job.slot_id) {
+                                    slot.owner = job.owner;
+                                    slot.n_cache_tokens = job.ids.len();
+                                }
+                            }
+                            let _ = job.tx.send(BatchEvent::PrefillDone {
+                                cached: job.keep,
+                                prefill_s,
+                            });
+                            if job.max_tokens == 0 {
+                                let _ = job.tx.send(BatchEvent::Done {
+                                    completion: 0,
+                                    stopped: false,
+                                });
+                                self.finish_slot(&mut eng, job.slot_id, false, stats);
+                            } else {
+                                let base_temp = job.smp.temp;
+                                let mut parts = Parts::new(tok);
+                                if job.steer.think_open {
+                                    (parts.part, parts.first) = (Part::Think, false);
+                                }
+                                think_or_grammar(&mut job.smp, tok, job.steer.think_open);
+                                match self.emit_sampled(
+                                    tok,
+                                    &mut logits,
+                                    0,
+                                    base_temp,
+                                    &mut job.smp,
+                                    &mut job.steer,
+                                    &mut parts,
+                                    &job.tx,
+                                    stats,
+                                ) {
+                                    Ok(None) => {
+                                        let _ = job.tx.send(BatchEvent::Done {
+                                            completion: 0,
+                                            stopped: true,
+                                        });
+                                        self.finish_slot(&mut eng, job.slot_id, false, stats);
+                                    }
+                                    Err(()) => {
+                                        self.finish_slot(&mut eng, job.slot_id, false, stats);
+                                    }
+                                    Ok(Some(first_tok)) => {
+                                        if job.max_tokens <= 1 {
+                                            let _ = job.tx.send(BatchEvent::Done {
+                                                completion: 1,
+                                                stopped: false,
+                                            });
+                                            self.finish_slot(&mut eng, job.slot_id, false, stats);
+                                        } else {
+                                            eng.active.push(ActiveDecode {
+                                                slot_id: job.slot_id,
+                                                pending_tok: first_tok,
+                                                generated: 1,
+                                                max_tokens: job.max_tokens,
+                                                base_temp,
+                                                smp: job.smp,
+                                                steer: job.steer,
+                                                parts,
+                                                cancel: job.cancel,
+                                                tx: job.tx,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Drop any cancelled active decode slots BEFORE stepping.
+        let mut i = 0;
+        while i < eng.active.len() {
+            if eng.active[i].cancel.load(Relaxed) {
+                let done = eng.active.swap_remove(i);
+                let _ = done.tx.send(BatchEvent::Done {
+                    completion: done.generated,
+                    stopped: false,
+                });
+                self.finish_slot(&mut eng, done.slot_id, false, stats);
+            } else {
+                i += 1;
+            }
+        }
+
+        // 4. Step ALL active decode sequences TOGETHER in one batched forward pass!
+        if !eng.active.is_empty() {
+            let active_ids: Vec<usize> = eng.active.iter().map(|a| a.slot_id).collect();
+            let toks: Vec<u32> = eng.active.iter().map(|a| a.pending_tok).collect();
+            let mut logits_batch: Vec<Vec<f32>> = if active_ids.len() == 1 {
+                vec![eng.slots[active_ids[0]].model.step(toks[0])]
+            } else {
+                // Collect distinct `&mut NemoModel` references for all active slots (each slot_id is unique).
+                let mut ptrs: Vec<*mut NemoModel<'a>> = active_ids
+                    .iter()
+                    .map(|&sid| &mut eng.slots[sid].model as *mut NemoModel<'a>)
+                    .collect();
+                // SAFETY: every active request owns a distinct `slot_id` (`slot_busy` guarantees uniqueness).
+                let mut refs: Vec<&mut NemoModel<'a>> = ptrs
+                    .iter_mut()
+                    .map(|&mut p| unsafe { &mut *p })
+                    .collect();
+                NemoModel::step_batch(&mut refs, &toks)
+            };
+
+            let mut retired: Vec<usize> = Vec::new();
+            let mut keep_active = Vec::with_capacity(eng.active.len());
+            for (mut act, mut logits) in eng.active.drain(..).zip(logits_batch.drain(..)) {
+                let step_idx = act.generated;
+                match self.emit_sampled(
+                    tok,
+                    &mut logits,
+                    step_idx,
+                    act.base_temp,
+                    &mut act.smp,
+                    &mut act.steer,
+                    &mut act.parts,
+                    &act.tx,
+                    stats,
+                ) {
+                    Ok(None) => {
+                        let _ = act.tx.send(BatchEvent::Done {
+                            completion: act.generated,
+                            stopped: true,
+                        });
+                        retired.push(act.slot_id);
+                    }
+                    Err(()) => {
+                        retired.push(act.slot_id);
+                    }
+                    Ok(Some(next_tok)) => {
+                        act.generated += 1;
+                        if act.generated >= act.max_tokens || act.cancel.load(Relaxed) {
+                            let _ = act.tx.send(BatchEvent::Done {
+                                completion: act.generated,
+                                stopped: false,
+                            });
+                            retired.push(act.slot_id);
+                        } else {
+                            act.pending_tok = next_tok;
+                            keep_active.push(act);
+                        }
+                    }
+                }
+            }
+            eng.active = keep_active;
+            for sid in retired {
+                self.finish_slot(&mut eng, sid, false, stats);
+            }
+        }
+    }
+}
+
+/// Build the weights once and create `count` concurrent sequence workers for `rustingstrata serve --parallel`.
+/// For `count == 1`, runs directly on a single sequence with zero scheduling overhead.
+/// For `count > 1`, uses a lock-free leader-follower continuous batcher that coalesces all active
+/// decoding sequences into a single batched GPU+CPU `NemoModel::step_batch` forward pass per token!
+#[allow(clippy::too_many_arguments)]
+pub fn workers<'a>(
+    g: &'a Gguf,
+    tok: &'a Tokenizer,
+    name: &'a str,
+    smp: Sampler,
+    seed: Option<u64>,
+    budget: usize,
+    think_default: bool,
+    mmproj: Option<PathBuf>,
+    count: usize,
+    stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>,
+) -> Result<Vec<Worker<'a>>> {
     use serde_json::json;
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
+    let count = count.max(1);
     gpu_defaults();
     let mut m = NemoModel::for_inference(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
-    stats.lock().unwrap().slot_list = vec![crate::serve::SlotSnapshot {
-        id: 0, n_ctx: max_ctx, is_processing: false, n_prompt_tokens: 0, n_prompt_tokens_processed: 0,
-        n_ctx_processed: 0, n_cache_tokens: 0, owner: 0, search_start: 0, n_evaluated_tokens: 0,
-    }];
-    // numbers the call ids of a request, so they differ across the turns of a conversation
-    let mut seq = 0u64;
-    let mut cached_imgs: Vec<u64> = Vec::new();
-    let mut img_cache: std::collections::HashMap<u64, Vec<Vec<f32>>> = std::collections::HashMap::new();
-    let image_cap = std::env::var("STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET").ok()
-        .map(|s| s.parse::<usize>()).transpose().context("invalid STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET")?.unwrap_or(0);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut smp = request_sampler(&smp, q, tok, name, seed)?;
-        let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
-        seq += 1;
-        let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
-        let hashes = image_hashes(&imgs);
-        let (ids, features) = encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut img_cache))?;
-        ensure!(!ids.is_empty(), "cannot encode prompt");
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let mut steer = Steer::for_request(tok, q, followup_budget(q, budget, image_cap, n))?;
-        steer.think_open = continues_thinking(&q.messages);
-        let t = std::time::Instant::now();
-        let same_imgs = hashes.starts_with(&cached_imgs) && (imgs.is_empty() || hashes == cached_imgs);
-        let keep = if same_imgs && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            cached_imgs.clear();
-            0
-        };
-        let skip_feats = ids[..keep].iter().filter(|&&id| id == IMAGE).count();
-        cached_imgs = hashes;
-        let fresh = ids.len() - keep;
-        crate::term::add_prefill_total(fresh);
-        crate::term::add_prefill_cached(keep);
-        {
-            let mut st = stats.lock().unwrap();
-            st.start_prefill(fresh);
-            if let Some(slot) = st.slot_list.first_mut() {
-                slot.begin(q.owner, fresh);
-                slot.n_cache_tokens = keep;
+    stats.lock().unwrap().slot_list = (0..count)
+        .map(|id| crate::serve::SlotSnapshot {
+            id,
+            n_ctx: max_ctx,
+            is_processing: false,
+            n_prompt_tokens: 0,
+            n_prompt_tokens_processed: 0,
+            n_ctx_processed: 0,
+            n_cache_tokens: 0,
+            owner: 0,
+            search_start: 0,
+            n_evaluated_tokens: 0,
+        })
+        .collect();
+    let image_cap = std::env::var("STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .context("invalid STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET")?
+        .unwrap_or(0);
+
+    // Single-slot direct fast path (`--parallel 1`).
+    if count == 1 {
+        let mut seq = 0u64;
+        let mut cached_imgs: Vec<u64> = Vec::new();
+        let mut img_cache: std::collections::HashMap<u64, Vec<Vec<f32>>> = std::collections::HashMap::new();
+        return Ok(vec![Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+            let mut smp = request_sampler(&smp, q, tok, name, seed)?;
+            let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
+            seq += 1;
+            let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
+            let hashes = image_hashes(&imgs);
+            let (ids, features) = encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut img_cache))?;
+            ensure!(!ids.is_empty(), "cannot encode prompt");
+            let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
+            let mut steer = Steer::for_request(tok, q, followup_budget(q, budget, image_cap, n))?;
+            steer.think_open = continues_thinking(&q.messages);
+            let t = std::time::Instant::now();
+            let same_imgs = hashes.starts_with(&cached_imgs) && (imgs.is_empty() || hashes == cached_imgs);
+            let keep = if same_imgs && m.reusable(&ids) > 0 {
+                m.toks.len()
+            } else {
+                m.reset();
+                cached_imgs.clear();
+                0
+            };
+            let skip_feats = ids[..keep].iter().filter(|&&id| id == IMAGE).count();
+            cached_imgs = hashes;
+            let fresh = ids.len() - keep;
+            crate::term::add_prefill_total(fresh);
+            crate::term::add_prefill_cached(keep);
+            {
+                let mut st = stats.lock().unwrap();
+                st.start_prefill(fresh);
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.begin(q.owner, fresh);
+                    slot.n_cache_tokens = keep;
+                }
             }
+            if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+            let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features[skip_feats..]) })?;
+            let prefill_s = t.elapsed().as_secs_f64();
+            {
+                let mut st = stats.lock().unwrap();
+                st.finish_prefill(fresh, prefill_s);
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.advance(fresh);
+                    slot.n_cache_tokens = ids.len();
+                }
+            }
+            let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+            let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+            let mut alive = std::time::Instant::now();
+            let tools = q.tool_calls && !q.tools.is_empty();
+            let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
+            let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(&*stats), |p, s| match p {
+                Part::Think => {
+                    reasoning += s;
+                    !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+                }
+                Part::Call => {
+                    if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                    !q.stream || crate::serve::held(c, &mut alive)
+                }
+                Part::Text => {
+                    let t = hold.push(s);
+                    (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
+                }
+            });
+            {
+                let mut st = stats.lock().unwrap();
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.is_processing = false;
+                    slot.n_cache_tokens = m.toks.len();
+                    slot.n_ctx_processed = m.toks.len();
+                }
+            }
+            let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+            let mut tail = String::new();
+            if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
+            tail += hold.rest();
+            let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+            let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
+                calls.iter().enumerate().map(|(k, (f, a))| {
+                    let mut c = json!({"id": format!("call_{seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                    if stream { c["index"] = k.into(); }
+                    c
+                }).collect()
+            };
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
+            if q.stream {
+                if !tail.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": tail}), None)); }
+                if let Some(x) = &calls { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls_json(x, true)}), None)); }
+                let mut last = chunk(json!({}), Some(done));
+                last["usage"] = usage.clone();
+                last["timings"] = timings;
+                let _ = write!(c, "data: {last}\n\n");
+                if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
+                let _ = write!(c, "data: [DONE]\n\n");
+            } else {
+                let content = if calls.is_some() { hold.text.trim_end() } else { hold.text.as_str() };
+                let mut message = json!({"role": "assistant", "content": if content.is_empty() && calls.is_some() { None } else { Some(content) }});
+                if let Some(x) = &calls { message["tool_calls"] = calls_json(x, false).into(); }
+                if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
+                let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+                crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+            }
+            Ok(d)
+        }) as Worker<'a>]);
+    }
+
+    // Multi-slot continuous-batching path (`--parallel N`, N >= 2).
+    let mut slots: Vec<Seq<'a>> = (1..count)
+        .map(|_| Seq { model: m.new_slot(), owner: None, cached_imgs: Vec::new(), used: 0 })
+        .collect();
+    slots.push(Seq { model: m, owner: None, cached_imgs: Vec::new(), used: 0 });
+    let batcher = Arc::new(Batcher::new(slots, tok.eos_ids()));
+    let seq_counter = Arc::new(AtomicU64::new(0));
+    let img_cache: Arc<Mutex<std::collections::HashMap<u64, Vec<Vec<f32>>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+    struct LeaderGuard<'b, 'a>(&'b Batcher<'a>);
+    impl Drop for LeaderGuard<'_, '_> {
+        fn drop(&mut self) {
+            let mut q = self.0.queue.lock().unwrap();
+            q.leader = false;
+            self.0.cv.notify_all();
         }
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features[skip_feats..]) })?;
-        let prefill_s = t.elapsed().as_secs_f64();
-        {
-            let mut st = stats.lock().unwrap();
-            st.finish_prefill(fresh, prefill_s);
-            if let Some(slot) = st.slot_list.first_mut() {
-                slot.advance(fresh);
-                slot.n_cache_tokens = ids.len();
-            }
-        }
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
-        let mut alive = std::time::Instant::now();
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(&*stats), |p, s| match p {
-            Part::Think => {
-                reasoning += s;
-                !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
-            }
-            // held back until the reply ends: the calls go out parsed
-            Part::Call => {
-                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
-                !q.stream || crate::serve::held(c, &mut alive)
-            }
-            Part::Text => {
-                let t = hold.push(s);
-                (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-            }
-        });
-        {
-            let mut st = stats.lock().unwrap();
-            if let Some(slot) = st.slot_list.first_mut() {
-                slot.is_processing = false;
-                slot.n_cache_tokens = m.toks.len();
-                slot.n_ctx_processed = m.toks.len();
-            }
-        }
-        let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
-        // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
-        let mut tail = String::new();
-        if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
-        tail += hold.rest();
-        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
-            calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect()
-        };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            if !tail.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": tail}), None)); }
-            if let Some(x) = &calls { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls_json(x, true)}), None)); }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage.clone();
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
-        } else {
-            // the whitespace before a call is not part of the answer; a text-only reply stays as written
-            let content = if calls.is_some() { hold.text.trim_end() } else { hold.text.as_str() };
-            let mut message = json!({"role": "assistant", "content": if content.is_empty() && calls.is_some() { None } else { Some(content) }});
-            if let Some(x) = &calls { message["tool_calls"] = calls_json(x, false).into(); }
-            if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
+    }
+
+    Ok((0..count)
+        .map(|_| {
+            let smp = smp.clone();
+            let mmproj = mmproj.clone();
+            let (stats, batcher, seq_counter, img_cache) = (
+                stats.clone(),
+                batcher.clone(),
+                seq_counter.clone(),
+                img_cache.clone(),
+            );
+            Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+                let smp = request_sampler(&smp, q, tok, name, seed)?;
+                let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
+                let seq_num = seq_counter.fetch_add(1, Relaxed) + 1;
+                let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
+                let hashes = image_hashes(&imgs);
+                let has_imgs = !imgs.is_empty();
+                let (ids, features) = {
+                    let mut ic = img_cache.lock().unwrap();
+                    encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut *ic))?
+                };
+                ensure!(!ids.is_empty(), "cannot encode prompt");
+                let prompt_len = ids.len();
+                let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - prompt_len);
+                let mut steer = Steer::for_request(tok, q, followup_budget(q, budget, image_cap, n))?;
+                steer.think_open = continues_thinking(&q.messages);
+                let t = std::time::Instant::now();
+                if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = std::sync::mpsc::channel::<BatchEvent>();
+                {
+                    let mut qs = batcher.queue.lock().unwrap();
+                    qs.incoming.push_back(PendingReq {
+                        owner: q.owner,
+                        ids,
+                        features,
+                        hashes,
+                        has_imgs,
+                        max_tokens: n,
+                        smp,
+                        steer,
+                        cancel: cancel.clone(),
+                        tx,
+                    });
+                    batcher.cv.notify_all();
+                }
+
+                let chunk = |d: serde_json::Value, fin: Option<&str>| {
+                    json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]})
+                };
+                let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+                let mut alive = std::time::Instant::now();
+                let tools = q.tool_calls && !q.tools.is_empty();
+                let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
+                let mut keep = 0usize;
+                let mut prefill_s = 0.0f64;
+                let mut completion = 0usize;
+                let mut stopped = false;
+                let mut finished = false;
+                let mut err_msg: Option<String> = None;
+
+                let mut process = |ev: BatchEvent, c: &mut std::net::TcpStream, alive: &mut std::time::Instant| -> bool {
+                    match ev {
+                        BatchEvent::PrefillDone { cached, prefill_s: ps } => {
+                            keep = cached;
+                            prefill_s = ps;
+                            false
+                        }
+                        BatchEvent::Pieces { pieces } => {
+                            let mut ok = true;
+                            for (p, s) in pieces {
+                                match p {
+                                    Part::Think => {
+                                        reasoning += &s;
+                                        if q.stream && write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_err() {
+                                            ok = false;
+                                        }
+                                    }
+                                    Part::Call => {
+                                        if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += &s; }
+                                        if q.stream && !crate::serve::held(c, alive) { ok = false; }
+                                    }
+                                    Part::Text => {
+                                        let t_out = hold.push(&s);
+                                        if q.stream {
+                                            let wrote = if t_out.is_empty() {
+                                                crate::serve::held(c, alive)
+                                            } else {
+                                                write!(c, "data: {}\n\n", chunk(json!({"content": t_out}), None)).is_ok()
+                                            };
+                                            if !wrote { ok = false; }
+                                        }
+                                        if hold.stopped { ok = false; }
+                                    }
+                                }
+                                if !ok { break; }
+                            }
+                            if !ok {
+                                cancel.store(true, Relaxed);
+                            }
+                            false
+                        }
+                        BatchEvent::Done { completion: comp, stopped: st } => {
+                            completion = comp;
+                            stopped = st;
+                            true
+                        }
+                        BatchEvent::Err(e) => {
+                            err_msg = Some(e);
+                            true
+                        }
+                    }
+                };
+
+                while !finished {
+                    while let Ok(ev) = rx.try_recv() {
+                        if process(ev, c, &mut alive) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if finished { break; }
+                    let became_leader = {
+                        let mut qs = batcher.queue.lock().unwrap();
+                        if !qs.leader {
+                            qs.leader = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if became_leader {
+                        let _guard = LeaderGuard(&batcher);
+                        batcher.run_one_tick(tok, &stats);
+                    } else {
+                        match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                            Ok(ev) => {
+                                if process(ev, c, &mut alive) {
+                                    finished = true;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if q.stream && !crate::serve::held(c, &mut alive) {
+                                    cancel.store(true, Relaxed);
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+                if let Some(e) = err_msg {
+                    anyhow::bail!("{e}");
+                }
+
+                let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+                let mut tail = String::new();
+                if calls.is_none() && !bodies.is_empty() {
+                    tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>());
+                }
+                tail += hold.rest();
+                let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+                let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
+                    calls.iter().enumerate().map(|(k, (f, a))| {
+                        let mut c = json!({"id": format!("call_{seq_num}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                        if stream { c["index"] = k.into(); }
+                        c
+                    }).collect()
+                };
+                let d = crate::serve::Done { prompt: prompt_len, cached: keep, completion, prefill_s, finish: done, drafts: None };
+                let timings = d.timings(t);
+                let usage = json!({"prompt_tokens": prompt_len, "completion_tokens": completion, "total_tokens": prompt_len + completion, "prompt_tokens_details": {"cached_tokens": keep}});
+                if q.stream {
+                    if !tail.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": tail}), None)); }
+                    if let Some(x) = &calls { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls_json(x, true)}), None)); }
+                    let mut last = chunk(json!({}), Some(done));
+                    last["usage"] = usage.clone();
+                    last["timings"] = timings;
+                    let _ = write!(c, "data: {last}\n\n");
+                    if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
+                    let _ = write!(c, "data: [DONE]\n\n");
+                } else {
+                    let content = if calls.is_some() { hold.text.trim_end() } else { hold.text.as_str() };
+                    let mut message = json!({"role": "assistant", "content": if content.is_empty() && calls.is_some() { None } else { Some(content) }});
+                    if let Some(x) = &calls { message["tool_calls"] = calls_json(x, false).into(); }
+                    if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
+                    let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+                    crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+                }
+                Ok(d)
+            }) as Worker<'a>
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1007,5 +1714,17 @@ mod tests {
         let Some(tok) = tekken_full("rendered_prompt_tokenizes_with_one_bos") else { return };
         let text = render(&[Msg::new("system", "You are helpful."), Msg::new("user", "Hi")], &[], "low").unwrap();
         assert_eq!(tok.encode(&text).unwrap(), [1, 17, 8683, 1907, 30469, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 25415, 4]);
+    }
+
+    #[test]
+    fn pick_prefers_same_owner_prefix_then_lru() {
+        // Longest reusable prefix for same owner wins.
+        assert_eq!(pick(&[Some((Some(7), 20, 5)), Some((Some(7), 30, 1)), None], 7), Some(1));
+        // Another owner's cached prefix is ignored; LRU idle slot is chosen instead.
+        assert_eq!(pick(&[Some((Some(7), 50, 5)), Some((Some(8), 100, 1))], 9), Some(1));
+        // Zero reuse falls back to least-recently-used slot (timestamp 0 unused beats 3 and 5).
+        assert_eq!(pick(&[Some((Some(7), 0, 5)), Some((None, 0, 0)), Some((Some(7), 0, 3))], 7), Some(1));
+        // All slots busy -> None.
+        assert_eq!(pick(&[None, None], 7), None);
     }
 }

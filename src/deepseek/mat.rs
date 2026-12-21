@@ -1017,6 +1017,16 @@ pub(crate) mod dev {
                 p.budget.saturating_sub(b)
             }).sum()
         }
+        /// Per-device total weight budgets, in `--device` order.
+        pub(crate) fn part_budgets(&self) -> Vec<usize> {
+            self.parts.iter().map(|p| p.budget).collect()
+        }
+        /// Remaining weight budget on GPU `d` (0 if out of range).
+        pub(crate) fn part_budget_left(&self, d: usize) -> usize {
+            let Some(p) = self.parts.get(d) else { return 0 };
+            let f = if d == 0 { self.freed.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+            p.budget.saturating_sub(p.bytes.saturating_sub(f))
+        }
         /// Allocates and uploads a contiguous buffer on GPU `d` when both `p.budget` and live `mem_info()` keep the given byte
         /// reserves free; static mmap slices with `cache_key` deduplicate across model instances. A slab on a GPU other than 0 is checked against
         /// the live free VRAM only, and stays out of the expert budget bookkeeping (which `freed` tracks for GPU 0).
@@ -1476,9 +1486,13 @@ pub(crate) mod dev {
 
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
-        /// Direct tensor access cannot use the per-call staging sentinel.
-        pub(crate) fn resident_on_first(&self, m: &Mat) -> bool {
-            m.gpu.is_some_and(|id| id != STAGED && gpu_of(id) == 0)
+        /// Whether `m` is resident (non-staged) in VRAM on GPU `part`.
+        pub(crate) fn resident_on(&self, m: &Mat, part: usize) -> bool {
+            m.gpu.is_some_and(|id| id != STAGED && gpu_of(id) == part)
+        }
+        /// GPU index owning `m` when resident (excludes `STAGED`).
+        pub(crate) fn resident_part(&self, m: &Mat) -> Option<usize> {
+            m.gpu.filter(|&id| id != STAGED).map(gpu_of)
         }
         pub(crate) fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
@@ -2743,9 +2757,24 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     };
     fixed + per_chunk_token * chunk + per_ctx_token * ctx
 }
-/// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
+/// Backend name, joined device name(s) and summed (used, total) bytes of VRAM across active GPUs, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
-    dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
+    dev::get().map(|d| {
+        let g = d.lock().unwrap();
+        let name = g.parts[0].be.name();
+        let device = g.parts.iter().map(|p| p.be.device()).collect::<Vec<_>>().join(" + ");
+        let mut used = 0u64;
+        let mut total = 0u64;
+        let mut any = false;
+        for p in &g.parts {
+            if let Ok((f, t)) = p.be.mem_info() {
+                used += (t - f) as u64;
+                total += t as u64;
+                any = true;
+            }
+        }
+        (name, device, any.then_some((used, total)))
+    })
 }
 
 /// Row-major weight: `rows` rows of `cols` elements (ggml dims[0] = cols, dims[1] = rows).
@@ -2790,6 +2819,18 @@ impl<'a> Mat<'a> {
             let mut d = d.lock().unwrap();
             if m.data.len() <= d.budget_left() {
                 m.gpu = d.upload(m.data, m.ty, m.rows, m.cols, m.scale);
+            }
+        }
+        Ok(m)
+    }
+
+    /// Like `load_dense_budgeted`, pinned to a specific GPU `part` for multi-GPU layer splits.
+    pub(crate) fn load_dense_budgeted_on(g: &'a Gguf, name: &str, part: usize) -> anyhow::Result<Self> {
+        let mut m = Self::load_host(g, name)?;
+        if m.cols % 32 == 0 && let Some(d) = dev::get() {
+            let mut d = d.lock().unwrap();
+            if part < d.parts.len() && m.data.len() <= d.part_budget_left(part) {
+                m.gpu = d.upload_on(part, m.data, m.ty, m.rows, m.cols, m.scale);
             }
         }
         Ok(m)

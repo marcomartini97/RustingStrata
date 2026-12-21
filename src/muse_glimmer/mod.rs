@@ -671,6 +671,339 @@ pub fn chat(
     Ok(())
 }
 
+pub type Worker<'a> = crate::deepseek::chat::Worker<'a>;
+
+struct MuseSeq<'a> {
+    model: forward::MuseModel<'a>,
+    owner: Option<u64>,
+    has_images: bool,
+    used: u64,
+}
+
+fn pick_slot(idle: &[Option<(Option<u64>, usize, u64)>], owner: u64) -> Option<usize> {
+    idle.iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|(o, reuse, used)| (i, if o == Some(owner) { reuse } else { 0 }, used)))
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)))
+        .map(|(i, ..)| i)
+}
+
+enum MuseEvent {
+    PrefillDone { cached: usize, prefill_s: f64 },
+    Token(u32),
+    Done { stopped: bool },
+}
+
+struct MusePending {
+    owner: u64,
+    seq: Vec<(u32, Option<Vec<f32>>)>,
+    has_images: bool,
+    max_tokens: usize,
+    lim: Option<crate::grammar::Constraint>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<MuseEvent>,
+}
+
+struct MusePrefill {
+    slot_id: usize,
+    owner: u64,
+    seq: Vec<(u32, Option<Vec<f32>>)>,
+    keep: usize,
+    pos: usize,
+    t0: std::time::Instant,
+    max_tokens: usize,
+    lim: Option<crate::grammar::Constraint>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<MuseEvent>,
+}
+
+struct MuseActive {
+    slot_id: usize,
+    pending_tok: u32,
+    generated: usize,
+    max_tokens: usize,
+    lim: Option<crate::grammar::Constraint>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<MuseEvent>,
+}
+
+struct MuseQueue {
+    incoming: std::collections::VecDeque<MusePending>,
+    leader: bool,
+}
+
+struct MuseEngine<'a> {
+    slots: Vec<MuseSeq<'a>>,
+    slot_busy: Vec<bool>,
+    prefilling: std::collections::VecDeque<MusePrefill>,
+    active: Vec<MuseActive>,
+}
+
+struct MuseBatcher<'a> {
+    queue: std::sync::Mutex<MuseQueue>,
+    cv: std::sync::Condvar,
+    engine: std::sync::Mutex<MuseEngine<'a>>,
+    clock: std::sync::atomic::AtomicU64,
+    eos: Vec<u32>,
+}
+
+impl<'a> MuseBatcher<'a> {
+    fn new(slots: Vec<MuseSeq<'a>>, eos: Vec<u32>) -> Self {
+        let n = slots.len();
+        Self {
+            queue: std::sync::Mutex::new(MuseQueue {
+                incoming: std::collections::VecDeque::new(),
+                leader: false,
+            }),
+            cv: std::sync::Condvar::new(),
+            engine: std::sync::Mutex::new(MuseEngine {
+                slots,
+                slot_busy: vec![false; n],
+                prefilling: std::collections::VecDeque::new(),
+                active: Vec::new(),
+            }),
+            clock: std::sync::atomic::AtomicU64::new(0),
+            eos,
+        }
+    }
+
+    fn finish_slot(
+        &self,
+        eng: &mut MuseEngine<'a>,
+        slot_id: usize,
+        reset: bool,
+        stats: &std::sync::Mutex<crate::serve::Stats>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if reset {
+            eng.slots[slot_id].model.reset();
+            eng.slots[slot_id].has_images = false;
+        }
+        let n_toks = eng.slots[slot_id].model.toks.len();
+        eng.slots[slot_id].used = self.clock.fetch_add(1, Relaxed) + 1;
+        eng.slot_busy[slot_id] = false;
+        let mut st = stats.lock().unwrap();
+        if let Some(slot) = st.slot_list.get_mut(slot_id) {
+            slot.is_processing = false;
+            slot.n_cache_tokens = n_toks;
+            slot.n_ctx_processed = n_toks;
+        }
+    }
+
+    fn run_one_tick(&self, stats: &std::sync::Mutex<crate::serve::Stats>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut eng = self.engine.lock().unwrap();
+
+        // 1. Admit incoming requests into idle slots.
+        loop {
+            if !eng.slot_busy.iter().any(|&b| !b) {
+                break;
+            }
+            let next_req = self.queue.lock().unwrap().incoming.pop_front();
+            let Some(req) = next_req else { break };
+            if req.cancel.load(Relaxed) {
+                continue;
+            }
+            let ids: Vec<u32> = req.seq.iter().map(|x| x.0).collect();
+            let idle: Vec<_> = eng
+                .slots
+                .iter()
+                .zip(&eng.slot_busy)
+                .map(|(s, &busy)| {
+                    if busy {
+                        None
+                    } else {
+                        let reuse = if !req.has_images && !s.has_images {
+                            s.model.reusable(&ids)
+                        } else {
+                            0
+                        };
+                        Some((s.owner, reuse, s.used))
+                    }
+                })
+                .collect();
+            let Some(slot_id) = pick_slot(&idle, req.owner) else {
+                self.queue.lock().unwrap().incoming.push_front(req);
+                break;
+            };
+            eng.slot_busy[slot_id] = true;
+            let seq_slot = &mut eng.slots[slot_id];
+            let same_owner = seq_slot.owner == Some(req.owner);
+            let keep = if same_owner && !req.has_images && !seq_slot.has_images && seq_slot.model.reusable(&ids) > 0 {
+                seq_slot.model.toks.len()
+            } else {
+                seq_slot.model.reset();
+                seq_slot.owner = Some(req.owner);
+                0
+            };
+            seq_slot.has_images = req.has_images;
+            let keep_seq = if req.has_images { 0 } else { keep };
+            let fresh = req.seq.len() - keep_seq;
+            crate::term::add_prefill_total(fresh);
+            crate::term::add_prefill_cached(keep_seq);
+            {
+                let mut st = stats.lock().unwrap();
+                st.start_prefill(fresh);
+                if let Some(slot) = st.slot_list.get_mut(slot_id) {
+                    slot.begin(req.owner, fresh);
+                    slot.n_cache_tokens = keep_seq;
+                }
+            }
+            eng.prefilling.push_back(MusePrefill {
+                slot_id,
+                owner: req.owner,
+                seq: req.seq,
+                keep: keep_seq,
+                pos: keep_seq,
+                t0: std::time::Instant::now(),
+                max_tokens: req.max_tokens,
+                lim: req.lim,
+                cancel: req.cancel,
+                tx: req.tx,
+            });
+        }
+
+        // 2. Advance one prefill job by one chunk (smaller chunks when other slots are decoding).
+        if let Some(mut job) = eng.prefilling.pop_front() {
+            if job.cancel.load(Relaxed) {
+                self.finish_slot(&mut eng, job.slot_id, true, stats);
+            } else {
+                let default_chunk: usize = std::env::var("STRATA_MUSE_CHUNK")
+                    .ok()
+                    .or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(256)
+                    .max(1);
+                let step_chunk = if eng.active.is_empty() {
+                    job.seq.len() - job.pos
+                } else {
+                    default_chunk.min(256)
+                };
+                let end = (job.pos + step_chunk).min(job.seq.len());
+                let slice: Vec<(u32, Option<&[f32]>)> = job.seq[job.pos..end]
+                    .iter()
+                    .map(|(id, e)| (*id, e.as_deref()))
+                    .collect();
+                let mut logits = eng.slots[job.slot_id].model.prefill_seq(&slice);
+                let done_n = end - job.pos;
+                job.pos = end;
+                {
+                    let mut st = stats.lock().unwrap();
+                    if let Some(slot) = st.slot_list.get_mut(job.slot_id) {
+                        slot.advance(done_n);
+                        slot.n_cache_tokens = job.pos;
+                    }
+                }
+                if job.pos < job.seq.len() {
+                    eng.prefilling.push_back(job);
+                } else {
+                    let prefill_s = job.t0.elapsed().as_secs_f64();
+                    let fresh = job.seq.len() - job.keep;
+                    {
+                        let mut st = stats.lock().unwrap();
+                        st.finish_prefill(fresh, prefill_s);
+                        if let Some(slot) = st.slot_list.get_mut(job.slot_id) {
+                            slot.owner = job.owner;
+                            slot.n_cache_tokens = job.seq.len();
+                        }
+                    }
+                    let _ = job.tx.send(MuseEvent::PrefillDone { cached: job.keep, prefill_s });
+                    if job.max_tokens == 0 {
+                        let _ = job.tx.send(MuseEvent::Done { stopped: false });
+                        self.finish_slot(&mut eng, job.slot_id, false, stats);
+                    } else {
+                        let next = crate::grammar::greedy(&mut job.lim, &mut logits);
+                        if self.eos.contains(&next) {
+                            let _ = job.tx.send(MuseEvent::Done { stopped: true });
+                            self.finish_slot(&mut eng, job.slot_id, false, stats);
+                        } else {
+                            crate::term::decoded(1);
+                            stats.lock().unwrap().live_tokens += 1;
+                            if job.tx.send(MuseEvent::Token(next)).is_err() {
+                                self.finish_slot(&mut eng, job.slot_id, false, stats);
+                            } else if job.max_tokens <= 1 {
+                                let _ = job.tx.send(MuseEvent::Done { stopped: false });
+                                self.finish_slot(&mut eng, job.slot_id, false, stats);
+                            } else {
+                                eng.active.push(MuseActive {
+                                    slot_id: job.slot_id,
+                                    pending_tok: next,
+                                    generated: 1,
+                                    max_tokens: job.max_tokens,
+                                    lim: job.lim,
+                                    cancel: job.cancel,
+                                    tx: job.tx,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Retire cancelled decode slots before stepping.
+        let mut i = 0;
+        while i < eng.active.len() {
+            if eng.active[i].cancel.load(Relaxed) {
+                let done = eng.active.swap_remove(i);
+                let _ = done.tx.send(MuseEvent::Done { stopped: false });
+                self.finish_slot(&mut eng, done.slot_id, false, stats);
+            } else {
+                i += 1;
+            }
+        }
+
+        // 4. Step ALL active Muse Glimmer sequences TOGETHER in one batched dense pass!
+        if !eng.active.is_empty() {
+            let active_ids: Vec<usize> = eng.active.iter().map(|a| a.slot_id).collect();
+            let toks: Vec<u32> = eng.active.iter().map(|a| a.pending_tok).collect();
+            let mut logits_batch: Vec<Vec<f32>> = if active_ids.len() == 1 {
+                vec![eng.slots[active_ids[0]].model.step(toks[0])]
+            } else {
+                let mut ptrs: Vec<*mut forward::MuseModel<'a>> = active_ids
+                    .iter()
+                    .map(|&sid| &mut eng.slots[sid].model as *mut forward::MuseModel<'a>)
+                    .collect();
+                // SAFETY: every active request owns a distinct `slot_id`.
+                let mut refs: Vec<&mut forward::MuseModel<'a>> = ptrs
+                    .iter_mut()
+                    .map(|&mut p| unsafe { &mut *p })
+                    .collect();
+                forward::MuseModel::step_batch(&mut refs, &toks)
+            };
+
+            let mut retired = Vec::new();
+            let mut keep_active = Vec::with_capacity(eng.active.len());
+            for (mut act, mut logits) in eng.active.drain(..).zip(logits_batch.drain(..)) {
+                let next = crate::grammar::greedy(&mut act.lim, &mut logits);
+                if self.eos.contains(&next) {
+                    let _ = act.tx.send(MuseEvent::Done { stopped: true });
+                    retired.push(act.slot_id);
+                    continue;
+                }
+                crate::term::decoded(1);
+                stats.lock().unwrap().live_tokens += 1;
+                if act.tx.send(MuseEvent::Token(next)).is_err() {
+                    retired.push(act.slot_id);
+                    continue;
+                }
+                act.generated += 1;
+                if act.generated >= act.max_tokens || act.cancel.load(Relaxed) {
+                    let _ = act.tx.send(MuseEvent::Done { stopped: false });
+                    retired.push(act.slot_id);
+                } else {
+                    act.pending_tok = next;
+                    keep_active.push(act);
+                }
+            }
+            eng.active = keep_active;
+            for sid in retired {
+                self.finish_slot(&mut eng, sid, false, stats);
+            }
+        }
+    }
+}
+
 pub fn serve<'a>(
     g: &'a Gguf,
     tok: &'a Tokenizer,
@@ -679,95 +1012,335 @@ pub fn serve<'a>(
     draft_model: Option<std::path::PathBuf>,
     think_default: bool,
 ) -> Result<crate::serve::Own<'a>> {
+    Ok(workers(g, tok, name, mmproj, draft_model, think_default, 1, Default::default())?.pop().unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn workers<'a>(
+    g: &'a Gguf,
+    tok: &'a Tokenizer,
+    name: &'a str,
+    mmproj: Option<std::path::PathBuf>,
+    draft_model: Option<std::path::PathBuf>,
+    think_default: bool,
+    count: usize,
+    stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>,
+) -> Result<Vec<Worker<'a>>> {
     use serde_json::json;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
+    let count = count.max(1);
     gpu_defaults();
     let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
+    let use_draft = if count > 1 && draft_model.is_some() {
+        crate::say!("note: --parallel {count} disables DFlash speculative drafting for muse-glimmer");
+        None
+    } else {
+        draft_model
+    };
+    let mut df = use_draft.as_deref().map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
-    let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
+    let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?.map(Arc::new);
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
-    let mut state_has_images = false;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let (mut grids, mut embs) = (vec![], vec![]);
-        for msg in &q.messages {
-            for src in &msg.images {
-                let p = projector.as_ref().context("this server has no --mmproj")?;
-                let img = crate::vision::load_image(src)?;
-                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
-                grids.push((nx, ny));
-                embs.push(feats);
+    stats.lock().unwrap().slot_list = (0..count)
+        .map(|id| crate::serve::SlotSnapshot {
+            id,
+            n_ctx: max_ctx,
+            is_processing: false,
+            n_prompt_tokens: 0,
+            n_prompt_tokens_processed: 0,
+            n_ctx_processed: 0,
+            n_cache_tokens: 0,
+            owner: 0,
+            search_start: 0,
+            n_evaluated_tokens: 0,
+        })
+        .collect();
+
+    if count == 1 {
+        let mut state_has_images = false;
+        return Ok(vec![Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+            let (mut grids, mut embs) = (vec![], vec![]);
+            for msg in &q.messages {
+                for src in &msg.images {
+                    let p = projector.as_ref().context("this server has no --mmproj")?;
+                    let img = crate::vision::load_image(src)?;
+                    let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+                    grids.push((nx, ny));
+                    embs.push(feats);
+                }
             }
-        }
-        let has_images = !grids.is_empty();
-        let effort = effort_for(Some(q.think.unwrap_or(think_default)), q.reasoning_effort.as_deref());
-        let text = render(&q.messages, &q.tools, effort);
-        let seq = prompt_seq(tok, &text, has_images.then_some((&grids[..], &embs[..])))?;
-        let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        ensure!(!ids.is_empty(), "cannot encode prompt");
-        ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        state_has_images = has_images;
-        let keep_seq = if has_images { 0 } else { keep };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        }));
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let mut drafts = (0, 0);
-        let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
-            |_| !q.stream || crate::serve::held(c, &mut alive));
-        let raw = tok.decode(&out).unwrap_or_default();
-        let tools_allowed = q.tool_calls && !q.tools.is_empty();
-        let mut parsed = parse_reply(&raw, tools_allowed);
-        let mut stop_hit = stopped;
-        for s in &q.stop {
-            let cut = |v: &mut String| {
-                if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
+            let has_images = !grids.is_empty();
+            let effort = effort_for(Some(q.think.unwrap_or(think_default)), q.reasoning_effort.as_deref());
+            let text = render(&q.messages, &q.tools, effort);
+            let seq = prompt_seq(tok, &text, has_images.then_some((&grids[..], &embs[..])))?;
+            let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
+            ensure!(!ids.is_empty(), "cannot encode prompt");
+            ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+            let mut lim = crate::grammar::Constraint::new(q, tok)?;
+            let t = std::time::Instant::now();
+            let keep = if !has_images && !state_has_images && m.reusable(&ids) > 0 {
+                m.toks.len()
+            } else {
+                m.reset();
+                if let Some(d) = df.as_mut() { d.reset(); }
+                0
             };
-            if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
+            state_has_images = has_images;
+            let keep_seq = if has_images { 0 } else { keep };
+            let fresh = ids.len() - keep_seq;
+            {
+                let mut st = stats.lock().unwrap();
+                st.start_prefill(fresh);
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.begin(q.owner, fresh);
+                    slot.n_cache_tokens = keep_seq;
+                }
+            }
+            if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+            let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
+                if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+            }));
+            let prefill_s = t.elapsed().as_secs_f64();
+            {
+                let mut st = stats.lock().unwrap();
+                st.finish_prefill(fresh, prefill_s);
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.advance(fresh);
+                    slot.n_cache_tokens = ids.len();
+                }
+            }
+            let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
+            let mut drafts = (0, 0);
+            let mut alive = std::time::Instant::now();
+            let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
+                |_| !q.stream || crate::serve::held(c, &mut alive));
+            {
+                let mut st = stats.lock().unwrap();
+                if let Some(slot) = st.slot_list.first_mut() {
+                    slot.is_processing = false;
+                    slot.n_cache_tokens = m.toks.len();
+                    slot.n_ctx_processed = m.toks.len();
+                }
+            }
+            let raw = tok.decode(&out).unwrap_or_default();
+            let tools_allowed = q.tool_calls && !q.tools.is_empty();
+            let mut parsed = parse_reply(&raw, tools_allowed);
+            let mut stop_hit = stopped;
+            for s in &q.stop {
+                let cut = |v: &mut String| {
+                    if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
+                };
+                if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
+            }
+            let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
+                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
+                if q.stream { c["index"] = k.into(); }
+                c
+            }).collect();
+            let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+            let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
+            let timings = d.timings(t);
+            let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
+            let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
+            if q.stream {
+                if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
+                if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
+                if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
+                let mut last = chunk(json!({}), Some(done));
+                last["usage"] = usage.clone();
+                last["timings"] = timings;
+                let _ = write!(c, "data: {last}\n\n");
+                if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
+                let _ = write!(c, "data: [DONE]\n\n");
+            } else {
+                let mut message = json!({"role": "assistant", "content": parsed.content});
+                if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
+                if !calls.is_empty() { message["tool_calls"] = calls.into(); }
+                let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+                crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+            }
+            Ok(d)
+        }) as Worker<'a>]);
+    }
+
+    // Multi-slot continuous-batching path (`--parallel N`, N >= 2).
+    let mut slots: Vec<MuseSeq<'a>> = (1..count)
+        .map(|_| MuseSeq { model: m.new_slot(), owner: None, has_images: false, used: 0 })
+        .collect();
+    slots.push(MuseSeq { model: m, owner: None, has_images: false, used: 0 });
+    let batcher = Arc::new(MuseBatcher::new(slots, tok.eos_ids()));
+
+    struct MuseLeaderGuard<'b, 'a>(&'b MuseBatcher<'a>);
+    impl Drop for MuseLeaderGuard<'_, '_> {
+        fn drop(&mut self) {
+            let mut q = self.0.queue.lock().unwrap();
+            q.leader = false;
+            self.0.cv.notify_all();
         }
-        let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
-        let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
-        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
-        if q.stream {
-            if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
-            if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
-            if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage.clone();
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
-        } else {
-            let mut message = json!({"role": "assistant", "content": parsed.content});
-            if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
-            if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
+    }
+
+    Ok((0..count)
+        .map(|_| {
+            let projector = projector.clone();
+            let (stats, batcher) = (stats.clone(), batcher.clone());
+            Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+                let (mut grids, mut embs) = (vec![], vec![]);
+                for msg in &q.messages {
+                    for src in &msg.images {
+                        let p = projector.as_ref().context("this server has no --mmproj")?;
+                        let img = crate::vision::load_image(src)?;
+                        let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+                        grids.push((nx, ny));
+                        embs.push(feats);
+                    }
+                }
+                let has_images = !grids.is_empty();
+                let effort = effort_for(Some(q.think.unwrap_or(think_default)), q.reasoning_effort.as_deref());
+                let text = render(&q.messages, &q.tools, effort);
+                let seq_ref = prompt_seq(tok, &text, has_images.then_some((&grids[..], &embs[..])))?;
+                let prompt_len = seq_ref.len();
+                ensure!(prompt_len > 0, "cannot encode prompt");
+                ensure!(prompt_len < max_ctx, "{}", crate::serve::too_long(prompt_len, max_ctx));
+                let owned_seq: Vec<(u32, Option<Vec<f32>>)> = seq_ref
+                    .into_iter()
+                    .map(|(id, e)| (id, e.map(|s| s.to_vec())))
+                    .collect();
+                let lim = crate::grammar::Constraint::new(q, tok)?;
+                let max_tokens = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - prompt_len);
+                let t = std::time::Instant::now();
+                if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = std::sync::mpsc::channel::<MuseEvent>();
+                {
+                    let mut qs = batcher.queue.lock().unwrap();
+                    qs.incoming.push_back(MusePending {
+                        owner: q.owner,
+                        seq: owned_seq,
+                        has_images,
+                        max_tokens,
+                        lim,
+                        cancel: cancel.clone(),
+                        tx,
+                    });
+                    batcher.cv.notify_all();
+                }
+
+                let mut out: Vec<u32> = Vec::new();
+                let mut keep_seq = 0usize;
+                let mut prefill_s = 0.0f64;
+                let mut stopped = false;
+                let mut finished = false;
+                let mut alive = std::time::Instant::now();
+
+                let mut handle_ev = |ev: MuseEvent, c: &mut std::net::TcpStream, alive: &mut std::time::Instant| -> bool {
+                    match ev {
+                        MuseEvent::PrefillDone { cached, prefill_s: ps } => {
+                            keep_seq = cached;
+                            prefill_s = ps;
+                            false
+                        }
+                        MuseEvent::Token(tok_id) => {
+                            out.push(tok_id);
+                            if q.stream && !crate::serve::held(c, alive) {
+                                cancel.store(true, Relaxed);
+                            }
+                            if !q.stop.is_empty() {
+                                let raw = tok.decode(&out).unwrap_or_default();
+                                if q.stop.iter().any(|s| !s.is_empty() && raw.contains(s.as_str())) {
+                                    cancel.store(true, Relaxed);
+                                }
+                            }
+                            false
+                        }
+                        MuseEvent::Done { stopped: st } => {
+                            stopped = st;
+                            true
+                        }
+                    }
+                };
+
+                while !finished {
+                    while let Ok(ev) = rx.try_recv() {
+                        if handle_ev(ev, c, &mut alive) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if finished { break; }
+                    let became_leader = {
+                        let mut qs = batcher.queue.lock().unwrap();
+                        if !qs.leader {
+                            qs.leader = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if became_leader {
+                        let _guard = MuseLeaderGuard(&batcher);
+                        batcher.run_one_tick(&stats);
+                    } else {
+                        match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                            Ok(ev) => {
+                                if handle_ev(ev, c, &mut alive) {
+                                    finished = true;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if q.stream && !crate::serve::held(c, &mut alive) {
+                                    cancel.store(true, Relaxed);
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+
+                let raw = tok.decode(&out).unwrap_or_default();
+                let tools_allowed = q.tool_calls && !q.tools.is_empty();
+                let mut parsed = parse_reply(&raw, tools_allowed);
+                let mut stop_hit = stopped;
+                for s in &q.stop {
+                    let cut = |v: &mut String| {
+                        if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
+                    };
+                    if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
+                }
+                let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
+                    let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
+                    if q.stream { c["index"] = k.into(); }
+                    c
+                }).collect();
+                let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+                let d = crate::serve::Done { prompt: prompt_len, cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: None };
+                let timings = d.timings(t);
+                let usage = json!({"prompt_tokens": prompt_len, "completion_tokens": out.len(), "total_tokens": prompt_len + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
+                let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
+                if q.stream {
+                    if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
+                    if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
+                    if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
+                    let mut last = chunk(json!({}), Some(done));
+                    last["usage"] = usage.clone();
+                    last["timings"] = timings;
+                    let _ = write!(c, "data: {last}\n\n");
+                    if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
+                    let _ = write!(c, "data: [DONE]\n\n");
+                } else {
+                    let mut message = json!({"role": "assistant", "content": parsed.content});
+                    if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
+                    if !calls.is_empty() { message["tool_calls"] = calls.into(); }
+                    let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+                    crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+                }
+                Ok(d)
+            }) as Worker<'a>
+        })
+        .collect())
 }
 
 #[cfg(test)]

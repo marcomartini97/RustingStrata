@@ -140,6 +140,7 @@ fn shape_matches(stored: &[u64], expected: &[u64]) -> bool {
     stored.strip_prefix(expected).is_some_and(|tail| tail.iter().all(|&d| d == 1))
 }
 
+#[derive(Clone)]
 struct Layer<'a> {
     attn_norm: Vec<f32>,
     wq: Mat<'a>,
@@ -169,6 +170,7 @@ pub struct MuseModel<'a> {
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     layers: Vec<Layer<'a>>,
+    layer_card: Vec<usize>,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
     /// Absolute position of row 0 of each layer's K/V cache (sliding-window layers drop old rows).
@@ -184,9 +186,37 @@ enum Want { None, Last, All }
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        let budgets: Vec<usize> = crate::deepseek::mat::dev::get()
+            .map(|d| d.lock().unwrap().part_budgets())
+            .unwrap_or_default();
+        let split_env = std::env::var("STRATA_SPLIT").ok();
+        let layer_card = crate::nemochonk::plan_layer_cards(cfg.n_layer, &budgets, split_env.as_deref())?;
+        if budgets.len() > 1 {
+            let mut summary = Vec::new();
+            for c in 0..budgets.len() {
+                let first = layer_card.iter().position(|&x| x == c);
+                let last = layer_card.iter().rposition(|&x| x == c);
+                if let (Some(a), Some(b)) = (first, last) {
+                    summary.push(format!("GPU {c} [{a}..={b}] ({} layers)", b - a + 1));
+                }
+            }
+            crate::say!(
+                "muse-glimmer: tensor split across {} GPUs: {}",
+                budgets.len(),
+                summary.join(", ")
+            );
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
-            let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
+            let card = layer_card[il];
+            let m = |n: &str| {
+                let name = format!("blk.{il}.{n}");
+                if budgets.len() > 1 {
+                    Mat::load_dense_budgeted_on(g, &name, card).with_context(|| name)
+                } else {
+                    Mat::load(g, &name).with_context(|| name)
+                }
+            };
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
@@ -205,12 +235,23 @@ impl<'a> MuseModel<'a> {
                 post_ffw_norm: v("post_ffw_norm.weight")?,
             });
         }
+        let last_card = layer_card.last().copied().unwrap_or(0);
+        let out_w = if budgets.len() > 1 {
+            let mut ow = Mat::load_dense_budgeted_on(g, "output.weight", last_card)?;
+            if ow.gpu.is_none() {
+                ow = Mat::load_dense_budgeted(g, "output.weight")?;
+            }
+            ow
+        } else {
+            Mat::load(g, "output.weight")?
+        };
         let n = cfg.n_layer;
         Ok(Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             layers,
+            layer_card,
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
             cache_base: vec![0; n],
@@ -219,6 +260,40 @@ impl<'a> MuseModel<'a> {
             pending_feats: Vec::new(),
             cfg,
         })
+    }
+
+    /// Create an independent sequence slot sharing all immutable weights and GPU uploads, with
+    /// fresh per-layer K/V caches for continuous-batching `--parallel` serving.
+    pub fn new_slot(&self) -> Self {
+        let n = self.cfg.n_layer;
+        Self {
+            cfg: self.cfg.clone(),
+            tok_embd: self.tok_embd,
+            out_norm: self.out_norm.clone(),
+            out_w: self.out_w,
+            layers: self.layers.clone(),
+            layer_card: self.layer_card.clone(),
+            k_cache: (0..n).map(|_| Vec::new()).collect(),
+            v_cache: (0..n).map(|_| Vec::new()).collect(),
+            cache_base: vec![0; n],
+            toks: Vec::new(),
+            capture_layers: self.capture_layers.clone(),
+            pending_feats: Vec::new(),
+        }
+    }
+
+    /// Number of leading tokens of `ids` this slot can reuse without resetting.
+    pub fn reusable(&self, ids: &[u32]) -> usize {
+        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
+            self.toks.len()
+        } else {
+            0
+        }
+    }
+
+    /// GPU index assigned to each layer (`0..n_layer`).
+    pub fn layer_cards(&self) -> &[usize] {
+        &self.layer_card
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -452,6 +527,155 @@ impl<'a> MuseModel<'a> {
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.step_opt(tok, true) }
 
+    /// True batched decode across `B = slots.len()` independent sequences simultaneously:
+    /// reads all 8 dense matrices per layer and `lm_head` ONCE from VRAM for all `B` tokens,
+    /// applies each sequence's own RoPE position and K/V cache, and runs all `B` attention lookups
+    /// in parallel across CPU cores.
+    pub fn step_batch(slots: &mut [&mut Self], toks: &[u32]) -> Vec<Vec<f32>> {
+        assert_eq!(slots.len(), toks.len());
+        let nt = slots.len();
+        if nt == 0 {
+            return Vec::new();
+        }
+        if nt == 1 {
+            return vec![slots[0].step(toks[0])];
+        }
+        let cfg = slots[0].cfg.clone();
+        let n = cfg.n_embd;
+        let nf = cfg.n_ff;
+        let eps = cfg.eps;
+        let post_eps = cfg.post_eps;
+        let nh = cfg.n_head;
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let qw = nh * hd;
+        let kvw = nkv * hd;
+
+        let p0s: Vec<usize> = slots.iter().map(|s| s.toks.len()).collect();
+        for (s, &tok) in slots.iter_mut().zip(toks) {
+            s.toks.push(tok);
+        }
+
+        // Input embeddings + weightless RMS norm for all `nt` tokens.
+        let mut x = vec![0f32; nt * n];
+        {
+            let mut raw = vec![0f32; n];
+            let mut normed = vec![0f32; n];
+            let emb = slots[0].tok_embd;
+            for (t, &id) in toks.iter().enumerate() {
+                emb.row_into(id as usize, &mut raw);
+                rms_norm(&raw, eps, &mut normed);
+                x[t * n..(t + 1) * n].copy_from_slice(&normed);
+            }
+        }
+
+        let slot_angles: Vec<Vec<(f32, f32)>> = p0s
+            .iter()
+            .map(|&p0| rope_table(p0, 1, hd, cfg.rope_base))
+            .collect();
+        let mut tmp_n = vec![0f32; n];
+
+        for il in 0..cfg.n_layer {
+            let roped = cfg.rope[il];
+            // Pre-attention norm + batched Q, K, V, Gate projections (weights read ONCE for all B tokens).
+            let (mut q, mut k, v, mut gate) = {
+                let l = &slots[0].layers[il];
+                let mut nrm = vec![0f32; nt * n];
+                nrm.par_chunks_mut(n)
+                    .zip(x.par_chunks(n))
+                    .for_each(|(o, xi)| rms_norm_w(xi, &l.attn_norm, eps, o));
+                let nrefs: Vec<&[f32]> = nrm.chunks_exact(n).collect();
+                let q = matvec_rows(&l.wq, &nrefs);
+                let k = matvec_rows(&l.wk, &nrefs);
+                let v = matvec_rows(&l.wv, &nrefs);
+                let gate = matvec_rows(&l.wgate, &nrefs);
+                (q, k, v, gate)
+            };
+
+            // Per-sequence QK-norm + RoPE at each sequence's own position, then append K/V row.
+            {
+                let mut tmp = vec![0f32; hd];
+                let q_norm = slots[0].layers[il].q_norm.clone();
+                let k_norm = slots[0].layers[il].k_norm.clone();
+                for t in 0..nt {
+                    let row = &slot_angles[t];
+                    let qrow = &mut q[t * qw..(t + 1) * qw];
+                    for h in qrow.chunks_exact_mut(hd) {
+                        rms_norm_w(h, &q_norm, eps, &mut tmp);
+                        h.copy_from_slice(&tmp);
+                        if roped {
+                            rotate(h, row);
+                        }
+                    }
+                    let krow = &mut k[t * kvw..(t + 1) * kvw];
+                    for h in krow.chunks_exact_mut(hd) {
+                        rms_norm_w(h, &k_norm, eps, &mut tmp);
+                        h.copy_from_slice(&tmp);
+                        if roped {
+                            rotate(h, row);
+                        }
+                    }
+                    slots[t].k_cache[il].extend_from_slice(krow);
+                    slots[t].v_cache[il].extend_from_slice(&v[t * kvw..(t + 1) * kvw]);
+                }
+            }
+
+            // Run all `nt` independent attention lookups in parallel across CPU cores!
+            let att_per_seq: Vec<Vec<f32>> = slots
+                .par_iter()
+                .enumerate()
+                .map(|(t, s)| s.attention(il, &q[t * qw..(t + 1) * qw], p0s[t], 1))
+                .collect();
+            let mut att = Vec::with_capacity(nt * qw);
+            for a in att_per_seq {
+                att.extend_from_slice(&a);
+            }
+            for (a, g) in att.iter_mut().zip(&mut gate) {
+                *a *= sigmoid(*g);
+            }
+
+            // Batched output projection + post-attn norm + residual + batched FFN (weights read ONCE).
+            let l = &slots[0].layers[il];
+            let arefs: Vec<&[f32]> = att.chunks_exact(qw).collect();
+            let ao = matvec_rows(&l.wo, &arefs);
+            let mut an = vec![0f32; nt * n];
+            for t in 0..nt {
+                rms_norm_w(&ao[t * n..(t + 1) * n], &l.post_attn_norm, post_eps, &mut tmp_n);
+                let dst = &mut an[t * n..(t + 1) * n];
+                for j in 0..n {
+                    dst[j] = tmp_n[j] + x[t * n + j];
+                }
+            }
+            let mut fnrm = vec![0f32; nt * n];
+            fnrm.par_chunks_mut(n)
+                .zip(an.par_chunks(n))
+                .for_each(|(o, xi)| rms_norm_w(xi, &l.ffn_norm, eps, o));
+            let frefs: Vec<&[f32]> = fnrm.chunks_exact(n).collect();
+            let mut fg = matvec_rows(&l.ffn_gate, &frefs);
+            let fu = matvec_rows(&l.ffn_up, &frefs);
+            for (g, u) in fg.iter_mut().zip(&fu) {
+                *g = silu(*g) * *u;
+            }
+            let grefs: Vec<&[f32]> = fg.chunks_exact(nf).collect();
+            let fd = matvec_rows(&l.ffn_down, &grefs);
+            let mut xn = vec![0f32; nt * n];
+            for t in 0..nt {
+                rms_norm_w(&fd[t * n..(t + 1) * n], &l.post_ffw_norm, post_eps, &mut tmp_n);
+                let dst = &mut xn[t * n..(t + 1) * n];
+                for j in 0..n {
+                    dst[j] = tmp_n[j] + an[t * n + j];
+                }
+            }
+            x = xn;
+        }
+
+        for s in slots.iter_mut() {
+            s.trim_cache();
+        }
+        let rows_idx: Vec<usize> = (0..nt).collect();
+        slots[0].logits_for(&x, &rows_idx)
+    }
+
     pub fn step_embed(&mut self, tok: u32, emb: &[f32]) -> Vec<f32> {
         self.forward_seq(&[(tok, Some(emb))], Want::Last).into_iter().next().unwrap_or_default()
     }
@@ -575,6 +799,7 @@ mod tests {
         let rows = cfg.window + 255;
         let mut m = MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
+            layer_card: vec![0],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
             cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
         };
@@ -613,5 +838,94 @@ mod tests {
         assert_eq!((acc, idx), (vec![1], 1));
         let (acc, idx) = greedy_accepted_prefix(&draft, &[one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
+    }
+
+    #[test]
+    fn step_batch_matches_solo_step_across_different_positions() {
+        let cfg = MuseConfig {
+            n_layer: 2, n_ctx: 128, n_ctx_train: 128, n_embd: 8, n_ff: 8, n_head: 2, n_head_kv: 1,
+            head_dim: 4, n_vocab: 8, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window: 4,
+            swa: vec![true, false], rope: vec![true, false], softcap: 30.0, logit_scale: 0.75, n_expert: 0,
+        };
+        let mk_w = |seed: u32, rows: usize, cols: usize| -> Vec<u8> {
+            (0..rows * cols)
+                .flat_map(|i| (((((i as u32 * 37 + seed * 13) % 29) as f32) - 14.0) * 0.05).to_le_bytes())
+                .collect()
+        };
+        let b_emb = mk_w(1, 8, 8);
+        let b_out = mk_w(2, 8, 8);
+        let b_q0 = mk_w(3, 8, 8);
+        let b_k0 = mk_w(4, 4, 8);
+        let b_v0 = mk_w(5, 4, 8);
+        let b_g0 = mk_w(6, 8, 8);
+        let b_o0 = mk_w(7, 8, 8);
+        let b_fg0 = mk_w(8, 8, 8);
+        let b_fu0 = mk_w(9, 8, 8);
+        let b_fd0 = mk_w(10, 8, 8);
+        let b_q1 = mk_w(11, 8, 8);
+        let b_k1 = mk_w(12, 4, 8);
+        let b_v1 = mk_w(13, 4, 8);
+        let b_g1 = mk_w(14, 8, 8);
+        let b_o1 = mk_w(15, 8, 8);
+        let b_fg1 = mk_w(16, 8, 8);
+        let b_fu1 = mk_w(17, 8, 8);
+        let b_fd1 = mk_w(18, 8, 8);
+        fn m(data: &[u8], rows: usize, cols: usize) -> Mat<'_> {
+            Mat {
+                data, ty: crate::quant::GgmlType::F32, rows, cols, cpu: true, gpu: None,
+                scale: 1.0, expert_stride: 0, nvfp4_scale_off: None,
+            }
+        }
+        let norm = |n: usize| vec![1.0; n];
+        let base = MuseModel {
+            cfg: cfg.clone(),
+            tok_embd: m(&b_emb, 8, 8),
+            out_norm: norm(8),
+            out_w: m(&b_out, 8, 8),
+            layers: vec![
+                Layer {
+                    attn_norm: norm(8), wq: m(&b_q0, 8, 8), wk: m(&b_k0, 4, 8), wv: m(&b_v0, 4, 8),
+                    wgate: m(&b_g0, 8, 8), wo: m(&b_o0, 8, 8), q_norm: norm(4), k_norm: norm(4),
+                    post_attn_norm: norm(8), ffn_norm: norm(8), ffn_gate: m(&b_fg0, 8, 8),
+                    ffn_up: m(&b_fu0, 8, 8), ffn_down: m(&b_fd0, 8, 8), post_ffw_norm: norm(8),
+                },
+                Layer {
+                    attn_norm: norm(8), wq: m(&b_q1, 8, 8), wk: m(&b_k1, 4, 8), wv: m(&b_v1, 4, 8),
+                    wgate: m(&b_g1, 8, 8), wo: m(&b_o1, 8, 8), q_norm: norm(4), k_norm: norm(4),
+                    post_attn_norm: norm(8), ffn_norm: norm(8), ffn_gate: m(&b_fg1, 8, 8),
+                    ffn_up: m(&b_fu1, 8, 8), ffn_down: m(&b_fd1, 8, 8), post_ffw_norm: norm(8),
+                },
+            ],
+            layer_card: vec![0, 1],
+            k_cache: vec![vec![], vec![]],
+            v_cache: vec![vec![], vec![]],
+            cache_base: vec![0, 0],
+            toks: vec![],
+            capture_layers: vec![],
+            pending_feats: vec![],
+        };
+
+        // Prefill 3 sequences to DIFFERENT lengths (1, 3, 6 -> exercises SWA window=4 and global layer).
+        let prefixes: [&[u32]; 3] = [&[1], &[2, 5, 3], &[0, 4, 6, 2, 7, 1]];
+        let step_toks: [[u32; 3]; 3] = [[3, 6, 4], [7, 1, 2], [5, 0, 3]];
+
+        let mut solo: Vec<MuseModel> = (0..3).map(|_| base.new_slot()).collect();
+        let mut batched: Vec<MuseModel> = (0..3).map(|_| base.new_slot()).collect();
+        for (i, p) in prefixes.iter().enumerate() {
+            solo[i].prefill(p);
+            batched[i].prefill(p);
+        }
+
+        for toks in step_toks {
+            let want: Vec<Vec<f32>> = solo.iter_mut().zip(toks).map(|(s, t)| s.step(t)).collect();
+            let [b0, b1, b2] = batched.as_mut_slice() else { unreachable!() };
+            let got = MuseModel::step_batch(&mut [b0, b1, b2], &toks);
+            assert_eq!(got.len(), 3);
+            for i in 0..3 {
+                assert_eq!(batched[i].toks, solo[i].toks);
+                let max_err = got[i].iter().zip(&want[i]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(max_err < 1e-5, "slot {i} max logit diff {max_err}");
+            }
+        }
     }
 }

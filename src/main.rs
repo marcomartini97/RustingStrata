@@ -844,6 +844,10 @@ impl Engine {
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
         if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
+        if self.device.len() > 1 {
+            let _ = split_arg(self.split.as_deref(), self.device.len())?;
+        }
+        if let Some(s) = &self.split { unsafe { std::env::set_var("STRATA_SPLIT", s) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         if let Some(f) = self.cpu_frac { unsafe { std::env::set_var("STRATA_DS_CPU_SHARE", format_cpu_frac(f)) } }
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
@@ -3756,7 +3760,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             // What `ds_env` set, so a `--router` load can start from it again.
-            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS", "STRATA_DS_CPU_SHARE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_SPLIT", "STRATA_FIXED_EXPERTS", "STRATA_DS_CPU_SHARE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
@@ -4126,7 +4130,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 let p = &target.path;
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
+                let (old, old_ctx, old_ds_devices, old_split) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"), std::env::var_os("STRATA_SPLIT"));
                 let o = s.opts.lock().unwrap().take();
                 // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
                 // a model without a section; this load's options from the page go on top. The page's projector choices stay.
@@ -4151,6 +4155,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         if !o["device"].is_null() {
                             // SAFETY: between loads, before the next model opens its GPUs.
                             unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
+                        }
+                        if !o["split"].is_null() {
+                            match &engine.split {
+                                Some(s) => unsafe { std::env::set_var("STRATA_SPLIT", s) },
+                                None => unsafe { std::env::remove_var("STRATA_SPLIT") },
+                            }
                         }
                         // `runner` also sets it, and calibrate runs before `runner`.
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())
@@ -4225,6 +4235,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         match old_ds_devices {
                             Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
                             None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+                        }
+                        match old_split {
+                            Some(v) => unsafe { std::env::set_var("STRATA_SPLIT", v) },
+                            None => unsafe { std::env::remove_var("STRATA_SPLIT") },
                         }
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         let _ = engine.own_margin();
@@ -6154,7 +6168,7 @@ impl Serving {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                 handle(c, q, Some(l), e, self, i, &mut next)));
             if res.is_err() { *end.lock().unwrap() = Some(Next::Stop); }
-            let res = res.unwrap_or_else(|_| Err(anyhow::anyhow!("DeepSeek worker panicked")));
+            let res = res.unwrap_or_else(|_| Err(anyhow::anyhow!("parallel worker panicked")));
             drop(hold);
             if let Some(a) = next { queue_action(&action, a); }
             if chat { *last.lock().unwrap() = Instant::now(); }
@@ -6957,8 +6971,23 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, mmproj, s.stats.clone())?,
-            rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
+            rusting_strata::nemochonk::ARCH => {
+                engine.ds_threads();
+                workers = rusting_strata::nemochonk::chat::workers(
+                    &g, &tok, &name, engine.sampler(), engine.seed,
+                    engine.thinking_budget, engine.think_default, mmproj,
+                    engine.parallel.max(1), s.stats.clone(),
+                )?;
+                workers.pop().unwrap()
+            }
+            rusting_strata::muse_glimmer::ARCH => {
+                engine.ds_threads();
+                workers = rusting_strata::muse_glimmer::workers(
+                    &g, &tok, &name, mmproj, engine.draft_model.clone(),
+                    engine.think_default, engine.parallel.max(1), s.stats.clone(),
+                )?;
+                workers.pop().unwrap()
+            }
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,

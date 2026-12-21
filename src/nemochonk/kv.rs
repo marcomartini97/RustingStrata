@@ -29,6 +29,13 @@ impl Cache {
             Self::Turbo(a) => a.clear(),
         }
     }
+    pub fn new_empty(&self) -> Self {
+        match self {
+            Self::Half(_) => Self::Half(Vec::new()),
+            Self::Q8(_) => Self::Q8(Vec::new()),
+            Self::Turbo(_) => Self::Turbo(Vec::new()),
+        }
+    }
     pub fn push(&mut self, x: &[f32]) {
         debug_assert_eq!(x.len(), 256);
         match self {

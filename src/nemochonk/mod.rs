@@ -30,6 +30,7 @@ const LAT: usize = 768;
 const FF: usize = 4096;
 const EPS: f32 = 1e-5;
 
+#[derive(Clone)]
 pub struct Config {
     pub n_layer: usize,
     pub n_expert: usize,
@@ -39,10 +40,12 @@ pub struct Config {
     logit_bias: bool,
     top: usize,
 }
+#[derive(Clone)]
 struct Read {
     w: Vec<f32>,
     norm: Vec<f32>,
 }
+#[derive(Clone)]
 struct Residual {
     read: Read,
     mix: Vec<f32>,
@@ -78,6 +81,12 @@ enum Mixer<'a> {
     Delta(Delta<'a>),
     Attention(Attention<'a>),
 }
+struct GpuExpTable {
+    exps: Vec<Option<(u32, u32)>>,
+    loaded: usize,
+    cap: usize,
+    card: usize,
+}
 struct Moe<'a> {
     mapped: bool,
     read: Read,
@@ -88,9 +97,7 @@ struct Moe<'a> {
     norm: Vec<f32>,
     up: Mat<'a>,
     down: Mat<'a>,
-    gpu_exps: Vec<Option<(u32, u32)>>,
-    gpu_loaded: usize,
-    gpu_cap: usize,
+    gpu_exps: std::sync::Arc<std::sync::Mutex<GpuExpTable>>,
 }
 struct Ffn<'a> {
     res: Residual,
@@ -112,13 +119,44 @@ pub struct Model<'a> {
     head: Read,
     output: Mat<'a>,
     layers: Vec<Layer<'a>>,
-    host: Option<HostCache>,
+    layer_card: Vec<usize>,
+    host: Option<std::sync::Arc<HostCache>>,
     lookup: Option<HostLookup>,
     overlap: bool,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
-    pipe: Option<device::GpuPipe>,
+    pipe: Option<std::sync::Arc<std::sync::Mutex<device::GpuPipe>>>,
+    gpu_guard: std::sync::Arc<std::sync::Mutex<()>>,
     expert_out: Vec<f32>,
     cpu_frac: Option<f64>,
+}
+
+/// Assign each of `n_layer` layers to a GPU index in `0..budgets.len()`, honoring an explicit
+/// `--split` / `STRATA_SPLIT` spec when given, else splitting proportionally to per-GPU budgets.
+pub(crate) fn plan_layer_cards(
+    n_layer: usize,
+    budgets: &[usize],
+    split_spec: Option<&str>,
+) -> Result<Vec<usize>> {
+    if budgets.len() <= 1 || n_layer == 0 {
+        return Ok(vec![0; n_layer]);
+    }
+    let shares: Vec<f64> = match split_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => crate::gpu_model::split_shares(spec, budgets.len())?,
+        None => budgets.iter().map(|&b| b.max(1) as f64).collect(),
+    };
+    let ends = crate::gpu_model::split_ends(&shares, n_layer);
+    let mut cards = Vec::with_capacity(n_layer);
+    for card in 0..budgets.len() {
+        let start = ends[card].min(n_layer);
+        let end = ends[card + 1].min(n_layer);
+        for _ in start..end {
+            cards.push(card);
+        }
+    }
+    while cards.len() < n_layer {
+        cards.push(budgets.len() - 1);
+    }
+    Ok(cards)
 }
 
 impl Drop for Model<'_> {
@@ -234,8 +272,32 @@ impl<'a> Model<'a> {
         for name in ["token_embd.weight", "output.weight"] {
             shape(g, name, &[D, vocab])?;
         }
+        let budgets: Vec<usize> = crate::deepseek::mat::dev::get()
+            .map(|d| d.lock().unwrap().part_budgets())
+            .unwrap_or_default();
+        let split_env = std::env::var("STRATA_SPLIT").ok();
+        let layer_card = plan_layer_cards(cfg.n_layer, &budgets, split_env.as_deref())?;
+        if budgets.len() > 1 {
+            let mut summary = Vec::new();
+            for c in 0..budgets.len() {
+                let first = layer_card.iter().position(|&x| x == c);
+                let last = layer_card.iter().rposition(|&x| x == c);
+                if let (Some(a), Some(b)) = (first, last) {
+                    summary.push(format!("GPU {c} [{a}..={b}] ({} layers)", b - a + 1));
+                }
+            }
+            crate::say!(
+                "nemochonk: tensor split across {} GPUs: {}",
+                budgets.len(),
+                summary.join(", ")
+            );
+        }
         let emb = Mat::load_host(g, "token_embd.weight")?;
-        let output = Mat::load_dense_budgeted(g, "output.weight")?;
+        let last_card = layer_card.last().copied().unwrap_or(0);
+        let mut output = Mat::load_dense_budgeted_on(g, "output.weight", last_card)?;
+        if output.gpu.is_none() && budgets.len() > 1 {
+            output = Mat::load_dense_budgeted(g, "output.weight")?;
+        }
         let vector = |name: &str, n: usize| -> Result<Vec<f32>> {
             shape(g, name, &[n])?;
             mat::vec_f32(g, name)
@@ -247,6 +309,7 @@ impl<'a> Model<'a> {
         let mapped = g.anon_spans().is_empty();
         let mut layers = Vec::new();
         for i in 0..cfg.n_layer {
+            let card = layer_card[i];
             let at = |k: &str| -> Result<usize> {
                 Ok(field(k)?
                     .as_arr()
@@ -259,7 +322,7 @@ impl<'a> Model<'a> {
             let m = |s: &str, x, y| -> Result<Mat<'a>> {
                 let n = weight(s);
                 shape(g, &n, &[x, y])?;
-                Mat::load_dense_budgeted(g, &n)
+                Mat::load_dense_budgeted_on(g, &n, card)
             };
             let v = |s: &str, n| vector(&weight(s), n);
             let res = |s: &str| -> Result<Residual> {
@@ -349,9 +412,12 @@ impl<'a> Model<'a> {
                         norm: v("ffn_routed_norm", LAT)?,
                         up: expert("ffn_up_exps", LAT, FF)?,
                         down: expert("ffn_down_exps", FF, LAT)?,
-                        gpu_exps: vec![None; cfg.n_expert],
-                        gpu_loaded: 0,
-                        gpu_cap: 0,
+                        gpu_exps: std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
+                            exps: vec![None; cfg.n_expert],
+                            loaded: 0,
+                            cap: 0,
+                            card,
+                        })),
                     };
                     Some(Ffn {
                         res: res("ffn")?,
@@ -381,7 +447,7 @@ impl<'a> Model<'a> {
             .collect::<Vec<_>>();
         // An anonymous arena already owns the weights, even with page-cache preload off.
         let host = if mapped {
-            HostCache::for_model(g, &lens, "NemoChonk")
+            HostCache::for_model(g, &lens, "NemoChonk").map(std::sync::Arc::new)
         } else {
             None
         };
@@ -393,40 +459,48 @@ impl<'a> Model<'a> {
         };
         #[cfg(not(target_os = "linux"))]
         let pool = None;
-        let pipe = device::GpuPipe::try_new(&layers, &head);
-        // Reserve unused GPU 0 weight budget for hot routed experts (CUDA only).
+        let pipe = device::GpuPipe::try_new(&layers, &head, &layer_card)
+            .map(|p| std::sync::Arc::new(std::sync::Mutex::new(p)));
+        // Reserve unused per-GPU weight budget for hot routed experts on each card (CUDA only).
         if pipe.is_some()
             && std::env::var("STRATA_NEMO_GPU_EXPS").as_deref() != Ok("0")
             && let Some(dev_mtx) = crate::deepseek::mat::dev::get()
         {
-            let moe_layers: Vec<(usize, usize)> = layers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| {
-                    let m = l.ffn.as_ref()?.moe.as_ref()?;
-                    (gpu_expert_ty(m.up.ty)
-                        && gpu_expert_ty(m.down.ty)
-                        && m.up.scale == 1.0
-                        && m.down.scale == 1.0)
-                        .then_some((
-                            i,
-                            m.up.expert_host(0, cfg.n_expert).data.len()
-                                + m.down.expert_host(0, cfg.n_expert).data.len(),
-                        ))
-                })
-                .collect();
-            if !moe_layers.is_empty() {
-                if let Some(per_layer) = std::env::var("STRATA_NEMO_GPU_EXPS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
+            let n_parts = dev_mtx.lock().unwrap().parts.len();
+            let explicit_cap = std::env::var("STRATA_NEMO_GPU_EXPS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok());
+            for card in 0..n_parts {
+                let moe_layers: Vec<(usize, usize)> = layers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| {
+                        if layer_card[i] != card {
+                            return None;
+                        }
+                        let m = l.ffn.as_ref()?.moe.as_ref()?;
+                        (gpu_expert_ty(m.up.ty)
+                            && gpu_expert_ty(m.down.ty)
+                            && m.up.scale == 1.0
+                            && m.down.scale == 1.0)
+                            .then_some((
+                                i,
+                                m.up.expert_host(0, cfg.n_expert).data.len()
+                                    + m.down.expert_host(0, cfg.n_expert).data.len(),
+                            ))
+                    })
+                    .collect();
+                if moe_layers.is_empty() {
+                    continue;
+                }
+                if let Some(per_layer) = explicit_cap {
                     for &(il, _) in &moe_layers {
-                        if let Some(m) = layers[il].ffn.as_mut().and_then(|f| f.moe.as_mut()) {
-                            m.gpu_cap = per_layer;
+                        if let Some(m) = layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref()) {
+                            m.gpu_exps.lock().unwrap().cap = per_layer;
                         }
                     }
                 } else {
-                    let left = dev_mtx.lock().unwrap().budget_left();
+                    let left = dev_mtx.lock().unwrap().part_budget_left(card);
                     // Keep 64 MiB inside the weight budget for runtime headroom (KV/scratch live
                     // outside the weight budget via STRATA_DS_GPU_FRACTION / margin).
                     let avail = left.saturating_sub(64 << 20);
@@ -441,8 +515,8 @@ impl<'a> Model<'a> {
                             } else {
                                 0
                             };
-                            if let Some(m) = layers[il].ffn.as_mut().and_then(|f| f.moe.as_mut()) {
-                                m.gpu_cap = base + extra;
+                            if let Some(m) = layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref()) {
+                                m.gpu_exps.lock().unwrap().cap = base + extra;
                             }
                         }
                     }
@@ -464,6 +538,7 @@ impl<'a> Model<'a> {
         Ok(Self {
             pool,
             pipe,
+            gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: Vec::new(),
             cpu_frac,
             host,
@@ -475,6 +550,7 @@ impl<'a> Model<'a> {
             output,
             head,
             layers,
+            layer_card,
         })
     }
 }
@@ -1188,6 +1264,68 @@ fn select_gpu_stream_experts(
     picked
 }
 
+/// Choose a small set of non-resident routed experts to stream to GPU during batched decode
+/// (`B >= 2`) so the remaining CPU experts fit into fewer full `n_threads`-wide waves and the
+/// heaviest shared experts (`count >= 2`) run on GPU in parallel with CPU `Moe::grouped`.
+fn select_batch_gpu_stream_experts(
+    count: &[usize],
+    resident: &[bool],
+    n_threads: usize,
+    cpu_frac: Option<f64>,
+    explicit: Option<(usize, usize)>,
+) -> Vec<usize> {
+    if n_threads == 0 {
+        return Vec::new();
+    }
+    if let Some((cap, min_tok)) = explicit {
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<(usize, usize)> = count
+            .iter()
+            .enumerate()
+            .filter(|&(e, &c)| c >= min_tok && !resident[e])
+            .map(|(e, &c)| (e, c))
+            .collect();
+        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        cands.truncate(cap);
+        return cands.into_iter().map(|(e, _)| e).collect();
+    }
+    if cpu_frac.is_some_and(|f| f >= 1.0) {
+        return Vec::new();
+    }
+    let mut cands: Vec<(usize, usize)> = count
+        .iter()
+        .enumerate()
+        .filter(|&(e, &c)| c > 0 && !resident[e])
+        .map(|(e, &c)| (e, c))
+        .collect();
+    let cpu_u = cands.len();
+    if cpu_u <= n_threads {
+        return Vec::new();
+    }
+    let waves = cpu_u / n_threads;
+    let rem = cpu_u % n_threads;
+    if rem == 0 {
+        return Vec::new();
+    }
+    // Only trim a small straggler tail so PCIe H2D stays hidden behind `waves` full CPU waves.
+    let max_trim = if let Some(frac) = cpu_frac.filter(|v| v.is_finite()) {
+        let gpu_frac = (1.0 - frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        ((cpu_u as f64 * gpu_frac).round() as usize).min(cpu_u)
+    } else {
+        (waves * 3).min(6)
+    };
+    if rem > max_trim {
+        return Vec::new();
+    }
+    // Offload highest-count shared experts first to save multiple dot products per weight copy
+    // and remove the heaviest multi-token stragglers from CPU waves.
+    cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    cands.truncate(rem);
+    cands.into_iter().map(|(e, _)| e).collect()
+}
+
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 #[inline(always)]
 unsafe fn sigmoid16(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
@@ -1399,7 +1537,17 @@ impl<'a> Moe<'a> {
                 use crate::quant::GgmlType;
                 self.up.ty == GgmlType::MXFP4 && self.down.ty == GgmlType::MXFP4
             };
-            if latent.len() < 32 * LAT
+            let min_tok = if cfg!(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "bmi2"
+            )) {
+                2
+            } else {
+                32
+            };
+            if latent.len() < min_tok * LAT
                 || cached
                 || !supported
                 || std::env::var_os("STRATA_CPU_REF").is_some()
@@ -1739,46 +1887,144 @@ impl<'a> Moe<'a> {
     }
 
     fn admit_gpu_experts(
-        &mut self,
+        &self,
         dev: &mut crate::deepseek::mat::dev::Dev,
         count: &[usize],
         cfg: &Config,
     ) {
-        if self.gpu_loaded >= self.gpu_cap {
+        let mut tbl = self.gpu_exps.lock().unwrap();
+        if tbl.loaded >= tbl.cap {
             return;
         }
+        let card = tbl.card;
         let mut cands: Vec<(usize, usize)> = count
             .iter()
             .enumerate()
-            .filter(|&(e, &c)| c >= 8 && self.gpu_exps[e].is_none())
+            .filter(|&(e, &c)| c >= 8 && tbl.exps[e].is_none())
             .map(|(e, &c)| (e, c))
             .collect();
         cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         for (e, _) in cands {
-            if self.gpu_loaded >= self.gpu_cap {
+            if tbl.loaded >= tbl.cap {
                 break;
             }
             let up = self.up.expert_host(e, cfg.n_expert);
             let down = self.down.expert_host(e, cfg.n_expert);
-            let Some(ug) = dev.upload_on(0, up.data, up.ty, up.rows, up.cols, up.scale) else {
-                self.gpu_cap = self.gpu_loaded;
+            let Some(ug) = dev.upload_on(card, up.data, up.ty, up.rows, up.cols, up.scale) else {
+                tbl.cap = tbl.loaded;
                 break;
             };
-            let Some(dg) = dev.upload_on(0, down.data, down.ty, down.rows, down.cols, down.scale)
+            let Some(dg) = dev.upload_on(card, down.data, down.ty, down.rows, down.cols, down.scale)
             else {
-                self.gpu_cap = self.gpu_loaded;
+                tbl.cap = tbl.loaded;
                 break;
             };
-            self.gpu_exps[e] = Some((ug, dg));
-            self.gpu_loaded += 1;
+            tbl.exps[e] = Some((ug, dg));
+            tbl.loaded += 1;
         }
     }
 }
-impl Model<'_> {
-    pub fn for_inference<'a>(g: &'a Gguf) -> Result<Model<'a>> {
+impl<'a> Model<'a> {
+    pub fn for_inference(g: &'a Gguf) -> Result<Model<'a>> {
         let mut m = Model::new(g)?;
         m.warm_host(g);
         Ok(m)
+    }
+
+    /// Create an independent sequence slot sharing all immutable weights, GPU uploads, transient
+    /// `GpuPipe` scratch, `HostCache`, and hot-expert residency table, with fresh recurrent Delta
+    /// states and Attention KV caches for `--parallel` serving.
+    pub fn new_slot(&self) -> Self {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let mixer = match &l.mixer {
+                    Mixer::Delta(d) => Mixer::Delta(Delta {
+                        resident: None,
+                        disabled: d.disabled,
+                        gate: d.gate,
+                        alpha: d.alpha,
+                        beta: d.beta,
+                        a: d.a.clone(),
+                        dt: d.dt.clone(),
+                        norm: d.norm.clone(),
+                        conv: d.conv.clone(),
+                        history: vec![0.; 3 * C],
+                        state: vec![0.; H * K * V],
+                    }),
+                    Mixer::Attention(a) => Mixer::Attention(Attention {
+                        prefix: None,
+                        ik: a.ik,
+                        iq: a.iq,
+                        proj: a.proj,
+                        kn: a.kn.clone(),
+                        kb: a.kb.clone(),
+                        qn: a.qn.clone(),
+                        qb: a.qb.clone(),
+                        index: Vec::new(),
+                        keys: a.keys.new_empty(),
+                        values: a.values.new_empty(),
+                    }),
+                };
+                let ffn = l.ffn.as_ref().map(|f| Ffn {
+                    res: f.res.clone(),
+                    up: f.up,
+                    down: f.down,
+                    moe: f.moe.as_ref().map(|m| Moe {
+                        mapped: m.mapped,
+                        read: m.read.clone(),
+                        router: m.router,
+                        bias: m.bias.clone(),
+                        compress: m.compress,
+                        expand: m.expand,
+                        norm: m.norm.clone(),
+                        up: m.up,
+                        down: m.down,
+                        gpu_exps: std::sync::Arc::clone(&m.gpu_exps),
+                    }),
+                });
+                Layer {
+                    res: l.res.clone(),
+                    qkv: l.qkv,
+                    output: l.output,
+                    mixer,
+                    ffn,
+                }
+            })
+            .collect();
+        Self {
+            cfg: self.cfg.clone(),
+            toks: Vec::new(),
+            emb: self.emb,
+            head: self.head.clone(),
+            output: self.output,
+            layers,
+            layer_card: self.layer_card.clone(),
+            host: self.host.clone(),
+            lookup: None,
+            overlap: self.overlap,
+            pool: self.pool.clone(),
+            pipe: self.pipe.clone(),
+            gpu_guard: std::sync::Arc::clone(&self.gpu_guard),
+            expert_out: Vec::new(),
+            cpu_frac: self.cpu_frac,
+        }
+    }
+
+    /// Number of leading tokens of `ids` this sequence can reuse without resetting (recurrent state
+    /// cannot be rolled back mid-sequence, so reuse requires `self.toks` to be a strict prefix of `ids`).
+    pub fn reusable(&self, ids: &[u32]) -> usize {
+        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
+            self.toks.len()
+        } else {
+            0
+        }
+    }
+
+    /// GPU index assigned to each layer (`0..n_layer`).
+    pub fn layer_cards(&self) -> &[usize] {
+        &self.layer_card
     }
 
     fn warm_host(&mut self, g: &Gguf) {
@@ -1838,6 +2084,476 @@ impl Model<'_> {
             self.forward(&[id], &[], false)
         }
     }
+
+    /// True batched decode across `B = slots.len()` independent sequences simultaneously:
+    /// reads every dense projection, shared FFN, router/latent, and `lm_head` weight ONCE for
+    /// all `B` tokens on GPU, steps each sequence's Delta recurrence and Attention KV cache
+    /// independently, and deduplicates shared routed experts across all `B` sequences on CPU+GPU.
+    pub fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Vec<Vec<f32>> {
+        assert_eq!(slots.len(), ids.len());
+        let n = slots.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![slots[0].step(ids[0])];
+        }
+        let pool = slots[0].pool.clone();
+        let mut run = || -> Option<Vec<Vec<f32>>> {
+            let gpu_guard = std::sync::Arc::clone(&slots[0].gpu_guard);
+            let _slot_lock = gpu_guard.lock().unwrap();
+            let got = Self::forward_batch_gpu_pipe(slots, ids)?;
+            for (s, &id) in slots.iter_mut().zip(ids) {
+                s.toks.push(id);
+            }
+            Some(got)
+        };
+        let batched = if let Some(pool) = pool {
+            pool.install(run)
+        } else {
+            run()
+        };
+        if let Some(out) = batched {
+            return out;
+        }
+        slots
+            .iter_mut()
+            .zip(ids)
+            .map(|(s, &id)| s.step(id))
+            .collect()
+    }
+
+    fn forward_batch_gpu_pipe(slots: &mut [&mut Self], ids: &[u32]) -> Option<Vec<Vec<f32>>> {
+        let n = slots.len();
+        let cfg = slots[0].cfg.clone();
+        let emb = slots[0].emb;
+        let output = slots[0].output;
+        let overlap = slots[0].overlap;
+        let host = slots[0].host.clone();
+        let pipe_mtx = slots[0].pipe.clone()?;
+        let dev_mtx = crate::deepseek::mat::dev::get()?;
+        let mut pipe_guard = pipe_mtx.lock().unwrap();
+        let pipe: &mut device::GpuPipe = &mut *pipe_guard;
+
+        let mut emb_flat = vec![0f32; n * D];
+        for (&id, dst) in ids.iter().zip(emb_flat.chunks_exact_mut(D)) {
+            emb.row_into(id as usize, dst);
+        }
+
+        {
+            let dev = dev_mtx.lock().unwrap();
+            // Verify every layer's dense weights are resident on its assigned GPU and Delta is enabled.
+            for (il, l) in slots[0].layers.iter().enumerate() {
+                let card = pipe.card_of(il);
+                let on_card = |m: &Mat| dev.resident_on(m, card);
+                if !l.qkv.iter().all(on_card) || !on_card(&l.output) {
+                    return None;
+                }
+                match &l.mixer {
+                    Mixer::Delta(d) => {
+                        if d.disabled || !on_card(&d.gate) || !on_card(&d.alpha) || !on_card(&d.beta) {
+                            return None;
+                        }
+                        if slots.iter().any(|s| matches!(&s.layers[il].mixer, Mixer::Delta(sd) if sd.disabled)) {
+                            return None;
+                        }
+                    }
+                    Mixer::Attention(a) => {
+                        if !on_card(&a.ik) {
+                            return None;
+                        }
+                    }
+                }
+                if let Some(f) = &l.ffn {
+                    if !on_card(&f.up) || !on_card(&f.down) {
+                        return None;
+                    }
+                    if let Some(m) = &f.moe
+                        && (!on_card(&m.router) || !on_card(&m.compress) || !on_card(&m.expand))
+                    {
+                        return None;
+                    }
+                }
+            }
+            if pipe.ensure(&dev, n, cfg.n_expert).is_err() {
+                return None;
+            }
+            if pipe.init_streams(&dev, &emb_flat, n).is_err() {
+                return None;
+            }
+        }
+
+        let _busy = host.as_ref().map(|h| h.busy());
+        let prof = nemo_prof_enabled();
+        let t_all = prof.then(std::time::Instant::now);
+        let mut p_prep = 0.0f64;
+        let mut p_main = 0.0f64;
+        let mut p_moe_wall = 0.0f64;
+        let mut p_moe_cpu = 0.0f64;
+        let mut p_moe_gpu = 0.0f64;
+        let mut p_finish = 0.0f64;
+        let mut p_res_exps = 0usize;
+        let mut p_stream_exps = 0usize;
+        let mut p_cpu_exps = 0usize;
+        let explicit_stream = explicit_gpu_stream_cfg();
+        // Opt-in: live RTX 2080 SUPER measurements showed PCIe-streamed straggler experts
+        // slower than leaving them on CPU (B=2 0.88x, B=4 1.10x vs 1.12x / 1.40x).
+        let batch_stream_on = std::env::var("STRATA_NEMO_BATCH_STREAM").as_deref() == Ok("1");
+        let cpu_frac = slots[0].cpu_frac;
+        let n_threads = rayon::current_num_threads();
+        let mut logits = Vec::new();
+        let mut latent = Vec::new();
+        let mut cpu_y = Vec::new();
+        let mut routes_buf: Vec<(usize, f32)> = Vec::new();
+        let mut inverse_buf: Vec<usize> = Vec::new();
+        let mut exp_out = Vec::new();
+        let mut prev_card = pipe.first_card();
+        let n_layer = slots[0].layers.len();
+
+        for il in 0..n_layer {
+            let card = pipe.card_of(il);
+            if card != prev_card {
+                let dev = dev_mtx.lock().unwrap();
+                pipe.transfer_streams(&dev, prev_card, card, n)
+                    .expect("NemoChonk batch multi-GPU stream transfer");
+                prev_card = card;
+            }
+            let has_moe = slots[0].layers[il]
+                .ffn
+                .as_ref()
+                .and_then(|f| f.moe.as_ref())
+                .is_some();
+            let qkv = slots[0].layers[il].qkv;
+            let l_out = slots[0].layers[il].output;
+
+            if has_moe {
+                {
+                    let t0 = prof.then(std::time::Instant::now);
+                    let dev = dev_mtx.lock().unwrap();
+                    let m = slots[0].layers[il].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                    pipe.prep_moe_into(
+                        &dev,
+                        il,
+                        m,
+                        n,
+                        cfg.n_expert,
+                        None,
+                        &mut logits,
+                        &mut latent,
+                    )
+                    .expect("NemoChonk batch prep_moe");
+                    if let Some(t) = t0 {
+                        p_prep += t.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+                {
+                    let t0 = prof.then(std::time::Instant::now);
+                    let (first, rest) = slots.split_first_mut().unwrap();
+                    let Layer { mixer, ffn, .. } = &mut first.layers[il];
+                    let ffn_ref = ffn.as_ref();
+                    let mut mixers: Vec<&mut Mixer<'_>> = Vec::with_capacity(n);
+                    mixers.push(mixer);
+                    for s in rest.iter_mut() {
+                        mixers.push(&mut s.layers[il].mixer);
+                    }
+                    pipe.enqueue_main_batch(
+                        dev_mtx,
+                        il,
+                        &mut mixers,
+                        qkv,
+                        l_out,
+                        ffn_ref,
+                        cfg.top,
+                        false,
+                    )
+                    .expect("NemoChonk batch enqueue_main");
+                    if !overlap {
+                        dev_mtx.lock().unwrap().parts[card]
+                            .be
+                            .sync()
+                            .expect("NemoChonk batch GPU sync");
+                    }
+                    if let Some(t) = t0 {
+                        p_main += t.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+
+                let m_ref = slots[0].layers[il].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                let exp_loaded = m_ref.gpu_exps.lock().unwrap().loaded;
+                let stream_enabled = batch_stream_on
+                    && match explicit_stream {
+                        Some((cap, _)) => cap > 0,
+                        None => cpu_frac.is_none_or(|f| f < 1.0),
+                    };
+                let use_gpu_hybrid = (exp_loaded > 0 || stream_enabled)
+                    && host.is_none()
+                    && gpu_expert_ty(m_ref.up.ty)
+                    && gpu_expert_ty(m_ref.down.ty)
+                    && m_ref.up.scale == 1.0
+                    && m_ref.down.scale == 1.0;
+
+                let routed_owned: Vec<f32>;
+                let mut gpu_combine_norm: Option<bool> = None;
+                let t_moe = prof.then(std::time::Instant::now);
+                let routed_latent: &[f32] = if use_gpu_hybrid {
+                    routes_buf.resize(n * cfg.n_used, (0usize, 0f32));
+                    let routes = &mut routes_buf[..n * cfg.n_used];
+                    for (dst, row) in routes
+                        .chunks_exact_mut(cfg.n_used)
+                        .zip(logits.chunks_exact(cfg.n_expert))
+                    {
+                        route_into(row, &m_ref.bias, &cfg, dst);
+                    }
+                    let mut count = [0usize; 512];
+                    let count_slice = &mut count[..cfg.n_expert];
+                    for &(e, _) in routes.iter() {
+                        count_slice[e] += 1;
+                    }
+                    let mut resident = [false; 512];
+                    let mut on_gpu = [false; 512];
+                    let mut res_ids = [None; 512];
+                    {
+                        let tbl = m_ref.gpu_exps.lock().unwrap();
+                        for e in 0..cfg.n_expert {
+                            if let Some(gids) = tbl.exps[e] {
+                                resident[e] = true;
+                                res_ids[e] = Some(gids);
+                                if count_slice[e] > 0 {
+                                    on_gpu[e] = true;
+                                    p_res_exps += 1;
+                                }
+                            }
+                        }
+                    }
+                    if stream_enabled {
+                        let streamed = select_batch_gpu_stream_experts(
+                            count_slice,
+                            &resident[..cfg.n_expert],
+                            n_threads,
+                            cpu_frac,
+                            explicit_stream,
+                        );
+                        p_stream_exps += streamed.len();
+                        for e in streamed {
+                            on_gpu[e] = true;
+                        }
+                    }
+                    let mut gpu_slot = [usize::MAX; 512];
+                    let mut gpu_jobs: Vec<device::GpuExpertJob<'_>> = Vec::new();
+                    let mut cpu_offsets = [0usize; 512];
+                    let mut cpu_total = 0usize;
+                    for e in 0..cfg.n_expert {
+                        let c = count_slice[e];
+                        if c == 0 {
+                            continue;
+                        }
+                        if on_gpu[e] {
+                            gpu_slot[e] = gpu_jobs.len();
+                            let up = m_ref.up.expert_host(e, cfg.n_expert);
+                            let down = m_ref.down.expert_host(e, cfg.n_expert);
+                            gpu_jobs.push(device::GpuExpertJob {
+                                pairs: Vec::with_capacity(c),
+                                resident: res_ids[e],
+                                up_data: up.data,
+                                down_data: down.data,
+                            });
+                        } else {
+                            p_cpu_exps += 1;
+                            cpu_offsets[e] = cpu_total;
+                            cpu_total += c;
+                        }
+                    }
+                    let mut cpu_order = vec![0usize; cpu_total];
+                    let mut cur = cpu_offsets;
+                    for (i, &(e, w)) in routes.iter().enumerate() {
+                        if on_gpu[e] {
+                            gpu_jobs[gpu_slot[e]]
+                                .pairs
+                                .push((i / cfg.n_used, i % cfg.n_used, w));
+                        } else {
+                            cpu_order[cur[e]] = i;
+                            cur[e] += 1;
+                        }
+                    }
+                    let has_streamed = gpu_jobs.iter().any(|j| j.resident.is_none());
+                    cpu_y.resize(n * LAT, 0.0);
+                    cpu_y.fill(0.0);
+                    inverse_buf.resize(routes.len(), usize::MAX);
+                    inverse_buf.fill(usize::MAX);
+                    let mut cpu_ms = 0.0f64;
+                    let mut run_cpu = || {
+                        let tc = prof.then(std::time::Instant::now);
+                        if cpu_order.is_empty() {
+                            return;
+                        }
+                        let fallback_b;
+                        let b: &[f32] = if m_ref
+                            .grouped(&latent, routes, &cpu_order, &cfg, false, &mut exp_out)
+                        {
+                            &exp_out[..cpu_order.len() * LAT]
+                        } else {
+                            let up: Vec<_> = cpu_order
+                                .iter()
+                                .map(|&i| m_ref.up.expert_host(routes[i].0, cfg.n_expert))
+                                .collect();
+                            let inputs: Vec<_> = cpu_order
+                                .iter()
+                                .map(|&i| &latent[(i / cfg.n_used) * LAT..][..LAT])
+                                .collect();
+                            let mut a = mat::matvec_many_cpu(&up, &inputs).unwrap_or_else(|| {
+                                up.iter()
+                                    .zip(inputs)
+                                    .flat_map(|(w, x)| rows(w, x))
+                                    .collect()
+                            });
+                            a.par_chunks_mut(FF).for_each(activate);
+                            let down: Vec<_> = cpu_order
+                                .iter()
+                                .map(|&i| m_ref.down.expert_host(routes[i].0, cfg.n_expert))
+                                .collect();
+                            let dinputs: Vec<_> = a.chunks_exact(FF).collect();
+                            fallback_b = mat::matvec_many_cpu(&down, &dinputs)
+                                .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
+                            &fallback_b
+                        };
+                        let inverse = &mut inverse_buf[..routes.len()];
+                        for (j, &i) in cpu_order.iter().enumerate() {
+                            inverse[i] = j;
+                        }
+                        for (t, o) in cpu_y.chunks_exact_mut(LAT).enumerate() {
+                            for i in t * cfg.n_used..(t + 1) * cfg.n_used {
+                                let j = inverse[i];
+                                if j != usize::MAX {
+                                    let w = routes[i].1;
+                                    for (v, a) in o.iter_mut().zip(&b[j * LAT..]) {
+                                        *v += w * a;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(t) = tc {
+                            cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+                        }
+                    };
+                    let mut gpu_ms = 0.0f64;
+                    let mut run_gpu = || -> bool {
+                        if gpu_jobs.is_empty() {
+                            return false;
+                        }
+                        let tg = prof.then(std::time::Instant::now);
+                        let dev = dev_mtx.lock().unwrap();
+                        let ok = pipe
+                            .run_experts_chunk_async(
+                                &dev,
+                                il,
+                                m_ref.up.ty,
+                                m_ref.down.ty,
+                                &gpu_jobs,
+                                n,
+                                cfg.n_expert,
+                                cfg.n_used,
+                            )
+                            .expect("NemoChonk batch GPU experts");
+                        if let Some(t) = tg {
+                            gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+                        }
+                        ok
+                    };
+                    // Resident-only GPU jobs enqueue asynchronously without blocking; only spawn
+                    // a helper thread when PCIe H2D streaming (`has_streamed`) runs in parallel.
+                    let has_gpu_y = if overlap && has_streamed {
+                        std::thread::scope(|s| {
+                            let gh = s.spawn(run_gpu);
+                            run_cpu();
+                            gh.join().expect("GPU batch expert thread")
+                        })
+                    } else {
+                        let g = run_gpu();
+                        run_cpu();
+                        g
+                    };
+                    p_moe_cpu += cpu_ms;
+                    p_moe_gpu += gpu_ms;
+                    gpu_combine_norm = Some(has_gpu_y);
+                    &cpu_y[..n * LAT]
+                } else {
+                    routed_owned = m_ref.run_cpu(
+                        &logits,
+                        &latent,
+                        &cfg,
+                        host.as_deref(),
+                        il,
+                        None,
+                        &mut exp_out,
+                    );
+                    &routed_owned
+                };
+                if let Some(t) = t_moe {
+                    p_moe_wall += t.elapsed().as_secs_f64() * 1e3;
+                }
+
+                {
+                    let tf = prof.then(std::time::Instant::now);
+                    let dev = dev_mtx.lock().unwrap();
+                    pipe.finish_moe(&dev, il, m_ref, routed_latent, n, gpu_combine_norm)
+                        .expect("NemoChonk batch finish_moe");
+                    if let Some(t) = tf {
+                        p_finish += t.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+            } else {
+                let (first, rest) = slots.split_first_mut().unwrap();
+                let Layer { mixer, ffn, .. } = &mut first.layers[il];
+                let ffn_ref = ffn.as_ref();
+                let mut mixers: Vec<&mut Mixer<'_>> = Vec::with_capacity(n);
+                mixers.push(mixer);
+                for s in rest.iter_mut() {
+                    mixers.push(&mut s.layers[il].mixer);
+                }
+                pipe.enqueue_main_batch(
+                    dev_mtx,
+                    il,
+                    &mut mixers,
+                    qkv,
+                    l_out,
+                    ffn_ref,
+                    cfg.top,
+                    true,
+                )
+                .expect("NemoChonk batch non_moe");
+            }
+        }
+
+        let last_all = {
+            let dev = dev_mtx.lock().unwrap();
+            pipe.finish_all(&dev, n).expect("NemoChonk batch finish_all")
+        };
+        drop(pipe_guard);
+        let logits_all = rows(&output, &last_all);
+        if let Some(t) = t_all {
+            static BATCH_COUNT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if BATCH_COUNT.fetch_add(1, Ordering::Relaxed) % 32 == 15 {
+                eprintln!(
+                    "[nemo-prof batch B={n}] total={:.2}ms prep={:.2} main={:.2} moe_wall={:.2} (cpu={:.2} gpu={:.2} res={p_res_exps} stream={p_stream_exps} cpu_e={p_cpu_exps}) finish={:.2}",
+                    t.elapsed().as_secs_f64() * 1e3,
+                    p_prep,
+                    p_main,
+                    p_moe_wall,
+                    p_moe_cpu,
+                    p_moe_gpu,
+                    p_finish,
+                );
+            }
+        }
+        let vocab = output.rows;
+        Some(
+            logits_all
+                .chunks_exact(vocab)
+                .map(|r| r.to_vec())
+                .collect(),
+        )
+    }
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
         self.prefill_images(ids, &[])
             .expect("text-only prefill has no image rows")
@@ -1885,6 +2601,8 @@ impl Model<'_> {
     fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Vec<f32> {
         let mut last = vec![];
         let mut features = images.iter();
+        let gpu_guard = std::sync::Arc::clone(&self.gpu_guard);
+        let shared_slots = std::sync::Arc::strong_count(&gpu_guard) > 1;
         for chunk in ids.chunks(self.chunk_size()) {
             let n = chunk.len();
             let mut emb_flat = vec![0.; n * D];
@@ -1895,6 +2613,10 @@ impl Model<'_> {
                     self.emb.row_into(id as usize, dst);
                 }
             }
+            // Serialize one forward chunk across parallel slots so shared transient GPU scratch
+            // and `GpuPipe` buffers stay race-free while concurrent requests interleave per chunk
+            // during prefill and per token during decode.
+            let _slot_lock = shared_slots.then(|| gpu_guard.lock().unwrap());
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n) {
                 if let Some(table) = &mut self.lookup {
                     table.advance(n);
@@ -1961,7 +2683,7 @@ impl Model<'_> {
                             &logits,
                             &latent,
                             &self.cfg,
-                            self.host.as_ref(),
+                            self.host.as_deref(),
                             il,
                             self.lookup.as_mut(),
                             &mut self.expert_out,
@@ -2025,21 +2747,24 @@ impl Model<'_> {
         let mut p_gpu_hits = 0usize;
         let mut p_cpu_misses = 0usize;
         let _busy = self.host.as_ref().map(|h| h.busy());
-        let pipe = self.pipe.as_mut()?;
+        let pipe_mtx = self.pipe.as_ref()?;
+        let mut pipe_guard = pipe_mtx.lock().unwrap();
+        let pipe: &mut device::GpuPipe = &mut *pipe_guard;
         let dev_mtx = crate::deepseek::mat::dev::get()?;
         {
             let dev = dev_mtx.lock().unwrap();
             if !self
                 .layers
                 .iter()
-                .all(|l| pipe.layer_eligible(&dev, l, n, self.cfg.top))
+                .enumerate()
+                .all(|(il, l)| pipe.layer_eligible(&dev, il, l, n, self.cfg.top))
             {
                 return None;
             }
             if pipe.ensure(&dev, n, self.cfg.n_expert).is_err() {
                 return None;
             }
-            if pipe.init_streams(&*dev.parts[0].be, emb_flat, n).is_err() {
+            if pipe.init_streams(&dev, emb_flat, n).is_err() {
                 return None;
             }
         }
@@ -2051,7 +2776,15 @@ impl Model<'_> {
         let mut cpu_y = Vec::new();
         let mut routes_buf: Vec<(usize, f32)> = Vec::new();
         let mut inverse_buf: Vec<usize> = Vec::new();
+        let mut prev_card = pipe.first_card();
         for (il, l) in self.layers.iter_mut().enumerate() {
+            let card = pipe.card_of(il);
+            if card != prev_card {
+                let dev = dev_mtx.lock().unwrap();
+                pipe.transfer_streams(&dev, prev_card, card, n)
+                    .expect("NemoChonk multi-GPU stream transfer");
+                prev_card = card;
+            }
             let has_moe = l.ffn.as_ref().and_then(|f| f.moe.as_ref()).is_some();
             if has_moe {
                 let explicit_stream = explicit_gpu_stream_cfg();
@@ -2059,17 +2792,19 @@ impl Model<'_> {
                     Some((cap, _)) => cap > 0,
                     None => self.cpu_frac.is_none_or(|f| f < 1.0),
                 };
+                let (exp_loaded, exp_cap) = {
+                    let tbl = l.ffn.as_ref().unwrap().moe.as_ref().unwrap().gpu_exps.lock().unwrap();
+                    (tbl.loaded, tbl.cap)
+                };
                 let use_hybrid_chunk = n >= 32 && self.host.is_none() && {
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
                     gpu_expert_ty(m.up.ty)
                         && gpu_expert_ty(m.down.ty)
                         && m.up.scale == 1.0
                         && m.down.scale == 1.0
-                        && (m.gpu_cap > 0 || stream_enabled)
+                        && (exp_cap > 0 || stream_enabled)
                 };
-                let use_hybrid_decode = n == 1
-                    && self.host.is_none()
-                    && l.ffn.as_ref().unwrap().moe.as_ref().unwrap().gpu_loaded > 0;
+                let use_hybrid_decode = n == 1 && self.host.is_none() && exp_loaded > 0;
                 // Staged attention during prefill (n >= 32) runs heavy GPU indexer + Turbo4
                 // kernels; overlap it with CPU experts by default. Decode stays opt-in.
                 let defer_main = ((out_of_order_prefill && use_hybrid_chunk)
@@ -2122,7 +2857,7 @@ impl Model<'_> {
                             )
                             .expect("NemoChonk GPU enqueue_main");
                     if !self.overlap {
-                        dev_mtx.lock().unwrap().parts[0]
+                        dev_mtx.lock().unwrap().parts[card]
                             .be
                             .sync()
                             .expect("NemoChonk GPU sync");
@@ -2142,7 +2877,7 @@ impl Model<'_> {
                 let routed_owned: Vec<f32>;
                 let t_moe = prof.then(std::time::Instant::now);
                 let routed_latent: &[f32] = if use_hybrid_chunk {
-                    let m = l.ffn.as_mut().unwrap().moe.as_mut().unwrap();
+                    let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
                     routes_buf.resize(n * self.cfg.n_used, (0usize, 0f32));
                     let routes = &mut routes_buf[..n * self.cfg.n_used];
                     routes
@@ -2155,7 +2890,7 @@ impl Model<'_> {
                     for &(e, _) in routes.iter() {
                         count_slice[e] += 1;
                     }
-                    if m.gpu_loaded < m.gpu_cap {
+                    if exp_loaded < exp_cap {
                         let mut dev = dev_mtx.lock().unwrap();
                         m.admit_gpu_experts(&mut dev, count_slice, &self.cfg);
                     }
@@ -2164,11 +2899,16 @@ impl Model<'_> {
                     // resident experts, so skip PCIe-streamed experts to keep CPU and GPU balanced.
                     let mut resident = [false; 512];
                     let mut on_gpu = [false; 512];
-                    for e in 0..self.cfg.n_expert {
-                        if m.gpu_exps[e].is_some() {
-                            resident[e] = true;
-                            if count_slice[e] > 0 {
-                                on_gpu[e] = true;
+                    let mut res_ids = [None; 512];
+                    {
+                        let tbl = m.gpu_exps.lock().unwrap();
+                        for e in 0..self.cfg.n_expert {
+                            if let Some(ids) = tbl.exps[e] {
+                                resident[e] = true;
+                                res_ids[e] = Some(ids);
+                                if count_slice[e] > 0 {
+                                    on_gpu[e] = true;
+                                }
                             }
                         }
                     }
@@ -2198,7 +2938,7 @@ impl Model<'_> {
                             let down = m.down.expert_host(e, self.cfg.n_expert);
                             gpu_jobs.push(device::GpuExpertJob {
                                 pairs: Vec::with_capacity(c),
-                                resident: m.gpu_exps[e],
+                                resident: res_ids[e],
                                 up_data: up.data,
                                 down_data: down.data,
                             });
@@ -2307,12 +3047,13 @@ impl Model<'_> {
                                     .expect("NemoChonk staged attention"));
                         let dev = dev_mtx.lock().unwrap();
                         if is_attn && let Mixer::Attention(a) = mixer {
-                            a.finish_kvi(&*dev.parts[0].be, &pipe.kvi, n)
+                            a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                 .expect("NemoChonk GPU finish_attn_kvi");
                         }
                         let has_gpu_y = pipe
                             .run_experts_chunk_async(
                                 &dev,
+                                il,
                                 m_ref.up.ty,
                                 m_ref.down.ty,
                                 &gpu_jobs,
@@ -2355,12 +3096,15 @@ impl Model<'_> {
                     let mut gpu_slots = Vec::new();
                     let mut gpu_ids = Vec::new();
                     let mut cpu_slots = Vec::new();
-                    for (j, &(e, _)) in routes.iter().enumerate() {
-                        if let Some(ids) = m_ref.gpu_exps[e] {
-                            gpu_slots.push(j);
-                            gpu_ids.push(ids);
-                        } else {
-                            cpu_slots.push(j);
+                    {
+                        let tbl = m_ref.gpu_exps.lock().unwrap();
+                        for (j, &(e, _)) in routes.iter().enumerate() {
+                            if let Some(ids) = tbl.exps[e] {
+                                gpu_slots.push(j);
+                                gpu_ids.push(ids);
+                            } else {
+                                cpu_slots.push(j);
+                            }
                         }
                     }
                     p_gpu_hits += gpu_ids.len();
@@ -2413,11 +3157,11 @@ impl Model<'_> {
                                     .expect("NemoChonk staged attention"));
                         let dev = dev_mtx.lock().unwrap();
                         if is_attn && let Mixer::Attention(a) = mixer {
-                            a.finish_kvi(&*dev.parts[0].be, &pipe.kvi, n)
+                            a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                 .expect("NemoChonk GPU finish_attn_kvi");
                         }
                         let out = pipe
-                            .run_experts_decode(&dev, &gpu_ids, cfg_ref.n_expert)
+                            .run_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
                             .expect("NemoChonk GPU run_experts_decode");
                         (out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
                     };
@@ -2428,16 +3172,16 @@ impl Model<'_> {
                         {
                             let dev = dev_mtx.lock().unwrap();
                             if is_attn && let Mixer::Attention(a) = mixer {
-                                a.finish_kvi(&*dev.parts[0].be, &pipe.kvi, n)
+                                a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                     .expect("NemoChonk GPU finish_attn_kvi");
                             }
-                            pipe.launch_experts_decode(&dev, &gpu_ids, cfg_ref.n_expert)
+                            pipe.launch_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
                                 .expect("NemoChonk GPU launch_experts_decode");
                         }
                         let co = run_cpu_dec();
                         let go = {
                             let dev = dev_mtx.lock().unwrap();
-                            pipe.read_experts_decode(&dev, gpu_ids.len())
+                            pipe.read_experts_decode(&dev, il, gpu_ids.len())
                                 .expect("NemoChonk GPU read_experts_decode")
                         };
                         let gms = tg0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -2481,7 +3225,7 @@ impl Model<'_> {
                         &logits,
                         &latent,
                         &self.cfg,
-                        self.host.as_ref(),
+                        self.host.as_deref(),
                         il,
                         self.lookup.as_mut(),
                         &mut self.expert_out,
@@ -2495,7 +3239,7 @@ impl Model<'_> {
                     let tf = prof.then(std::time::Instant::now);
                     let dev = dev_mtx.lock().unwrap();
                     if is_attn && !attn_done {
-                        pipe.finish_attn_kvi(&*dev.parts[0].be, l, n)
+                        pipe.finish_attn_kvi(&dev, il, l, n)
                             .expect("NemoChonk GPU finish_attn_kvi");
                     }
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
@@ -2522,7 +3266,7 @@ impl Model<'_> {
                     .expect("NemoChonk GPU non_moe");
                 if is_attn {
                     let dev = dev_mtx.lock().unwrap();
-                    pipe.finish_attn_kvi(&*dev.parts[0].be, l, n)
+                    pipe.finish_attn_kvi(&dev, il, l, n)
                         .expect("NemoChonk GPU finish_attn_kvi");
                 }
                 if let Some(t) = tn {
@@ -2796,5 +3540,212 @@ mod tests {
             .fold(0., f32::max);
         assert!(err < 0.05, "max logit difference {err}");
         Ok(())
+    }
+
+    #[test]
+    fn plan_layer_cards_handles_single_proportional_and_explicit_splits() {
+        // Single GPU or CPU-only -> all layers on 0.
+        assert_eq!(plan_layer_cards(40, &[], None).unwrap(), vec![0; 40]);
+        assert_eq!(plan_layer_cards(40, &[8 << 30], None).unwrap(), vec![0; 40]);
+
+        // Two equal GPUs -> 20 / 20 split.
+        let eq = plan_layer_cards(40, &[8 << 30, 8 << 30], None).unwrap();
+        assert_eq!(eq.iter().filter(|&&c| c == 0).count(), 20);
+        assert_eq!(eq.iter().filter(|&&c| c == 1).count(), 20);
+        assert!(eq[..20].iter().all(|&c| c == 0) && eq[20..].iter().all(|&c| c == 1));
+
+        // Explicit --split 30,70 -> 12 / 28 split.
+        let sp = plan_layer_cards(40, &[8 << 30, 8 << 30], Some("30,70")).unwrap();
+        assert_eq!(sp.iter().filter(|&&c| c == 0).count(), 12);
+        assert_eq!(sp.iter().filter(|&&c| c == 1).count(), 28);
+        assert!(sp[..12].iter().all(|&c| c == 0) && sp[12..].iter().all(|&c| c == 1));
+
+        // Proportional to unequal VRAM budgets (1:3 -> 10 / 30).
+        let un = plan_layer_cards(40, &[4 << 30, 12 << 30], None).unwrap();
+        assert_eq!(un.iter().filter(|&&c| c == 0).count(), 10);
+        assert_eq!(un.iter().filter(|&&c| c == 1).count(), 30);
+
+        // Three GPUs with explicit 1,2,1 -> 10 / 20 / 10.
+        let three = plan_layer_cards(40, &[8 << 30; 3], Some("1,2,1")).unwrap();
+        assert_eq!(three.iter().filter(|&&c| c == 0).count(), 10);
+        assert_eq!(three.iter().filter(|&&c| c == 1).count(), 20);
+        assert_eq!(three.iter().filter(|&&c| c == 2).count(), 10);
+
+        // Wrong count of split shares must fail.
+        assert!(plan_layer_cards(40, &[8 << 30; 2], Some("30,30,40")).is_err());
+    }
+
+    #[test]
+    fn new_slot_isolates_sequence_state_and_shares_gpu_experts() {
+        use crate::quant::GgmlType;
+        let zeros = vec![0u8; 4 * D * 4];
+        let dummy = |rows, cols| Mat {
+            data: &zeros[..],
+            ty: GgmlType::F32,
+            rows,
+            cols,
+            cpu: true,
+            gpu: None,
+            scale: 1.0,
+            expert_stride: 0,
+            nvfp4_scale_off: None,
+        };
+        let exp_tbl = std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
+            exps: vec![None; 4],
+            loaded: 0,
+            cap: 2,
+            card: 1,
+        }));
+        let m0 = Model {
+            cfg: Config {
+                n_layer: 2,
+                n_expert: 4,
+                n_used: 2,
+                n_ctx: 128,
+                scale: 1.0,
+                logit_bias: false,
+                top: 64,
+            },
+            toks: vec![1, 2, 3],
+            emb: dummy(4, D),
+            head: Read { w: vec![1.; 3], norm: vec![1.; D] },
+            output: dummy(4, D),
+            layers: vec![
+                Layer {
+                    res: Residual { read: Read { w: vec![1.; 3], norm: vec![1.; D] }, mix: vec![0.; 9], write: vec![1.; 3] },
+                    qkv: [dummy(4, 4), dummy(4, 4), dummy(4, 4)],
+                    output: dummy(4, 4),
+                    mixer: Mixer::Delta(Delta {
+                        resident: None,
+                        disabled: false,
+                        gate: dummy(4, 4),
+                        alpha: dummy(4, 4),
+                        beta: dummy(4, 4),
+                        a: vec![0.; H],
+                        dt: vec![0.; H],
+                        norm: vec![1.; H * V],
+                        conv: vec![0.; 4 * C],
+                        history: vec![7.; 3 * C],
+                        state: vec![9.; H * K * V],
+                    }),
+                    ffn: None,
+                },
+                Layer {
+                    res: Residual { read: Read { w: vec![1.; 3], norm: vec![1.; D] }, mix: vec![0.; 9], write: vec![1.; 3] },
+                    qkv: [dummy(4, 4), dummy(4, 4), dummy(4, 4)],
+                    output: dummy(4, 4),
+                    mixer: Mixer::Attention(Attention {
+                        prefix: None,
+                        ik: dummy(4, 4),
+                        iq: dummy(4, 4),
+                        proj: dummy(4, 4),
+                        kn: vec![1.; K],
+                        kb: vec![0.; K],
+                        qn: vec![1.; D],
+                        qb: vec![0.; D],
+                        index: vec![3.; K],
+                        keys: kv::Cache::Turbo(vec![[1u8; 68]]),
+                        values: kv::Cache::Turbo(vec![[2u8; 68]]),
+                    }),
+                    ffn: Some(Ffn {
+                        res: Residual { read: Read { w: vec![1.; 3], norm: vec![1.; D] }, mix: vec![0.; 9], write: vec![1.; 3] },
+                        up: dummy(4, 4),
+                        down: dummy(4, 4),
+                        moe: Some(Moe {
+                            mapped: false,
+                            read: Read { w: vec![1.; 3], norm: vec![1.; D] },
+                            router: dummy(4, 4),
+                            bias: vec![0.; 4],
+                            compress: dummy(4, 4),
+                            expand: dummy(4, 4),
+                            norm: vec![1.; LAT],
+                            up: dummy(4, 4),
+                            down: dummy(4, 4),
+                            gpu_exps: std::sync::Arc::clone(&exp_tbl),
+                        }),
+                    }),
+                },
+            ],
+            layer_card: vec![0, 1],
+            host: None,
+            lookup: None,
+            overlap: true,
+            pool: None,
+            pipe: None,
+            gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
+            expert_out: vec![5.; 16],
+            cpu_frac: Some(0.6),
+        };
+
+        assert_eq!(m0.reusable(&[1, 2, 3, 4]), 3);
+        assert_eq!(m0.reusable(&[1, 2, 3]), 0);
+        assert_eq!(m0.reusable(&[1, 2, 9, 4]), 0);
+        assert_eq!(m0.layer_cards(), &[0, 1]);
+
+        let m1 = m0.new_slot();
+        assert!(m1.toks.is_empty());
+        assert!(m1.expert_out.is_empty());
+        assert_eq!(m1.layer_cards(), &[0, 1]);
+        assert_eq!(std::sync::Arc::strong_count(&m0.gpu_guard), 2);
+        // Delta state and Attention caches must start zeroed/empty in the new slot.
+        let Mixer::Delta(d1) = &m1.layers[0].mixer else { panic!("expected Delta") };
+        assert!(d1.state.iter().all(|&v| v == 0.) && d1.history.iter().all(|&v| v == 0.));
+        let Mixer::Attention(a1) = &m1.layers[1].mixer else { panic!("expected Attention") };
+        assert!(a1.index.is_empty());
+        assert!(matches!(&a1.keys, kv::Cache::Turbo(v) if v.is_empty()));
+        // Shared GPU expert residency table points to the same Arc.
+        let m1_exp = m1.layers[1].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&exp_tbl, &m1_exp.gpu_exps));
+        assert_eq!(m1_exp.gpu_exps.lock().unwrap().card, 1);
+    }
+
+    #[test]
+    fn select_batch_gpu_stream_experts_trims_straggler_waves_highest_count_first() {
+        let mut count = [0usize; 64];
+        let mut resident = [false; 64];
+        // 18 non-resident active experts on 16 threads -> trim 2 highest-count shared experts.
+        for e in 0..18 {
+            count[e] = 1;
+        }
+        count[5] = 2;
+        count[12] = 3;
+        resident[20] = true;
+        count[20] = 4; // already resident: must not be returned
+        assert_eq!(
+            select_batch_gpu_stream_experts(&count, &resident, 16, None, None),
+            vec![12, 5]
+        );
+
+        // Exact wave multiple (16) -> no streaming needed.
+        count[16] = 0;
+        count[17] = 0;
+        assert!(select_batch_gpu_stream_experts(&count, &resident, 16, None, None).is_empty());
+
+        // 36 non-resident active experts on 16 threads -> trim 4 highest-count experts (36 -> 32).
+        for e in 0..36 {
+            count[e] = 1;
+        }
+        count[2] = 4;
+        count[9] = 3;
+        count[20] = 4; // resident
+        count[25] = 2;
+        count[31] = 2;
+        // Total non-resident = 35 (e=20 is resident) -> 35 % 16 = 3 trimmed.
+        assert_eq!(
+            select_batch_gpu_stream_experts(&count, &resident, 16, None, None),
+            vec![2, 9, 25]
+        );
+
+        // Large remainder (28 on 16 threads -> rem=12 > max_trim=3) -> keep on CPU.
+        let mut count2 = [0usize; 64];
+        for e in 0..28 {
+            count2[e] = 1;
+        }
+        assert!(select_batch_gpu_stream_experts(&count2, &[false; 64], 16, None, None).is_empty());
+
+        // cpu_frac = 1.0 disables GPU streaming completely.
+        assert!(
+            select_batch_gpu_stream_experts(&count, &resident, 16, Some(1.0), None).is_empty()
+        );
     }
 }
