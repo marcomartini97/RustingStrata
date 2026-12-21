@@ -789,9 +789,10 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
-        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
-        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
+        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
+        // STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
@@ -1199,6 +1200,9 @@ impl GpuModel<'_> {
                         if mk & 2 != 0 {
                             g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                         }
+                    } else if ly.hc.is_some() {
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                         self.add_dense_lora(down, at(l.ge), 0, x, t)?;

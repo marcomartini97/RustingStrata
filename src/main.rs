@@ -3086,6 +3086,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: engine.think_default,
                     mmproj: mmproj.clone(),
@@ -3285,11 +3286,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 say!("n-gram RAM tier: {} MiB after {:.1} s", c.stats().0 >> 20, t.elapsed().as_secs_f64());
             }
             let mut results = Vec::with_capacity(pp.len());
-            for n in pp {
+            for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
                 // STRATA_BENCH_FORCED: decode the prose's continuation instead of the argmax, one token a step, so
                 // runs whose rounding differs still route the same tokens (a model larger than RAM depends on which).
                 let forced = if std::env::var_os("STRATA_BENCH_FORCED").is_some() { Some(prose(&tok, n + tg)?) } else { None };
+                // Match the model-specific benches. Keep first-use work out of the samples.
+                if depth == 0 {
+                    r.reset()?;
+                    r.prefill(&ids)?;
+                }
                 let (mut p, mut d) = (Vec::new(), Vec::new());
                 let (mut read, mut count) = (Some(0u64), 0u64);
                 for _ in 0..reps {
@@ -3608,6 +3614,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: think,
                     mmproj: mmproj.clone(),
@@ -4013,6 +4020,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             };
                             let mut data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "strata",
+                                "reasoning_efforts": efforts,
                                 "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                             })).collect();
                             // An admin key also sees the other models the server offers, by file name: a chat request
@@ -6934,7 +6942,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, mmproj, s.stats.clone())?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
     } else {
@@ -7322,8 +7330,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         }
         ("POST", "/api/hf/files") => {
             let repo = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["repo"].as_str().map(String::from)).unwrap_or_default();
-            match hf::list(&repo) {
-                Ok(f) => send(&mut w, "200 OK", json!({"files": f.into_iter().map(|(f, n)| json!({"file": f, "bytes": n})).collect::<Vec<_>>()})),
+            match hf::list_for_web(&repo) {
+                Ok(reply) => send(&mut w, "200 OK", reply),
                 Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})),
             }
         }
@@ -7806,7 +7814,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             };
             if anth {
-                let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
+                let sequence = if called { None } else { hold.stop_sequence() };
+                let reason = if called { "tool_use" } else if sequence.is_some() { "stop_sequence" }
+                    else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
@@ -7814,7 +7824,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
                     let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
-                        "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
+                        "stop_reason": reason, "stop_sequence": sequence, "usage": usage, "timings": timings}));
                 }
                 blocks.finish(&mut w, unsent_text)?;
                 for (k, u) in uses.iter().enumerate() {
@@ -7825,7 +7835,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     sse(&mut w, json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input}}))?;
                     sse(&mut w, json!({"type": "content_block_stop", "index": index}))?;
                 }
-                sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
+                sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
