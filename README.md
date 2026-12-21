@@ -78,6 +78,10 @@ updated with that package manager.
 
 - The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
   use.
+- CUDA automatically selects register-cached RMSNorm for unquantized output widths 2048, 4096 and 8192 on
+  Ada (SM 89) and Blackwell (SM 100, 103, 120 and 121). Aligned batches of at least 16384 elements use
+  vectorized add and SwiGLU when the length is divisible by two on Ada or four on Blackwell.
+  Set `STRATA_CUDA_MODERN=0` before startup to compare with the generic kernels.
 - CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
 - NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
   under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.

@@ -72,6 +72,44 @@ fn dequant_and_gemv_match_reference_for_every_type() {
 }
 
 #[test]
+fn modern_cuda_parity() {
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let gpu = &*gpu;
+        for n in [2048, 4096, 8192] {
+            let rows = 3;
+            let x = up(gpu, &xs(rows * n));
+            let y = up(gpu, &xs(rows * n));
+            let w = up(gpu, &xs(n));
+            let r = up(gpu, &xs(rows * n + 3)[3..]);
+            let q = gpu.zeros::<u8>(rows * n * 9 / 8).unwrap();
+            // Quantized output forces the original 512-thread kernel.
+            for (buf, xq) in [(&x, 0), (&y, q.addr())] {
+                gpu.rms_norm_q(buf.addr(), n, w.addr(), buf.addr(), n, n, rows, 1e-6, xq, r.addr()).unwrap();
+            }
+            assert_eq!(down::<f32>(gpu, &x), down::<f32>(gpu, &y));
+        }
+        // Compare a partial final vector block with a scalar launch on the same prefix.
+        let n = 16388;
+        let u = up(gpu, &xs(n + 4)[3..]);
+        for op in 0..3 {
+            let run = |len| {
+                let x = up(gpu, &xs(n + 1));
+                match op {
+                    0 => gpu.add(x.addr(), u.addr(), len),
+                    1 => gpu.swiglu(x.addr(), u.addr(), len),
+                    _ => gpu.swiglu_clamp(x.addr(), u.addr(), len, 0.5),
+                }.unwrap();
+                down::<f32>(gpu, &x)
+            };
+            let got = run(n);
+            assert_eq!(got[..n], run(n + 1)[..n]);
+            assert_eq!(got[n], xs(n + 1)[n]);
+        }
+    }
+}
+
+#[test]
 fn rms_norm_q_matches_quant_xq() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;

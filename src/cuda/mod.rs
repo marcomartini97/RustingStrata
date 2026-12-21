@@ -180,6 +180,8 @@ pub struct Gpu {
     qsa_auto_log: std::sync::OnceLock<Option<String>>,
     /// The environment's kernel-choice flags, read once at creation.
     flags: InkFlags,
+    /// Elements per pointwise thread. One selects the generic kernels.
+    vec_width: usize,
     /// The GPU has int8 tensor-core mma (sm_80+). Turing runs the prefill GEMM on the f16 path instead.
     pub int8_mma: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
@@ -655,6 +657,25 @@ fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> Stri
     if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
 }
 
+fn vector_width(cc: (i32, i32)) -> usize {
+    match cc {
+        (8, 9) => 2,
+        (10, 0 | 3) | (12, 0 | 1) => 4,
+        _ => 1,
+    }
+}
+
+fn vector_eligible(width: usize, x: u64, y: u64, n: usize) -> bool {
+    width > 1 && n >= 16384 && n % width == 0 && (x | y) % (4 * width as u64) == 0
+}
+
+fn append_modern(src: &mut String, width: usize) {
+    if width > 1 {
+        src.push_str(&format!("\n#define STRATA_VEC {width}\n"));
+        src.push_str(include_str!("ada_blackwell.cu"));
+    }
+}
+
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
 /// and may be launched. Volta (sm_70) does not: the s8 `mma` shapes need sm_80, so the kernels are compiled out of
 /// the sm_70 build (see the `#if __CUDA_ARCH__ >= 800` guards in kernels.cu) and dropped from the loaded name list.
@@ -1038,6 +1059,13 @@ impl Gpu {
         let src = if qsa_half { format!("#define QSA_HALF 1\n{src}") } else { src };
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
+        let vec_width = if std::env::var("STRATA_CUDA_MODERN").as_deref() == Ok("0") {
+            1
+        } else {
+            vector_width((maj, min))
+        };
+        let mut src = src;
+        append_modern(&mut src, vec_width);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
@@ -1059,6 +1087,10 @@ impl Gpu {
             "nemo_scores", "nemo_select", "nemo_attend", "nemo_l2", "nemo_scan", "nemo_gdp_norm", "nemo_relu_sqr",
             "minicpm5_moe_route", "minicpm5_router_topk", "minicpm5_sigmoid_mul",
         ].map(String::from));
+        if vec_width > 1 {
+            names.extend(["rms_cached", "add_vec", "swiglu_vec"].map(String::from));
+            crate::detail!("cuda device {device}: cached RMSNorm and float{vec_width} pointwise kernels");
+        }
         if qsa_tc {
             names.extend(["qsa_score_tc", "qsa_select_list", "attn_gather_tc"].map(String::from));
         }
@@ -1113,7 +1145,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1806,6 +1838,7 @@ impl Backend for Gpu {
             qsa_policy: self.qsa_policy,
             qsa_auto_log: std::sync::OnceLock::new(),
             int8_mma: self.int8_mma,
+            vec_width: self.vec_width,
             turing: self.turing,
             qsa_tc: self.qsa_tc,
             qsa_half: self.qsa_half,
@@ -2383,11 +2416,19 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
+        if self.vec_width > 1 && xq == 0 && matches!(n, 2048 | 4096 | 8192) {
+            launch!(self, "rms_cached", cfg((rows as u32, 1), 256, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, res, 1 as i32);
+            return Ok(());
+        }
         launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
     }
 
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        if self.vec_width > 1 && xq == 0 && matches!(n, 2048 | 4096 | 8192) {
+            launch!(self, "rms_cached", cfg(((nt * hc) as u32, 1), 256, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, hc as i32);
+            return Ok(());
+        }
         launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
         Ok(())
     }
@@ -2547,15 +2588,27 @@ impl Backend for Gpu {
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
+        if vector_eligible(self.vec_width, x, y, n) {
+            launch!(self, "add_vec", Self::grid(n / self.vec_width), x, y, n as i32);
+            return Ok(());
+        }
         launch!(self, "add", Self::grid(n), x, y, n as i32);
         Ok(())
     }
 
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        if vector_eligible(self.vec_width, g, u, n) {
+            launch!(self, "swiglu_vec", Self::grid(n / self.vec_width), g, u, n as i32, 0f32, 0i32);
+            return Ok(());
+        }
         launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
         Ok(())
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        if vector_eligible(self.vec_width, g, u, n) {
+            launch!(self, "swiglu_vec", Self::grid(n / self.vec_width), g, u, n as i32, lim, 1i32);
+            return Ok(());
+        }
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
@@ -3569,6 +3622,34 @@ mod tests {
         let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
         super::ptx(&lw, "sm_70", (7, 0)).expect("the GEMV_LOADW candidate must compile for sm_70");
         super::ptx(&lw, "sm_80", (8, 0)).expect("the GEMV_LOADW candidate must compile for sm_80");
+    }
+
+    #[test]
+    fn modern_dispatch() {
+        for cc in [(7, 5), (8, 6), (9, 0), (12, 2)] {
+            assert_eq!(super::vector_width(cc), 1);
+        }
+        assert_eq!(super::vector_width((8, 9)), 2);
+        for cc in [(10, 0), (10, 3), (12, 0), (12, 1)] {
+            assert_eq!(super::vector_width(cc), 4);
+        }
+        assert!(super::vector_eligible(2, 8, 16, 16384));
+        assert!(super::vector_eligible(4, 16, 32, 16384));
+        assert!(!super::vector_eligible(4, 16, 8, 16384));
+        assert!(!super::vector_eligible(4, 16, 16, 16385));
+        assert!(!super::vector_eligible(2, 16, 16, 1024));
+        assert!(!super::vector_eligible(1, 16, 16, 16384));
+    }
+
+    #[test]
+    fn modern_cubins() {
+        let Some(version) = super::nvrtc::version() else { return };
+        for (cc, arch, min) in [((8, 9), "sm_89", (11, 8)), ((12, 0), "sm_120", (12, 8)), ((10, 0), "sm_100", (12, 8))] {
+            if version < min { continue; }
+            let mut src = super::source(0, 0, false);
+            super::append_modern(&mut src, super::vector_width(cc));
+            super::nvrtc::cubin(&src, arch).unwrap_or_else(|e| panic!("{arch}: {e:#}"));
+        }
     }
 
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
