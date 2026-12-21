@@ -488,9 +488,18 @@ pub fn open_strata(path: &Path, moe: MoeOptions, head_only: bool) -> anyhow::Res
     let len = mmap.len();
     let counted = !head_only;
     if counted {
+        crate::weights::ram_budget();
+        #[cfg(target_os = "linux")]
+        crate::weights::warn_compressed_fs(path);
         crate::weights::register_mapping(len);
     }
-    backings.push((Backing::File { mmap, path: path.to_path_buf(), counted }, 0));
+    if counted && moe.arena && crate::gguf::arena_fits_total(len) {
+        drop(mmap);
+        let anon = crate::gguf::read_anon_path(path, len)?;
+        backings.push((Backing::Anon { mmap: anon, path: path.to_path_buf(), counted }, 0));
+    } else {
+        backings.push((Backing::File { mmap, path: path.to_path_buf(), counted }, 0));
+    }
     for (data, p) in owned_bufs {
         backings.push((Backing::Owned { data, path: p }, 0));
     }

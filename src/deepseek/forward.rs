@@ -1134,7 +1134,7 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
         pad_id: 0, token_map: vec![0, 1, 2, -1],
     };
     let data: Vec<_> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
-    let tab = Mat { data: &data, ty: crate::quant::GgmlType::F32, rows: 32, cols: 1, cpu: true, gpu: None, scale: 1. };
+    let tab = Mat { data: &data, ty: crate::quant::GgmlType::F32, rows: 32, cols: 1, cpu: true, gpu: None, scale: 1., expert_stride: 0, nvfp4_scale_off: None };
     let mut out = [0.; 2];
     let tokens = [1, 2, 1, 3, 2];
     for (pos, expected) in [[1., 17.], [0., 16.], [5., 17.], [0., 16.], [2., 18.]].into_iter().enumerate() {

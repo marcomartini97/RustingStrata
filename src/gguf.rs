@@ -114,6 +114,7 @@ pub(crate) fn exl3_slice(data: &[u8]) -> Option<crate::exl3::Exl3Slice> {
 /// Backing storage passed by foreign container loaders (`.basalt`, `.strata`) to `Gguf::from_foreign`.
 pub(crate) enum Backing {
     File { mmap: Mmap, path: PathBuf, counted: bool },
+    Anon { mmap: memmap2::MmapMut, path: PathBuf, counted: bool },
     Owned { data: Vec<u8>, path: PathBuf },
 }
 
@@ -603,6 +604,7 @@ impl Gguf {
             .into_iter()
             .map(|(b, off)| match b {
                 Backing::File { mmap, path, counted } => (Map(Bytes::File(mmap), path, counted), off),
+                Backing::Anon { mmap, path, counted } => (Map(Bytes::Anon(mmap), path, counted), off),
                 Backing::Owned { data, path } => (Map(Bytes::Owned(data), path, false), off),
             })
             .collect();
@@ -1388,6 +1390,20 @@ pub fn convert_safetensors_dflash_to_gguf(
 /// Whether the file fits in anonymous memory with 6 GiB to spare. Anonymous memory can be pinned for the GPU, which then reads some missed
 /// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
 fn arena_wanted(len: usize) -> bool { arena_fits(len, "this file") }
+
+/// Check whether `total_len` fits in anonymous RAM (`--arena`) and read `ram_budget` first.
+pub(crate) fn arena_fits_total(total_len: usize) -> bool {
+    crate::weights::ram_budget();
+    arena_fits(total_len, "the model")
+}
+
+/// Read a foreign container file into hugepage-advised anonymous RAM (`--arena`) and register it.
+pub(crate) fn read_anon_path(path: &Path, len: usize) -> anyhow::Result<memmap2::MmapMut> {
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let anon = read_anon(&f, len, path)?;
+    crate::weights::anon(&anon);
+    Ok(anon)
+}
 
 /// Whether `len` bytes (`what`) fit in available RAM with `ARENA_SPARE` left over; says so when they do not.
 fn arena_fits(len: usize, what: &str) -> bool {

@@ -219,7 +219,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 
     // A matrix's scalar `.scale` multiplies every row, and an expert cut out of it keeps it.
     let raw_exps = [&blk[..], &blk[..]].concat();
-    let mat3d = rusting_strata::deepseek::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0 };
+    let mat3d = rusting_strata::deepseek::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0, expert_stride: 0, nvfp4_scale_off: None };
     let mut r1 = [0f32; 64];
     mat3d.expert_host(1, 2).row_into(0, &mut r1);
     assert_eq!(r1[0], -4.0);
@@ -238,7 +238,7 @@ fn matvec_many_cpu_matches_matvec() {
         (0..rows * cols / 32).flat_map(|_| [0x00, 0x38].into_iter().chain((0..32).map(|_| rnd())).collect::<Vec<u8>>()).collect()
     }).collect();
     let ms: Vec<Mat> = raw.iter().zip([1.0f32, -2.0, 0.25])
-        .map(|(d, scale)| Mat { data: d, ty: GgmlType::Q8_0, rows: d.len() / (cols / 32 * 34), cols, cpu: true, gpu: None, scale }).collect();
+        .map(|(d, scale)| Mat { data: d, ty: GgmlType::Q8_0, rows: d.len() / (cols / 32 * 34), cols, cpu: true, gpu: None, scale, expert_stride: 0, nvfp4_scale_off: None }).collect();
     let xs: Vec<Vec<f32>> = (0..3).map(|i| (0..cols).map(|j| ((i * 31 + j * 7) % 23) as f32 / 11.0 - 1.0).collect()).collect();
     let got = matvec_many_cpu(&ms, &xs.iter().map(|x| &x[..]).collect::<Vec<_>>()).expect("the integer dot takes Q8_0");
     let want: Vec<f32> = ms.iter().zip(&xs).flat_map(|(m, x)| { let mut y = vec![0f32; m.rows]; m.matvec(x, &mut y); y }).collect();

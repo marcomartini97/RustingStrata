@@ -15,7 +15,7 @@ fn nemo_staged_experts_overwrite_reused_scratch() {
     };
     let weights = [diagonal(1.0), diagonal(2.0), diagonal(-1.0)];
     let ms = weights.each_ref().map(|data| Mat {
-        data, ty: GgmlType::F32, rows: N, cols: N, cpu: true, gpu: None, scale: 1.0,
+        data, ty: GgmlType::F32, rows: N, cols: N, cpu: true, gpu: None, scale: 1.0, expert_stride: 0, nvfp4_scale_off: None,
     }.staged());
     for nt in [33, 3, 65, 1] {
         let x: Vec<_> = (0..nt * N).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
@@ -44,7 +44,7 @@ fn short_expert_batches_match_individual_rows() {
         for b in data.chunks_exact_mut(ty.block_bytes()) {
             b[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
         }
-        let m = Mat { data: &data, ty, rows, cols, cpu: true, gpu: None, scale: 0.75 };
+        let m = Mat { data: &data, ty, rows, cols, cpu: true, gpu: None, scale: 0.75, expert_stride: 0, nvfp4_scale_off: None };
         let xs: Vec<Vec<_>> = (0..15).map(|t| (0..cols).map(|i| ((i * 13 + t * 7) % 29) as f32 - 14.0).collect()).collect();
         let inputs: Vec<_> = xs.iter().map(Vec::as_slice).collect();
         let mut expected = vec![0.0; rows * xs.len()];

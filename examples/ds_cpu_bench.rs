@@ -14,7 +14,7 @@ const USED: usize = 6;
 const POOL: usize = 48;
 
 fn mat(data: &[u8], ty: GgmlType, rows: usize, cols: usize) -> Mat<'_> {
-    Mat { data, ty, rows, cols, cpu: true, gpu: None, scale: 1.0 }
+    Mat { data, ty, rows, cols, cpu: true, gpu: None, scale: 1.0, expert_stride: 0, nvfp4_scale_off: None }
 }
 
 /// Best of `reps` timed runs. STRATA_BENCH_GAP_US=N idles the calling thread N us before each run, as the GPU part

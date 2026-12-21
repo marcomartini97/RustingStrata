@@ -2676,6 +2676,8 @@ mod tests {
             scale: 1.,
             cpu: false,
             gpu: None,
+            expert_stride: 0,
+            nvfp4_scale_off: None,
         };
         let mut a = Attention {
             prefix: None,

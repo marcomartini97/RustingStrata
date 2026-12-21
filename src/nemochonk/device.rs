@@ -299,6 +299,8 @@ fn gpu_chain_matches_host_recurrence() -> Result<()> {
             cpu: false,
             scale: 1.,
             gpu: Some(gpu),
+            expert_stride: 0,
+            nvfp4_scale_off: None,
         })
     };
     let qkv = [
@@ -1788,6 +1790,8 @@ fn cuda_mxfp4_gemv_and_gemm_match_cpu() -> Result<()> {
         scale: 1.0,
         cpu: false,
         gpu: Some(id),
+        expert_stride: 0,
+        nvfp4_scale_off: None,
     };
     let m_cpu = Mat { gpu: None, ..m_gpu };
     drop(dev);

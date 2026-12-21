@@ -517,14 +517,28 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     }
 
     // Build backing storage vector.
+    let counted = !head_only && !vision_only;
+    if counted {
+        crate::weights::ram_budget();
+        #[cfg(target_os = "linux")]
+        crate::weights::warn_compressed_fs(path);
+    }
+    let total_part_bytes: usize = parts.iter().map(|op| op.mmap.len()).sum();
+    let use_arena = counted && moe.arena && crate::gguf::arena_fits_total(total_part_bytes);
     let mut backings: Vec<(Backing, usize)> = Vec::with_capacity(parts.len() + owned_bufs.len());
     for op in parts {
         let len = op.mmap.len();
-        let counted = !head_only && !vision_only;
         if counted {
             crate::weights::register_mapping(len);
         }
-        backings.push((Backing::File { mmap: op.mmap, path: op.path, counted }, 0));
+        if use_arena {
+            let p = op.path;
+            drop(op.mmap);
+            let anon = crate::gguf::read_anon_path(&p, len)?;
+            backings.push((Backing::Anon { mmap: anon, path: p, counted }, 0));
+        } else {
+            backings.push((Backing::File { mmap: op.mmap, path: op.path, counted }, 0));
+        }
     }
     for (data, p) in owned_bufs {
         backings.push((Backing::Owned { data, path: p }, 0));
@@ -964,9 +978,26 @@ fn register_standard_experts(
         .or_else(|| get_u("expert_latent_length"))
         .or_else(|| get_u("embedding_length"))
         .context("experts.layout: missing embedding_length")?;
-    let n_ff_exp = get_u("expert_feed_forward_length").context("experts.layout: missing expert_feed_forward_length")?;
+    let ff_exp_val = meta
+        .get(&format!("{arch}.expert_feed_forward_length"))
+        .context("experts.layout: missing expert_feed_forward_length")?;
+    let ff_exp_for = |il: usize| -> anyhow::Result<usize> {
+        if let Some(v) = ff_exp_val.as_u64() {
+            return Ok(v as usize);
+        }
+        if let Some(arr) = ff_exp_val.as_arr() {
+            if let Some(v) = arr.get(il).and_then(Value::as_u64).filter(|&x| x > 0) {
+                return Ok(v as usize);
+            }
+            if let Some(v) = arr.iter().filter_map(Value::as_u64).find(|&x| x > 0) {
+                return Ok(v as usize);
+            }
+        }
+        bail!("experts.layout: bad expert_feed_forward_length for layer {il}");
+    };
 
     for l in &lay.layers {
+        let n_ff_exp = ff_exp_for(l.layer)?;
         if l.is_exl3() {
             register_exl3_expert_layer(l, exp_sec, l.layer, n_embd, n_ff_exp, n_expert, lay.two_role, head_only, tensors, exl3_tables)?;
             continue;

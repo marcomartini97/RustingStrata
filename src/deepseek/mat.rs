@@ -692,7 +692,7 @@ pub(crate) mod dev {
         const NE: usize = 64;
         let data: Vec<_> = (0u32..(6 * NE) as u32).flat_map(u32::to_le_bytes).collect();
         let stack = |i: usize| Mat { data: &data[i*NE*4..(i+1)*NE*4], ty: GgmlType::F32, rows: NE,
-            cols: 1, cpu: false, gpu: None, scale: (i + 1) as f32 };
+            cols: 1, cpu: false, gpu: None, scale: (i + 1) as f32, expert_stride: 0, nvfp4_scale_off: None };
         let layers = [[stack(0), stack(1), stack(2)], [stack(3), stack(4), stack(5)]];
         let order: Vec<Vec<usize>> = [0, 0, 17, 13, 29, 28, 6, 21].map(|start| (start..start+32).collect()).into();
         let grouped = [0, 2, 4, 6, 1, 3, 5, 7];
@@ -2763,6 +2763,10 @@ pub struct Mat<'a> {
     /// Multiplier of every value: the scalar F32 `<stem>.scale` of the file, else 1. A per-expert `.scale` (one value
     /// per expert) is not read here: the forward that owns the experts applies it (`inkling2::forward`).
     pub scale: f32,
+    /// Byte stride between consecutive experts for interleaved `.basalt` 3-D expert tensors (0 = contiguous).
+    pub expert_stride: usize,
+    /// Optional byte offset from an expert's slice start to its FP32 NVFP4 global scale.
+    pub nvfp4_scale_off: Option<usize>,
 }
 
 impl<'a> Mat<'a> {
@@ -2776,7 +2780,7 @@ impl<'a> Mat<'a> {
         let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
         let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) || cols % 32 != 0 { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
-        Ok(Mat { data, ty, rows, cols, cpu, gpu, scale })
+        Ok(Mat { data, ty, rows, cols, cpu, gpu, scale, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
     }
 
     /// A validated dense projection, including GGUF matrices padded with trailing singleton axes.
@@ -2801,7 +2805,7 @@ impl<'a> Mat<'a> {
         let data = g.bytes(t);
         let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
-        Ok(Mat { data, ty, rows, cols, cpu, gpu: None, scale })
+        Ok(Mat { data, ty, rows, cols, cpu, gpu: None, scale, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
     }
 
     /// Like `load` for a matrix used as `n` row groups (grouped output projection): each group gets its own VRAM copy.
@@ -2864,19 +2868,20 @@ impl<'a> Mat<'a> {
                 cpu: self.cpu,
                 gpu: None,
                 scale: self.scale,
+                expert_stride: 0,
+                nvfp4_scale_off: None,
             };
         }
         let sz = rows * self.ty.row_bytes(self.cols as u64);
-        if self.data.len() == n_expert * sz {
-            return Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale };
+        if self.expert_stride == 0 {
+            return Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale, expert_stride: 0, nvfp4_scale_off: None };
         }
-        let (stride, scale_off) = crate::gguf::strided_layout(self.data, sz);
-        let off = e * stride;
-        let scale = match scale_off {
+        let off = e * self.expert_stride;
+        let scale = match self.nvfp4_scale_off {
             Some(so) => self.scale * f32::from_le_bytes(self.data[off + so..off + so + 4].try_into().unwrap()),
             None => self.scale,
         };
-        Mat { data: &self.data[off..off + sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale }
+        Mat { data: &self.data[off..off + sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale, expert_stride: 0, nvfp4_scale_off: None }
     }
 
     /// Whether this matrix has no VRAM copy and must be read from the mapped file (CPU or staged expert).
@@ -2901,7 +2906,7 @@ impl<'a> Mat<'a> {
             (slot.slice_start, slot.slice_end - slot.slice_start)
         } else {
             let sz = self.rows / n_expert * self.ty.row_bytes(self.cols as u64);
-            let stride = if self.data.len() == n_expert * sz { sz } else { crate::gguf::strided_layout(self.data, sz).0 };
+            let stride = if self.expert_stride > 0 { self.expert_stride } else { sz };
             (e * stride, sz)
         };
         // An expert with a VRAM slot runs from there: its host pages are not needed, and reading them would push

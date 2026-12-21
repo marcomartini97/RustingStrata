@@ -564,7 +564,7 @@ mod tests {
             swa: vec![true], rope: vec![true], softcap: 0.0, logit_scale: 1.0, n_expert: 0,
         };
         let mat = || Mat { data: &[0; 256], ty: crate::quant::GgmlType::F32, rows: 8, cols: 8,
-                            cpu: true, gpu: None, scale: 1.0 };
+                            cpu: true, gpu: None, scale: 1.0, expert_stride: 0, nvfp4_scale_off: None };
         let norm = || vec![1.0; 8];
         let layer = Layer {
             attn_norm: norm(), wq: mat(), wk: mat(), wv: mat(), wgate: mat(), wo: mat(), q_norm: norm(),

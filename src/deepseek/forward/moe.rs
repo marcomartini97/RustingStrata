@@ -433,7 +433,7 @@ mod tests {
             assert!(ExpertBanks::checked(ts, count - 1, clamp).is_none());
             let expert = |e| ts.map(|t| {
                 let t = t.expert(e, count);
-                Mat { ty: t.ty, rows: t.rows, cols: t.cols, data: t.data, cpu: true, gpu: None, scale: t.scale }
+                Mat { ty: t.ty, rows: t.rows, cols: t.cols, data: t.data, cpu: true, gpu: None, scale: t.scale, expert_stride: 0, nvfp4_scale_off: None }
             });
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             pool.install(|| {
