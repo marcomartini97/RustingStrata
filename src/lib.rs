@@ -52,6 +52,7 @@ pub mod raon;
 pub mod muse_glimmer;
 pub mod kv_turbo;
 pub mod zstd_dyn;
+pub mod exl3;
 pub mod basalt;
 pub mod strata_fmt;
 

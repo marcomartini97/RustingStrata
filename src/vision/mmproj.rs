@@ -200,11 +200,14 @@ pub struct ClipModel {
 
 impl ClipModel {
     pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
-        if let Ok(head) = Gguf::head(path)
-            && let Some((ref part_path, off, len)) = head.embedded_mmproj
-        {
-            let g = Gguf::open_embedded_gguf(part_path, off, len)?;
-            return Self::of(g, path);
+        if let Ok(head) = Gguf::head(path) {
+            if let Some((ref part_path, off, len)) = head.embedded_mmproj {
+                let g = Gguf::open_embedded_gguf(part_path, off, len)?;
+                return Self::of(g, path);
+            }
+            if crate::basalt::is_basalt_magic(path) && has_embedded_vision(&head) {
+                return Self::of(crate::basalt::open_basalt_vision_only(path)?, path);
+            }
         }
         Self::of(Gguf::open(path)?, path)
     }

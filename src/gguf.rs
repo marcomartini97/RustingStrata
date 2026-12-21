@@ -70,6 +70,16 @@ static STRIDED_EXPERTS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<(usize, usize), (usize, Option<usize>)>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Registry of mixed-width zero-copy EXL3 3-D expert tensors (`(ptr, len) -> Vec<Exl3ExpertSlot>`).
+static EXL3_EXPERTS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<crate::exl3::Exl3ExpertSlot>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Registry of individual EXL3 expert matrix slices (`(ptr, len) -> Exl3Slice`).
+static EXL3_SLICES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<(usize, usize), crate::exl3::Exl3Slice>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Look up `(expert_stride, nvfp4_scale_off)` for a strided expert slice.
 pub(crate) fn strided_layout(data: &[u8], default_stride: usize) -> (usize, Option<usize>) {
     let key = (data.as_ptr() as usize, data.len());
@@ -79,6 +89,26 @@ pub(crate) fn strided_layout(data: &[u8], default_stride: usize) -> (usize, Opti
         .get(&key)
         .copied()
         .unwrap_or((default_stride, None))
+}
+
+/// Look up expert `e`'s zero-copy EXL3 slice inside a 3-D `GgmlType::EXL3` expert tensor.
+pub(crate) fn exl3_expert_slot(data: &[u8], e: usize) -> Option<crate::exl3::Exl3ExpertSlot> {
+    let key = (data.as_ptr() as usize, data.len());
+    EXL3_EXPERTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .and_then(|v| v.get(e).copied())
+}
+
+/// Look up the EXL3 descriptor for an individual `GgmlType::EXL3` matrix slice.
+pub(crate) fn exl3_slice(data: &[u8]) -> Option<crate::exl3::Exl3Slice> {
+    let key = (data.as_ptr() as usize, data.len());
+    EXL3_SLICES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
 }
 
 /// Backing storage passed by foreign container loaders (`.basalt`, `.strata`) to `Gguf::from_foreign`.
@@ -118,6 +148,9 @@ pub struct Gguf {
     pub embedded_drafter: Option<(PathBuf, u64, u64)>,
     /// Keys registered in `STRIDED_EXPERTS` for this `Gguf`, removed on drop.
     strided_keys: Vec<(usize, usize)>,
+    /// Keys registered in `EXL3_EXPERTS` and `EXL3_SLICES` for this `Gguf`, removed on drop.
+    exl3_expert_keys: Vec<(usize, usize)>,
+    exl3_slice_keys: Vec<(usize, usize)>,
 }
 
 impl Drop for Gguf {
@@ -125,6 +158,18 @@ impl Drop for Gguf {
         if !self.strided_keys.is_empty() {
             let mut map = STRIDED_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
             for k in &self.strided_keys {
+                map.remove(k);
+            }
+        }
+        if !self.exl3_expert_keys.is_empty() {
+            let mut map = EXL3_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
+            for k in &self.exl3_expert_keys {
+                map.remove(k);
+            }
+        }
+        if !self.exl3_slice_keys.is_empty() {
+            let mut map = EXL3_SLICES.write().unwrap_or_else(|e| e.into_inner());
+            for k in &self.exl3_slice_keys {
                 map.remove(k);
             }
         }
@@ -565,7 +610,7 @@ impl Gguf {
         {
             let mut reg = STRIDED_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
             for t in tensors.values() {
-                if t.expert_stride == 0 {
+                if t.expert_stride == 0 || t.ty == 160 {
                     continue;
                 }
                 let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
@@ -590,6 +635,36 @@ impl Gguf {
             embedded_mmproj,
             embedded_drafter,
             strided_keys,
+            exl3_expert_keys: Vec::new(),
+            exl3_slice_keys: Vec::new(),
+        }
+    }
+
+    /// Register zero-copy mixed-width EXL3 expert tables for `GgmlType::EXL3` tensors on this `Gguf`.
+    /// Must be called after `from_foreign` once the backing `Mmap`s are stored on `self`.
+    /// For an EXL3 3-D expert tensor, `TensorInfo.expert_stride` stores the total layer byte span
+    /// (so `bytes(t)` returns the full mmapped layer span).
+    pub(crate) fn register_exl3_experts(&mut self, tables: Vec<(String, Vec<crate::exl3::Exl3ExpertSlot>)>) {
+        if tables.is_empty() {
+            return;
+        }
+        let mut exp_reg = EXL3_EXPERTS.write().unwrap_or_else(|e| e.into_inner());
+        let mut slc_reg = EXL3_SLICES.write().unwrap_or_else(|e| e.into_inner());
+        for (name, slots) in tables {
+            let Some(t) = self.tensors.get(&name) else { continue };
+            let Some((m, data_offset)) = self.files.get(t.file) else { continue };
+            let o = data_offset + t.offset as usize;
+            let span = t.expert_stride;
+            let Some(layer_slice) = m.0.get(o..o + span) else { continue };
+            let base_ptr = layer_slice.as_ptr() as usize;
+            let layer_key = (base_ptr, layer_slice.len());
+            for s in &slots {
+                let skey = (base_ptr + s.slice_start, s.slice_end - s.slice_start);
+                slc_reg.insert(skey, s.spec);
+                self.exl3_slice_keys.push(skey);
+            }
+            exp_reg.insert(layer_key, std::sync::Arc::new(slots));
+            self.exl3_expert_keys.push(layer_key);
         }
     }
 
@@ -665,6 +740,8 @@ impl Gguf {
             embedded_mmproj: None,
             embedded_drafter: None,
             strided_keys: Vec::new(),
+            exl3_expert_keys: Vec::new(),
+            exl3_slice_keys: Vec::new(),
         })
     }
 
@@ -750,6 +827,8 @@ impl Gguf {
             embedded_mmproj: None,
             embedded_drafter: None,
             strided_keys: Vec::new(),
+            exl3_expert_keys: Vec::new(),
+            exl3_slice_keys: Vec::new(),
         })
     }
 
@@ -772,6 +851,9 @@ impl Gguf {
     }
 
     fn tensor_span_bytes(t: &TensorInfo, ty: GgmlType) -> usize {
+        if ty == GgmlType::EXL3 {
+            return t.expert_stride;
+        }
         if t.expert_stride > 0 {
             let n_expert = t.dims.get(2).copied().unwrap_or(1) as usize;
             let single = ty.row_bytes(t.dims[0]) * t.dims.get(1).copied().unwrap_or(1) as usize;
@@ -1528,6 +1610,8 @@ mod tests {
             embedded_mmproj: None,
             embedded_drafter: None,
             strided_keys: Vec::new(),
+            exl3_expert_keys: Vec::new(),
+            exl3_slice_keys: Vec::new(),
         };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 

@@ -46,6 +46,11 @@ impl<'a> Tensor<'a> {
 
     /// y[r] = row_r · x for all rows.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        if self.ty == GgmlType::EXL3 {
+            let spec = crate::gguf::exl3_slice(self.data).expect("EXL3 tensor missing slice descriptor");
+            crate::exl3::matvec(spec, self.data, self.cols, self.rows, x, y, self.scale);
+            return;
+        }
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
     }
 
@@ -70,6 +75,11 @@ impl<'a> Tensor<'a> {
     /// out[t][r] = row_r · x[t] for all rows and tokens. `x` is `n_tokens * cols`, `out` is `n_tokens * rows`.
     pub fn matmul(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
         assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if self.ty == GgmlType::EXL3 {
+            let spec = crate::gguf::exl3_slice(self.data).expect("EXL3 tensor missing slice descriptor");
+            crate::exl3::matmul(spec, self.data, self.cols, self.rows, x, n_tokens, out, self.scale);
+            return;
+        }
         if n_tokens <= 1 {
             if n_tokens == 1 {
                 self.matvec_with(x, out, dot);
@@ -131,6 +141,10 @@ impl<'a> Tensor<'a> {
     /// Rows belonging to expert `e` of an [cols, out, n_expert] tensor.
     pub fn expert(&self, e: usize, n_expert: usize) -> Tensor<'a> {
         let rows = self.rows / n_expert;
+        if self.ty == GgmlType::EXL3 {
+            let slot = crate::gguf::exl3_expert_slot(self.data, e).expect("EXL3 expert slot out of range");
+            return Tensor { rows, data: &self.data[slot.slice_start..slot.slice_end], ..*self };
+        }
         let rb = self.row_bytes();
         let sz = rows * rb;
         if self.data.len() == n_expert * sz {

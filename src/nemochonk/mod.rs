@@ -1784,12 +1784,15 @@ impl Model<'_> {
     fn warm_host(&mut self, g: &Gguf) {
         let Some(host) = &self.host else { return };
         let n = self.cfg.n_expert;
-        let moe = |l: &Layer<'_>| {
-            l.ffn
-                .as_ref()
-                .and_then(|f| f.moe.as_ref())
-                .map_or(0, |m| (m.up.data.len() + m.down.data.len()) / n)
-        };
+            let moe = |l: &Layer<'_>| {
+                l.ffn.as_ref().and_then(|f| f.moe.as_ref()).map_or(0, |m| {
+                    if m.up.ty == crate::quant::GgmlType::EXL3 {
+                        m.up.data.len() / n
+                    } else {
+                        m.up.expert_host(0, n).data.len() + m.down.expert_host(0, n).data.len()
+                    }
+                })
+            };
         self.lookup = HostLookup::new(g, self.layers.iter().map(moe).collect(), n, host.capacity());
         if let Some(table) = &self.lookup
             && std::env::var_os("STRATA_DS_NOPREFETCH").is_none()

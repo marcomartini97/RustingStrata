@@ -2404,6 +2404,46 @@ pub fn matvec_many_cpu(ms: &[Mat], xs: &[&[f32]]) -> Option<Vec<f32>> {
 
 fn matvec_int_jobs(ms: &[Mat], xs: &[&[f32]], shared: bool) -> Option<Vec<f32>> {
     if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
+    if ms.iter().all(|m| m.ty == GgmlType::EXL3 && m.gpu.is_none()) {
+        // Zero-copy EXL3 batch path: group identical expert matrices so prefill unpacks each tile once across tokens!
+        let total: usize = ms.iter().map(|m| m.rows).sum();
+        let mut out = vec![0.0f32; total];
+        let mut offs = Vec::with_capacity(ms.len());
+        let mut cur = 0usize;
+        for m in ms {
+            offs.push(cur);
+            cur += m.rows;
+        }
+        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<usize>> = std::collections::BTreeMap::new();
+        for (i, m) in ms.iter().enumerate() {
+            groups.entry((m.data.as_ptr() as usize, m.data.len())).or_default().push(i);
+        }
+        let group_results: Vec<(Vec<usize>, Vec<f32>)> = groups
+            .into_values()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|idxs| {
+                let m = &ms[idxs[0]];
+                let spec = crate::gguf::exl3_slice(m.data).expect("EXL3 slice descriptor missing");
+                let mut x_cat = Vec::with_capacity(idxs.len() * m.cols);
+                for &idx in &idxs {
+                    let inp = if shared { 0 } else { idx };
+                    x_cat.extend_from_slice(xs[inp]);
+                }
+                let mut y_cat = vec![0.0f32; idxs.len() * m.rows];
+                crate::exl3::matmul(spec, m.data, m.cols, m.rows, &x_cat, idxs.len(), &mut y_cat, m.scale);
+                (idxs, y_cat)
+            })
+            .collect();
+        for (idxs, y_cat) in group_results {
+            let rows = ms[idxs[0]].rows;
+            for (k, idx) in idxs.into_iter().enumerate() {
+                let o = offs[idx];
+                out[o..o + rows].copy_from_slice(&y_cat[k * rows..(k + 1) * rows]);
+            }
+        }
+        return Some(out);
+    }
     let mut jobs = Vec::with_capacity(ms.len());
     let mut off = 0;
     for (i, m) in ms.iter().enumerate() {
@@ -2814,6 +2854,18 @@ impl<'a> Mat<'a> {
     /// Expert e read from the mapped file, without a VRAM cache lookup.
     pub fn expert_host(&self, e: usize, n_expert: usize) -> Mat<'a> {
         let rows = self.rows / n_expert;
+        if self.ty == GgmlType::EXL3 {
+            let slot = crate::gguf::exl3_expert_slot(self.data, e).expect("EXL3 expert slot out of range");
+            return Mat {
+                data: &self.data[slot.slice_start..slot.slice_end],
+                ty: self.ty,
+                rows,
+                cols: self.cols,
+                cpu: self.cpu,
+                gpu: None,
+                scale: self.scale,
+            };
+        }
         let sz = rows * self.ty.row_bytes(self.cols as u64);
         if self.data.len() == n_expert * sz {
             return Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale };
@@ -2844,9 +2896,14 @@ impl<'a> Mat<'a> {
         // A model that fits in RAM is read into the page cache at start (`weights::preload`) and stays there: once
         // those reads are queued the call would only cost its page-table walk, about 4 us per expert matrix.
         if crate::weights::preloaded() { return; }
-        let sz = self.rows / n_expert * self.ty.row_bytes(self.cols as u64);
-        let stride = if self.data.len() == n_expert * sz { sz } else { crate::gguf::strided_layout(self.data, sz).0 };
-        let off = e * stride;
+        let (off, sz) = if self.ty == GgmlType::EXL3 {
+            let Some(slot) = crate::gguf::exl3_expert_slot(self.data, e) else { return };
+            (slot.slice_start, slot.slice_end - slot.slice_start)
+        } else {
+            let sz = self.rows / n_expert * self.ty.row_bytes(self.cols as u64);
+            let stride = if self.data.len() == n_expert * sz { sz } else { crate::gguf::strided_layout(self.data, sz).0 };
+            (e * stride, sz)
+        };
         // An expert with a VRAM slot runs from there: its host pages are not needed, and reading them would push
         // other experts out of the page cache.
         if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[off..])) { return; }
@@ -2883,6 +2940,11 @@ impl<'a> Mat<'a> {
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        if self.ty == GgmlType::EXL3 {
+            let spec = crate::gguf::exl3_slice(self.data).expect("EXL3 matrix missing slice descriptor");
+            crate::exl3::matvec(spec, self.data, self.cols, self.rows, x, y, self.scale);
+            return;
+        }
         if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
             return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
         }
