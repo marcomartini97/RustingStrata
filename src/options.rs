@@ -27,12 +27,9 @@ pub struct Engine {
     /// Show a Braille graph of recent prefill and decode speed. Requires --pretty.
     #[arg(long, requires = "pretty")]
     pub graph: bool,
-    /// Run on the GPU (experts that do not fit in VRAM run on the CPU) instead of the CPU reference.
-    #[arg(long)]
+    /// The default where a GPU works: fails instead of falling back to the CPU. Taken for older scripts.
+    #[arg(long, hide = true)]
     pub gpu: bool,
-    /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
-    #[arg(long)]
-    pub fast_cpu: bool,
     /// Copy the weights into anonymous RAM when they fit with 6 GiB to spare, pinned for CUDA when possible; `off`
     /// keeps them mapped from the file. A separate n-gram table always stays mapped.
     #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "on", overrides_with = "arena")]
@@ -148,7 +145,7 @@ pub struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     pub force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores with --gpu or --fast-cpu (Linux, Windows, macOS), else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores (Linux, Windows, macOS), all logical cores with --backend reference].
     #[arg(long)]
     pub threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -259,8 +256,9 @@ pub struct Engine {
     /// The VRAM it frees holds expert slots.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     pub kv_host: Option<String>,
-    /// Where to run: cuda, vulkan, hip or cpu [default: cuda if it loads, else vulkan].
-    #[arg(long)]
+    /// Where to run: cuda, vulkan, hip, cpu, or reference (the Qwen family on the CPU without quantized activations: exact
+    /// and very slow) [default: cuda if it loads, else vulkan, else cpu]. Experts that do not fit in VRAM run on the CPU.
+    #[arg(long, value_parser = ["cuda", "vulkan", "hip", "cpu", "reference"])]
     pub backend: Option<String>,
     /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
     /// their free VRAM.
@@ -279,9 +277,6 @@ pub struct Engine {
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     pub short: Option<usize>,
-    /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
-    #[arg(skip)]
-    pub cpu_fallback: bool,
     /// Sequences in GPU memory at once (`serve --parallel`).
     #[arg(skip)]
     pub parallel: usize,
@@ -321,11 +316,11 @@ impl Engine {
         let cuda = || self.backend.as_deref().map_or_else(crate::cuda::present, |b| b == "cuda");
         match self.exl3_dense.as_deref() {
             Some("native") => {
-                anyhow::ensure!(!self.gpu || cuda(), "--exl3-dense native needs CUDA or the CPU; use q8_0 on this backend");
+                anyhow::ensure!(!self.gpu() || cuda(), "--exl3-dense native needs CUDA or the CPU; use q8_0 on this backend");
                 Ok(true)
             }
             Some(_) => Ok(false),
-            None => Ok(self.gpu && cuda()),
+            None => Ok(self.gpu() && cuda()),
         }
     }
 
@@ -364,19 +359,21 @@ impl Engine {
             self.ctx = crate::ctx_limit(kazet::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
                 && self.mtp.unwrap_or(0) == 0, "Kaze-T1 does not support RPC, speculative decoding or LoRA");
-            if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
+            self.to_cpu("Kaze-T1");
             return Ok(g);
         }
+        // The GPU forwards know DeltaNet and attention layers only.
+        if matches!(g.arch_name(), "lfm3" | "nanbeige") { let name = g.arch_name().to_string(); self.to_cpu(&name); }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !crate::qwen::runs(a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes an embedded `.basalt` drafter or the head file next to it,
         // unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && g.embedded_drafter.is_some() {
+        if self.gpu() && self.aux_model_path().is_none() && self.mtp != Some(0) && g.embedded_drafter.is_some() {
             say!("MTP/draft head: embedded in {}", path.display());
             self.mtp_model = Some(path.to_path_buf());
             self.mtp_auto = true;
-        } else if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        } else if self.gpu() && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| crate::qwen::runs(a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -388,7 +385,7 @@ impl Engine {
             self.nemo_mtp(path, &mut g)?;
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
-        if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
+        if self.fast_cpu() && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| crate::qwen::runs(arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
@@ -402,7 +399,7 @@ impl Engine {
     pub fn nemo_mtp(&self, path: &Path, g: &mut Gguf) -> anyhow::Result<()> {
         // `--mtp-model` alone drafts one token, as on the main engine.
         let drafts = self.mtp.unwrap_or(self.mtp_model.is_some() as usize).min(3);
-        if !self.gpu || self.parallel > 1 || drafts == 0 { return Ok(()); }
+        if !self.gpu() || self.parallel > 1 || drafts == 0 { return Ok(()); }
         if !g.has_nemo_mtp() {
             let Some(p) = self.mtp_model.clone().or_else(|| find_nemo_mtp(path, g)) else { return Ok(()) };
             g.attach_nemo_mtp(&p)?;
@@ -445,7 +442,7 @@ impl Engine {
     /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
     /// `--vram-margin` was not given). 
     pub fn vision_gpu(&self) -> anyhow::Result<()> {
-        if self.gpu {
+        if self.gpu() {
             // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
             // backend instance, which nothing else sets the margin on.
             let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![0] };
@@ -459,8 +456,8 @@ impl Engine {
     /// or the page), as DeepSeek otherwise runs on every CUDA device.
     pub fn apply(&self, device_given: bool) -> anyhow::Result<()> {
         self.vision_gpu()?;
-        let cpu = self.backend.as_deref() == Some("cpu");
-        anyhow::ensure!(!(self.gpu && cpu), "--gpu and --backend cpu contradict each other");
+        let cpu = self.on_cpu();
+        anyhow::ensure!(!(self.gpu && cpu), "--gpu and --backend {} contradict each other", self.backend.as_deref().unwrap_or_default());
         if self.device.len() > 1 { split_arg(self.split.as_deref(), self.device.len())?; }
         if let Some(d) = &self.dump { std::fs::create_dir_all(d).with_context(|| format!("--dump {}", d.display()))?; }
         let kv = kv_types(&self.kv)?;
@@ -490,6 +487,19 @@ impl Engine {
             s.place = Default::default();
         });
         self.own_margin()
+    }
+
+    /// `--backend` names the CPU.
+    fn on_cpu(&self) -> bool { matches!(self.backend.as_deref(), Some("cpu" | "reference")) }
+    /// The model runs on a GPU: the one named, else whichever works.
+    pub fn gpu(&self) -> bool { !self.on_cpu() && (self.gpu || self.backend.is_some() || backend::any()) }
+    /// On the CPU with Q8_K activations, which changes the logits a little.
+    pub fn fast_cpu(&self) -> bool { !self.gpu() && self.backend.as_deref() != Some("reference") }
+    /// Models without a GPU forward.
+    fn to_cpu(&mut self, name: &str) {
+        if self.on_cpu() { return; }
+        if self.gpu() { say!("{name} runs on the CPU"); }
+        (self.gpu, self.backend) = (false, Some("cpu".into()));
     }
 
     /// `apply` for a command that loads one model.
@@ -720,7 +730,7 @@ impl Engine {
         }
         if arch == crate::nemochonk::ARCH && mtp {
             let why = if self.parallel > 1 { "MTP needs a single slot (--parallel 1)" }
-                else if !self.gpu { "MTP needs --gpu" }
+                else if !self.gpu() { "MTP needs a GPU" }
                 else if self.mtp == Some(0) { "--mtp 0" }
                 else { "this file has no MTP head and no single .basalt pack with one is next to it: give the pack with --mtp-model" };
             say!("warning: NemoChonk decodes without drafts: {why}");

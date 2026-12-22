@@ -422,7 +422,7 @@ mod tests {
     }
 
     /// The GPU chunk attention against `head_group` on the same f16 rows, with a window and keys from before the
-    /// chunk. Skips without a GPU (`--gpu` opens one).
+    /// chunk. Skips without a GPU.
     #[test]
     fn gpu_window_attention_matches_cpu() {
         let (nt, nh, nkv, hd, win, base) = (40usize, 6usize, 2usize, 128usize, 7usize, 5usize);
@@ -446,7 +446,7 @@ mod tests {
     }
 
     /// The GPU attention over key lists against `head_group` on the gathered rows: lists of different lengths, one
-    /// shorter than a tile of 32 keys. Skips without a GPU (`--gpu` opens one).
+    /// shorter than a tile of 32 keys. Skips without a GPU.
     #[test]
     fn gpu_list_attention_matches_cpu() {
         let (nt, nh, nkv, hd, np) = (9usize, 6usize, 2usize, 128usize, 300usize);

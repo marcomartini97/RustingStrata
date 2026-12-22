@@ -1,4 +1,4 @@
-//! The vision encoders on the GPU (`--gpu`) against the CPU code. Its own binary: `vision::use_gpu` holds for the
+//! The vision encoders on the GPU against the CPU code. Its own binary: `vision::use_gpu` holds for the
 //! whole process. Each mmproj is skipped when absent, the test when no GPU opens.
 
 use rusting_strata::vision::{VisionProjector, use_gpu};

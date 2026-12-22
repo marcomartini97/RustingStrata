@@ -22,4 +22,4 @@ ENV XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 VOLUME ["/cache", "/models"]
 EXPOSE 8080
 ENTRYPOINT ["rustingstrata"]
-CMD ["serve", "--gpu", "--addr", "0.0.0.0:8080", "--models-dir", "/models"]
+CMD ["serve", "--addr", "0.0.0.0:8080", "--models-dir", "/models"]

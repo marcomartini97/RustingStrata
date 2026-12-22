@@ -392,7 +392,7 @@ fn parallel_http(model: &std::path::Path) {
     }
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--gpu", "--parallel", "2", "--threads", "4", "--no-webui", "--addr"])
+        .args(["serve", "--parallel", "2", "--threads", "4", "--no-webui", "--addr"])
         .arg(addr.to_string()).arg("--model").arg(model).arg("--models-dir").arg(model.parent().unwrap())
         .args(["--no-update-check", "--device", "0,0"]).env("XDG_STATE_HOME", model.parent().unwrap()).spawn().unwrap());
     // Compiling CUDA from a cold NVRTC cache can take more than a minute.

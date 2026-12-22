@@ -1022,8 +1022,7 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
-        engine.cpu_fallback = true;
+        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, engine }) = Cli::parse_from(["rustingstrata", "serve", "--open"]).cmd else { unreachable!() };
         let r = run(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, engine });
         if let Err(e) = &r {
             say!("error: {e:#}\npress Enter to close");
@@ -1721,7 +1720,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
-                let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == engine.gpu {
+                let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == engine.gpu() {
                     (engine.chunk, engine.mtp) = (None, None);
                     s.stats.lock().unwrap().unload(Some(s.name(&target)));
                     // A margin the page never set stays unset in the measurements too.
@@ -1933,7 +1932,7 @@ fn bench<A: Arch>(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let traffic = total.bytes > 0;
     write_bench_json(json_out, &meta, &results, expert.as_ref(), |v| {
         v["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
-        if backend == "cpu" { (v["fast_cpu"], v["threads"]) = (json!(engine.fast_cpu), json!(rayon::current_num_threads())); }
+        if backend == "cpu" { (v["fast_cpu"], v["threads"]) = (json!(engine.fast_cpu()), json!(rayon::current_num_threads())); }
         if traffic && let Some(rows) = v["results"].as_array_mut() {
             for (row, reads) in rows.iter_mut().zip(details) { row["decode_traffic"] = reads; }
         }
@@ -2100,7 +2099,6 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     let mut args: Vec<std::ffi::OsString> = vec![
         "bench".into(),
         "--model".into(), s.model.as_os_str().to_os_string(),
-        "--gpu".into(),
         "--pp".into(), pps.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",").into(),
         "--tg".into(), s.tg.to_string().into(),
         "--reps".into(), reps.to_string().into(),
@@ -2920,7 +2918,7 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
     let addr = if matches!(mode, 2 | 3) { ask("address", "127.0.0.1:8080")? } else { String::new() };
 
     let mut args: Vec<String> = vec![["chat", "serve", "serve", "bench"][mode - 1].into(), "--model".into(), model.to_string_lossy().into()];
-    if gpu { args.push("--gpu".into()); }
+    if !gpu { args.extend(["--backend".into(), "cpu".into()]); }
     if !devices.is_empty() && devices != "0" { args.extend(["--device".into(), devices]); }
     if ctx != "default" { args.extend(["--ctx".into(), ctx]); }
     if !addr.is_empty() { args.extend(["--addr".into(), addr]); }
@@ -3428,7 +3426,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&Loaded
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
-                "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
+                "gpu": e.gpu(), "ctx_train": s.stats.lock().unwrap().ctx_train,
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
@@ -3436,7 +3434,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&Loaded
                 "threads": e.threads.unwrap_or(0),
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
-                "calibrated": l.filter(|_| e.gpu && qwen::runs(&arch)).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
+                "calibrated": l.filter(|_| e.gpu() && qwen::runs(&arch)).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
         // Answered once the model has loaded (or failed to).
@@ -3641,15 +3639,15 @@ mod interface_tests {
         // asked again. Then model 2, API server, GPU, 8192, default address.
         // GPUs "x" are asked again; the default takes the one GPU.
         let args = super::interface_args(&mut &b"9\n3\n/no/such\n2\n7\n3\n\nx\n\nmany\n8192\n\n"[..], models.clone(), 1).unwrap();
-        assert_eq!(args, ["serve", "--model", "/m/b.gguf", "--gpu", "--ctx", "8192", "--addr", "127.0.0.1:8080"]);
+        assert_eq!(args, ["serve", "--model", "/m/b.gguf", "--ctx", "8192", "--addr", "127.0.0.1:8080"]);
         // Two GPUs: both by default, or the one asked for.
         let args = super::interface_args(&mut &b"1\n4\n\n\n\n"[..], models.clone(), 2).unwrap();
-        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "0,1"]);
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--device", "0,1"]);
         let args = super::interface_args(&mut &b"1\n4\n\n1\n\n"[..], models.clone(), 2).unwrap();
-        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "1"]);
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--device", "1"]);
         // Every default, on the CPU: chat with the first model.
         let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone(), 2).unwrap();
-        assert_eq!(args, ["chat", "--model", "/m/a.gguf"]);
+        assert_eq!(args, ["chat", "--model", "/m/a.gguf", "--backend", "cpu"]);
         assert!(super::interface_args(&mut &b"1\n"[..], models, 1).is_err(), "the input ended before the last answer");
     }
 }
@@ -4190,8 +4188,8 @@ mod flag_tests {
     fn cpu_requires_the_gpu_for_both() {
         let (n, _, k) = resolve_flags(false, 2, 1, 1).unwrap();
         assert_eq!(k, 0);
-        assert_eq!(n, ["--parallel 2: requires --gpu (the CPU answers one request at a time)",
-                       "--mtp 1: requires --gpu: decoding without drafts"]);
+        assert_eq!(n, ["--parallel 2: needs a GPU (the CPU answers one request at a time)",
+                       "--mtp 1: needs a GPU: decoding without drafts"]);
         // No flags set (0 means unset) prints nothing.
         assert_eq!(resolve_flags(false, 0, 0, 0).unwrap(), (vec![], 1, 0));
     }
@@ -4252,7 +4250,7 @@ mod bench_tests {
         let Some(path) = std::env::var_os("STRATA_CPU_PARITY_MODEL") else { return };
         let g = Gguf::open(Path::new(&path)).unwrap();
         let reference = Model::load(&g).unwrap();
-        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["rustingstrata", "bench", "--model", "fixture"]).cmd else { unreachable!() };
+        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["rustingstrata", "bench", "--model", "fixture", "--backend", "reference"]).cmd else { unreachable!() };
         let model = engine.load_inference_model(&g, None).unwrap();
         let mut a = State::new(&reference.cfg);
         let mut b = State::new(&model.cfg);
@@ -4263,7 +4261,7 @@ mod bench_tests {
             assert_eq!(got, want, "CPU generation logits changed at step {}", b.pos);
             token = ops::argmax(&want) as u32;
         }
-        engine.fast_cpu = true;
+        engine.backend = Some("cpu".into());
         let fast = engine.load_inference_model(&g, None).unwrap();
         let expected = Model::load_with_matvec(&g, None, &[], true).unwrap();
         assert_eq!(fast.step(&mut State::new(&fast.cfg), token), expected.step(&mut State::new(&expected.cfg), token));
@@ -4961,7 +4959,8 @@ mod calibrate_cli_tests {
         assert_eq!(native(&["--gpu", "--backend", "cuda", "--exl3-dense", "q8_0"]), Some(false));
         assert_eq!(native(&["--gpu", "--backend", "vulkan"]), Some(false));
         assert_eq!(native(&["--gpu", "--backend", "vulkan", "--exl3-dense", "native"]), None);
-        assert_eq!(native(&[]), Some(false));
+        assert_eq!(native(&["--backend", "cpu"]), Some(false));
+        assert_eq!(native(&[]), Some(rusting_strata::cuda::present()));
         assert_eq!(native(&["--exl3-dense", "native"]), Some(true));
         assert_eq!(native(&["--exl3-dense", "q4"]), None);
     }

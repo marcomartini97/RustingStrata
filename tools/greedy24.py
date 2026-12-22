@@ -1,5 +1,5 @@
 # Greedy gate: strata and llama-server produce the same greedy continuation of one prompt.
-# Usage: python -I tools/greedy24.py <model.gguf> [--extra=--gpu] [--port 8199] [--bin target/release/rustingstrata]
+# Usage: python -I tools/greedy24.py <model.gguf> [--port 8199] [--bin target/release/rustingstrata]
 # Needs llama-server running on --port with the same model. Exit status 0 = identical.
 import argparse
 import json

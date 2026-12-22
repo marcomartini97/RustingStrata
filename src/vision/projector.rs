@@ -1253,7 +1253,7 @@ fn add_bias_rows(out: &mut [f32], bias: &Tensor, cols: usize) {
     });
 }
 
-/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind, device and the VRAM that device
+/// The GPU the encoders run their matmuls and attention on: backend kind, device and the VRAM that device
 /// keeps free (`--vram-margin`, in bytes for that device), plus the opened backend (`Some(None)`: it did not open).
 struct VisionGpu {
     at: Option<(Option<String>, usize, usize)>,

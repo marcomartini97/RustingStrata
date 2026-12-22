@@ -62,7 +62,7 @@ updated with that package manager.
 
 ### GPU requirements
 
-`--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
+By default a model runs on CUDA when it loads, else on Vulkan, else on the CPU. `--backend` with `cuda`, `vulkan`, `hip` or `cpu` chooses one.
 
 | Backend | Needs |
 |---|---|
@@ -114,18 +114,17 @@ With flags:
 ```bash
 M=path/to/model.gguf
 
-rustingstrata serve --gpu --open               # the chat page; it downloads models
+rustingstrata serve --open                     # the chat page; it downloads models
 rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
 rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
-rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
-rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
-rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
+rustingstrata chat --model $M                  # --think false turns thinking off, --temp 0.7 samples
+rustingstrata generate --model $M --prompt "Write a haiku about rivers." -n 128
+rustingstrata serve --model $M --addr 127.0.0.1:8080
+rustingstrata serve --model $M --pretty --graph --status-interval 250ms   # live metrics and speed graphs
+rustingstrata bench --model $M --pp 512,4096 --tg 128
 ```
 
-On a machine without a usable GPU, use `--fast-cpu`. Without either flag the Qwen family runs on the CPU reference,
-which is slow and meant for checking. The other models open the GPU by themselves; `--backend cpu` keeps them off it.
+`--backend reference` runs the Qwen family on the CPU with exact arithmetic, which is very slow and meant for checking.
 
 ## Models
 
@@ -135,7 +134,7 @@ Pass the first shard of a split file. Every model works with `chat`, `generate`,
 |---|---|---|
 | Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ternary Bonsai 2, Recursive Flint, SenseNova-Loop | CUDA, Vulkan, CPU | main engine; LoRA, MTP drafts, `--parallel` |
 | MiniCPM5 | CUDA, CPU | |
-| LFM3, Nanbeige4.3, Kaze-T1 | CPU | `--fast-cpu` for the first two |
+| LFM3, Nanbeige4.3, Kaze-T1 | CPU | |
 | NemoChonk Nano | CUDA, Vulkan, CPU | images, tools, `--parallel`; `.basalt` packs too |
 | DeepSeek-V4.1-Flash, Hy4-flash, Kolibri 1.1, Inkling 2 Mini, Raon-1 mini, Gemma 4 | CUDA, Vulkan, CPU | |
 | GLM-5.3-Flash, GigaChat 4 | CUDA, CPU | |
@@ -151,7 +150,7 @@ know. The ones that matter most:
 
 | Option | What it does |
 |---|---|
-| `--gpu`, `--backend NAME`, `--device 0,1`, `--split 30,70` | Where to run, and how several GPUs share the layers. |
+| `--backend NAME`, `--device 0,1`, `--split 30,70` | Where to run, and how several GPUs share the layers. |
 | `--ctx N` | Context length. K/V memory grows with it. |
 | `--kv q8` | K/V cache format: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo3`, `turbo2`, or a pair such as `f16-q8`. |
 | `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |
@@ -178,7 +177,7 @@ model (see `examples/router.example.toml`).
 For other people:
 
 ```bash
-rustingstrata serve --model $M --gpu --parallel 4 --ctx 32768 --kv q8 --max-tokens 4096 \
+rustingstrata serve --model $M --parallel 4 --ctx 32768 --kv q8 --max-tokens 4096 \
     --api-key @/etc/strata/admin.key --api-keys /etc/strata/keys.txt --usage-log usage.jsonl
 ```
 
@@ -192,14 +191,14 @@ Docker (NVIDIA):
 
 ```bash
 docker build -t rustingstrata .
-docker run --gpus all -p 8080:8080 -v ./models:/models -v strata-cache:/cache rustingstrata
+docker runs all -p 8080:8080 -v ./models:/models -v strata-cache:/cache rustingstrata
 ```
 
 A second machine can hold the first layers, with the same model file on both:
 
 ```bash
 rustingstrata rpc-worker --model $M --addr 0.0.0.0:50052 --rpc-key @key.txt   # there
-rustingstrata serve --model $M --gpu --rpc 192.168.1.5:50052 --rpc-key @key.txt
+rustingstrata serve --model $M --rpc 192.168.1.5:50052 --rpc-key @key.txt
 ```
 
 The connection is not encrypted: use a network you trust or an SSH tunnel.
@@ -209,7 +208,7 @@ The connection is not encrypted: use a network you trust or an SSH tunnel.
 ```bash
 cargo build --release
 cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
-python -I tools/parity.py $M --extra=--gpu --tag gpu   # agreement with llama.cpp (needs llama-server once)
+python -I tools/parity.py $M --tag gpu   # agreement with llama.cpp (needs llama-server once)
 ```
 
 CI only builds, so run the tests before a pull request.

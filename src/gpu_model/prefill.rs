@@ -1771,7 +1771,7 @@ impl GpuModel<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
@@ -1871,12 +1871,12 @@ mod tests {
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _step: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
     }
 
-    struct TempFile(std::path::PathBuf);
+    pub(crate) struct TempFile(pub std::path::PathBuf);
     impl Drop for TempFile {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
     }
 
-    fn write_tiny_qwen3_gguf(tag: &str) -> TempFile {
+    pub(crate) fn write_tiny_qwen3_gguf(tag: &str) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -1900,7 +1900,8 @@ mod tests {
             hdr.extend(0u32.to_le_bytes()); // F32
             hdr.extend((body.len() as u64).to_le_bytes());
             let n: usize = dims.iter().product::<u64>() as usize;
-            body.resize(body.len() + n * 4, 0);
+            // Weights that give every token its own logits.
+            for i in 0..n { let v = ((i * 7919 + body.len()) % 1009) as f32 / 1009.0; body.extend((if dims.len() == 1 { 0.5 + v } else { (v - 0.5) * 0.5 }).to_le_bytes()); }
             while body.len() % 32 != 0 { body.push(0); }
         };
         add_t("token_embd.weight", &[64, 16]);

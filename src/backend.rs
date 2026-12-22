@@ -131,6 +131,12 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
     }
 }
 
+/// Whether `open(None, ..)` finds a GPU.
+pub fn any() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| crate::cuda::present() || crate::vulkan::Vk::new(0).is_ok())
+}
+
 /// Which usable Vulkan device each GPU index opens, so that an index is the same card on both backends. `cuda` is the
 /// identifier of every CUDA device in CUDA's order (`None`: the driver gives none), `vk` the one of every usable
 /// Vulkan device in the order Vulkan alone would count them. Index i is the position in `vk` of CUDA device i's

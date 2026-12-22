@@ -26,6 +26,6 @@ case ":$PATH:" in
     *) echo "note: $dir is not in PATH; add it (for bash: echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc) or run $dir/rustingstrata" ;;
 esac
 echo
-echo "Start:  rustingstrata serve --gpu --open   (chat page in the browser; it downloads models)"
+echo "Start:  rustingstrata serve --open   (chat page in the browser; it downloads models)"
 echo "   or:  rustingstrata interface            (a few questions in the terminal)"
 echo "Update: rustingstrata update"

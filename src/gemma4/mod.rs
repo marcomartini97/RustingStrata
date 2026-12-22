@@ -1,6 +1,6 @@
 //! Gemma 4: sliding-window + full attention, dense FFN beside routed experts (or dense-only when the model has
 //! no router), final logit softcapping. CPU reference forward mirroring llama.cpp `gemma4.cpp`; matvecs go to the
-//! GPU when --gpu is set (see `Gemma4::load`).
+//! GPU unless the CPU is asked for (see `Gemma4::load`).
 use crate::{engine::{self, Arch, ImageTokens, Opts, Place, Rows, Tags, Turn}, gguf::Gguf, tokenizer::Tokenizer};
 use anyhow::{Context, ensure};
 

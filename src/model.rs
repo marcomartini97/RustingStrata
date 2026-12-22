@@ -264,14 +264,6 @@ impl<'a> Model<'a> {
         32
     }
 
-    /// Actual allocation for persistent CPU projection tiles, after the memory limit.
-    pub fn cpu_packed_bytes(&self) -> usize {
-        #[cfg(target_feature = "avx2")]
-        { self.packed.bytes }
-        #[cfg(not(target_feature = "avx2"))]
-        { 0 }
-    }
-
     /// Feed `tokens` as `step` would one at a time and return the logits after the last one, with the same bits and
     /// the same state. Where `batched_prefill` holds, each layer runs a chunk of tokens at once: every matrix reads
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
@@ -767,10 +759,6 @@ impl<'a> Model<'a> {
             #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq, host: Default::default(), ngram: Default::default() };
         m.apply_lora_inner(loras, gpu_rt_lora && m.cfg.hadamard.is_none())?;
         Ok(m)
-    }
-
-    pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
-        self.apply_lora_inner(specs, false)
     }
 
     fn apply_lora_inner(&mut self, specs: &[(String, f32)], skip_gpu_rt_bake: bool) -> anyhow::Result<()> {

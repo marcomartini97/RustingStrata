@@ -37,7 +37,7 @@ pub fn decode<M: Model>(m: &mut M, tok: &Tokenizer, d: &mut Decoder, mut logits:
 
 /// Reads the prompt from `pos` on: at most `chunk` tokens, up to the next point where the state may be kept. Returns the
 /// new position, with the logits at the end of the prompt.
-pub(super) fn read_part<M: Model>(m: &mut M, w: &Want, pos: usize, chunk: usize) -> Result<(usize, Option<Vec<f32>>)> {
+pub(crate) fn read_part<M: Model>(m: &mut M, w: &Want, pos: usize, chunk: usize) -> Result<(usize, Option<Vec<f32>>)> {
     let total = w.prompt.ids.len();
     let stop = [w.sys, w.keep].into_iter().filter(|&p| p > pos).min().unwrap_or(total);
     let end = pos.saturating_add(chunk.max(1)).min(stop).min(total);

@@ -31,6 +31,6 @@ $s.Description = 'RustingStrata chat page'
 $s.Save()
 Write-Host "Start menu: RustingStrata (opens the chat page in the browser; it downloads models)"
 Write-Host ''
-Write-Host 'Start:  rustingstrata serve --gpu --open   (chat page in the browser)'
+Write-Host 'Start:  rustingstrata serve --open   (chat page in the browser)'
 Write-Host '   or:  rustingstrata interface            (a few questions in the terminal)'
 Write-Host 'Update: rustingstrata update'

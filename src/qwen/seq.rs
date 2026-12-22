@@ -91,18 +91,26 @@ impl<'a> Seq<'a> {
             Ok(Loaded::Gpu(mut g)) => {
                 // A server decodes a reply after a (usually cached) prompt: the cache follows the reply's routing, not the prompt's.
                 g.set_decode_only(o.serving);
-                let n = g.slots(); Run::Gpu(Mutex::new(Gpu { g, parked: vec![], busy: vec![None; n], clock: 0 }))
+                Run::Gpu(Mutex::new(Gpu::new(g)))
             }
             Ok(Loaded::Cpu(st, c)) => Run::Cpu(Mutex::new((st, c))),
             // SAFETY: nothing borrows it any more.
             Err(e) => { drop(unsafe { Box::from_raw(model) }); return Err(e); }
         };
+        Ok(Seq::first(run, model, flags.mtp() > 0, flags.ctx, tok))
+    }
+
+    /// The first sequence of the loaded `run`, which borrows `model`.
+    fn first(run: Run<'a>, model: *mut model::Model<'a>, mtp: bool, ctx: usize, tok: &'a Tokenizer) -> Seq<'a> {
         let (slots, multi, ctx) = match &run {
             Run::Gpu(g) => { let g = &g.lock().unwrap().g; (g.slots(), g.parts().count() > 1, g.ctx()) }
-            Run::Cpu(_) => (1, false, flags.ctx),
+            Run::Cpu(_) => (1, false, ctx),
         };
-        let core = Core { run: std::mem::ManuallyDrop::new(run), model, slots, multi, mtp: flags.mtp() > 0 };
-        Ok(Seq::on(Arc::new(core), tok, 0, ctx, (m.cfg.n_vocab, m.cfg.n_embd)))
+        let core = Core { run: std::mem::ManuallyDrop::new(run), model, slots, multi, mtp };
+        // SAFETY: `core` keeps it alive.
+        let c = unsafe { &(*model).cfg };
+        let dims = (c.n_vocab, c.n_embd);
+        Seq::on(Arc::new(core), tok, 0, ctx, dims)
     }
 
     fn on(core: Arc<Core<'a>>, tok: &'a Tokenizer, slot: usize, ctx: usize, dims: (usize, usize)) -> Seq<'a> {
@@ -162,7 +170,9 @@ impl<'a> Seq<'a> {
     fn is_space(&self, toks: &[u32]) -> bool { self.tok.decode(toks).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) }
 }
 
-impl Gpu<'_> {
+impl<'a> Gpu<'a> {
+    fn new(g: Box<GpuModel<'a>>) -> Self { let n = g.slots(); Gpu { g, parked: vec![], busy: vec![None; n], clock: 0 } }
+
     /// Free VRAM for `slot`: the K/V of an idle slot, else of the request that came last, which waits in RAM.
     fn make_room(&mut self, slot: usize) -> Result<bool> {
         for s in 0..self.busy.len() { if s != slot && self.busy[s].is_none() && self.g.release_idle_kv(s)? { return Ok(true); } }
@@ -386,6 +396,32 @@ impl<'a> Model for Seq<'a> {
             Err(e) => { for s in slots { s.reset(); } Err(e) }
         }
     }
+    /// Models with a batched forward read the prompts that fit in one of it.
+    fn read_batch(slots: &mut [&mut Self], wants: &[Want]) -> Result<Vec<Vec<f32>>> {
+        let got = {
+            let Some(mut g) = slots[0].gpu() else { return Ok(vec![]) };
+            let (cap, mut room) = (g.g.batch_cap(), g.g.batch_rows_max());
+            let n = slots.iter().zip(wants).take(cap).take_while(|(s, w)| {
+                let rows = w.prompt.ids.len() - s.keys.len();
+                let fits = w.prompt.grids.is_empty() && rows <= room;
+                room = room.saturating_sub(rows);
+                fits
+            }).count();
+            if n < 2 { return Ok(vec![]); }
+            let jobs: Vec<_> = slots.iter().zip(wants).take(n).map(|(s, w)| (s.slot, w.owner, &w.prompt.ids[..], w.sys, w.keep)).collect();
+            let got = g.g.prefill_slots(&jobs, &mut |_| Ok(()));
+            if got.is_ok() { for j in &jobs { g.set_busy(j.0, Some(true)); } }
+            (got, n)
+        };
+        match got {
+            (Ok(all), n) => {
+                for (s, w) in slots.iter_mut().zip(wants).take(n) { s.keys = w.prompt.ids.clone(); }
+                Ok(all.into_iter().map(|(l, _)| l).collect())
+            }
+            // The slots are empty now, and each prompt makes its own room.
+            (Err(e), n) => { for s in &mut slots[..n] { (s.keys, s.ready) = (vec![], 0); } if e.is::<KvNoRoom>() { Ok(vec![]) } else { Err(e) } }
+        }
+    }
     fn finished(&mut self, n: usize, by_model: bool) {
         let fed = std::mem::take(&mut self.fed);
         let stopped = self.ahead.take().is_some();
@@ -438,4 +474,62 @@ impl<'a> Model for Seq<'a> {
     }
     fn reserve_vram(&mut self, bytes: Option<usize>) -> Option<Result<serde_json::Value>> { Some(self.gpu()?.g.vram_reserve(bytes)) }
     fn describe(&self) -> String { let c = &self.model().cfg; format!("{}: {} layers, {} experts ({} used)", c.arch, c.n_layer, c.n_expert, c.n_expert_used) }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// `n` sequences on `g`.
+    fn seqs<'a>(g: GpuModel<'a>, m: model::Model<'a>, tok: &'a Tokenizer, n: usize) -> Vec<Seq<'a>> {
+        let model = Box::into_raw(Box::new(m));
+        let mut s = Seq::first(Run::Gpu(Mutex::new(Gpu::new(Box::new(g)))), model, false, 0, tok);
+        let mut all = s.slots(n - 1);
+        all.insert(0, s);
+        all
+    }
+
+    /// Prompts read together give the logits of prompts read alone, and so does the step after them.
+    #[test]
+    fn cuda_prompts_read_together_match_prompts_read_alone() {
+        if !crate::cuda::present() { return; }
+        let path = crate::gpu_model::tiny_qwen3("read_batch");
+        let mut g = Gguf::open(&path.0).unwrap();
+        g.hf_tokenizer_json = Some(br#"{"version":"1.0","added_tokens":[],"model":{"type":"WordLevel","vocab":{"a":0},"unk_token":"a"}}"#.to_vec());
+        let g: &Gguf = Box::leak(Box::new(g));
+        let tok: &Tokenizer = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap()));
+        let prompts: Vec<Prompt> = (0..5u32).map(|i| { let mut p = Prompt::default(); p.ids = (0..9 + 7 * i).map(|k| (k * k + i * 5 + 1) % 16).collect(); p }).collect();
+        let want = |i: usize| Want { prompt: &prompts[i], owner: 1, sys: 2, keep: 5 + i };
+        let run = |together: bool| {
+            // `Seq` owns the model it runs on; the GPU part borrows a second, leaked copy.
+            let m: &'static model::Model<'static> = Box::leak(Box::new(model::Model::load(g).unwrap()));
+            let gm = GpuModel::load_slots(m, crate::backend::open(Some("cuda"), 0).unwrap(), 128, 64, 0, 5).unwrap();
+            assert!(gm.batch_cap() >= 5);
+            let mut s = seqs(gm, model::Model::load(g).unwrap(), tok, 5);
+            for (i, x) in s.iter_mut().enumerate() { assert_eq!(x.open(&want(i)).unwrap().0, 0); x.mark(Mark::Start).unwrap(); }
+            let mut all: Vec<Vec<f32>> = vec![];
+            if together {
+                let wants: Vec<Want> = (0..5).map(want).collect();
+                all = Seq::read_batch(&mut s.iter_mut().collect::<Vec<_>>(), &wants).unwrap();
+                assert!(all.len() >= 2, "{} read together", all.len());
+            }
+            for i in all.len()..5 {
+                let (mut pos, w) = (0, want(i));
+                all.push(loop {
+                    assert!(s[i].prepare().unwrap());
+                    let (p, l) = crate::engine::read_part(&mut s[i], &w, pos, 64).unwrap();
+                    pos = p;
+                    if let Some(l) = l { break l; }
+                });
+            }
+            for x in &mut s { all.push(x.step(3).unwrap()); }
+            all
+        };
+        let (a, b) = (run(true), run(false));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            let d = x.iter().zip(y).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+            let range = y.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!(range > 1e-3 && d <= 1e-3 * range.max(1.0), "row {i}: {d} of {range}");
+        }
+    }
 }

@@ -23,7 +23,7 @@ trap 'rm -f "$tmp"' EXIT INT TERM
     echo
     echo '```'
     echo "\$ strata bench --backend $B --pp 512,4096,32768 --tg 128 --reps 3 --ctx $CTX --json-out $tmp"
-    "$BIN" bench --model "$M" --gpu --backend "$B" --pp 512,4096,32768 --tg 128 --reps 3 --ctx "$CTX" --json-out "$tmp" 2>&1
+    "$BIN" bench --model "$M" --backend "$B" --pp 512,4096,32768 --tg 128 --reps 3 --ctx "$CTX" --json-out "$tmp" 2>&1
     echo '```'
     echo
 } | tee -a "$O"

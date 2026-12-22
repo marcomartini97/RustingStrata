@@ -296,7 +296,7 @@ impl Model<'_> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack, --gpu and STRATA_DS_BACKEND=cuda"]
+#[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack and STRATA_DS_BACKEND=cuda"]
 fn checkpoint_reject_and_resume() -> Result<()> {
     // With `STRATA_NEMO_GGUF`, that file is the target and the pack only gives its head.
     let pack = std::env::var("STRATA_NEMO_MODEL")?;

@@ -3534,7 +3534,7 @@ mod tests {
     /// Batched decode on the real weights: a sequence must not depend on what it shares the batch with, and must stay
     /// as close to its own steps as the same tokens read as one prompt do (other kernels, other rounding).
     #[test]
-    #[ignore = "set STRATA_NEMO_GGUF, --gpu, STRATA_DS_BACKEND=cuda and STRATA_NEMO_GPU_EXPS=0"]
+    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_BACKEND=cuda and STRATA_NEMO_GPU_EXPS=0"]
     fn checkpoint_step_batch_matches_solo() -> Result<()> {
         let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
@@ -3587,7 +3587,7 @@ mod tests {
     /// Experts that move in and out of VRAM between tokens leave the results alone: every slot holds what the tables
     /// say after each step, and the logits are as close to a run without any as rounding allows.
     #[test]
-    #[ignore = "set STRATA_NEMO_GGUF, --gpu, STRATA_DS_BACKEND=cuda, STRATA_DS_LUT_PROFILE=0 and STRATA_NEMO_GPU_EXPS=8"]
+    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_BACKEND=cuda, STRATA_DS_LUT_PROFILE=0 and STRATA_NEMO_GPU_EXPS=8"]
     fn checkpoint_experts_follow_the_routing() -> Result<()> {
         let path = std::env::var("STRATA_NEMO_GGUF")?;
         let g = Gguf::open_with_moe_options(path.as_ref(), crate::gguf::MoeOptions { arena: true, exl3_dense: true, ..Default::default() })?;

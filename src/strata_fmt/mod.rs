@@ -324,14 +324,6 @@ pub struct StrataFile {
 }
 
 impl StrataFile {
-    pub fn is_vision_shard(&self) -> bool {
-        self.header.profile == StrataProfile::VisionShard
-            || self.manifest.get("arch").and_then(|v| v.as_str()) == Some("inkling2_vision")
-    }
-
-    pub fn is_engram_shard(&self) -> bool {
-        self.header.profile == StrataProfile::EngramShard
-    }
 }
 
 /// Open a `.strata` container (v1.0 or v1.1, 4 KiB or 16 KiB layout) as a `Gguf`.

@@ -1,4 +1,4 @@
-//! Resident copies (`--fast-cpu` on AVX2) of the hot Qwen4, LFM3, and Nanbeige projections in the eight-row CPU layout.
+//! Resident copies (on AVX2) of the hot Qwen4, LFM3, and Nanbeige projections in the eight-row CPU layout.
 //! The file mapping stays intact. The OS can reclaim the original pages as they go cold.
 use super::{avx2, GgmlType, Q5_X8_BLOCK, Q6_X8_BLOCK, Q8K, Q8_X8_BLOCK, Tensor, X8_BLOCK};
 use crate::weights::Weights;

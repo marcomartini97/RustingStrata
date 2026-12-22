@@ -1111,7 +1111,7 @@ fn qwen4_fast_cpu_chat_reuse() {
     std::fs::write(&keys, "first first-0123456789abcdef\nsecond second-0123456789abcdef\n").unwrap();
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--fast-cpu", "--think", "false", "--cache-ram", "256", "--no-webui"])
+        .args(["serve", "--backend", "cpu", "--think", "false", "--cache-ram", "256", "--no-webui"])
         .arg("--addr").arg(addr.to_string()).arg("--model").arg(model)
         .arg("--models-dir").arg(&dir).arg("--api-keys").arg(keys)
         .arg("--no-update-check").spawn().unwrap();
@@ -1363,7 +1363,7 @@ fn serve_slot_save_restore() {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
+            .args(["--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
             .spawn().unwrap();
         let post = |path: &str, body: &str| -> String {
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
@@ -1454,7 +1454,7 @@ fn serve_parallel_smoke() {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
     command
         .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
+        .args(["--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
     if minicpm5 {
         command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"]);
     }
@@ -2020,7 +2020,7 @@ fn serve_auto_unload_loads_again_on_a_chat() {
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", &addr])
+        .args(["--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", &addr])
         .spawn().unwrap();
     let send = |raw: String| -> String {
         let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
@@ -2073,7 +2073,7 @@ fn serve_manual_unload_loads_again_on_a_chat() {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", &addr,
+            .args(["--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", &addr,
                 "--api-key", "root-0123456789abcdef", "--alias", "manual-test"])
             .spawn().unwrap();
         let send = |raw: String| -> String {
@@ -2633,7 +2633,7 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
     let (addr, _child) = (1..=3).find_map(|attempt| {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2", "--backend", "cpu"])
             .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
             .env("NO_COLOR", "1").stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());

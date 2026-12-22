@@ -245,12 +245,6 @@ impl ClipModel {
     /// F32 view of a tensor, copied out of the mmap.
     pub fn to_f32(&self, name: &str) -> anyhow::Result<Vec<f32>> { Ok(self.tensor(name)?.to_f32()) }
 
-    pub fn meta_u64(&self, key: &str) -> Option<u64> { self.g.meta.get(key).and_then(Value::as_u64) }
-}
-
-/// Read a GGUF metadata array of strings (used by tests and future projector adapters).
-pub fn meta_strs(g: &Gguf, key: &str) -> Vec<String> {
-    g.meta.get(key).and_then(Value::as_arr).map(|a| a.iter().filter_map(|v| v.as_str().map(Into::into)).collect()).unwrap_or_default()
 }
 
 /// `true` when the file looks like an mmproj sidecar rather than a text model.

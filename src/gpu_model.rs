@@ -91,6 +91,8 @@ mod arena;
 mod host_share;
 mod prefill;
 pub use prefill::Ahead;
+#[cfg(test)]
+pub(crate) use prefill::tests::write_tiny_qwen3_gguf as tiny_qwen3;
 pub mod pf_prof;
 pub mod rpc;
 
@@ -1077,11 +1079,6 @@ fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow
     let result = ready.and_then(|()| run());
     let restored = restore();
     result.and_then(|value| restored.map(|()| value))
-}
-
-fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
-    if draft_head { return &[]; }
-    &tokens[..keep.min(tokens.len().saturating_sub(1))]
 }
 
 /// Updates the shortlist out-of-vocabulary sliding window and returns `(new_window, keep_shortlist)`.
@@ -2400,11 +2397,6 @@ impl<'a> GpuModel<'a> {
         (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
     }
 
-    /// Current position, including any prefix reused for this prompt.
-    pub fn slot_position(&self, s: usize) -> usize {
-        if s == self.cur { self.pos } else { self.seqs[s].pos }
-    }
-
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
     pub fn slot_saved(&self, s: usize) -> (&[u32], u64) {
         if s == self.cur { (&self.saved_ids, self.saved_owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_owner) }
@@ -2415,6 +2407,9 @@ impl<'a> GpuModel<'a> {
     pub fn tmax(&self) -> usize { self.gpu.verify_rows() }
 
     pub fn batch_cap(&self) -> usize { if self.parts().all(|p| p.bt.is_some()) { self.bt.as_ref().map_or(0, |b| b.cap) } else { 0 } }
+
+    /// Most prompt rows of one batched forward.
+    pub fn batch_rows_max(&self) -> usize { self.bt.as_ref().map_or(0, |b| b.rows) }
 
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
 
@@ -3042,28 +3037,6 @@ impl<'a> GpuModel<'a> {
             }
             Ok(())
         })
-    }
-
-    /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
-    /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
-    ///
-    /// A lower bound, never an over-estimate: `image_reuse_keys` asks nothing of a prompt with the draft head
-    /// present, and a windowed slot's rows are not positions, so both report nothing here while `cache_begin` (which
-    /// takes the head aside, and resets a window) may still find a state. Encoding an image this misses is wasteful,
-    /// skipping one it claims is not: the fit predicate below is the same one `cache_begin` selects with.
-    pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
-        let t = self.tail();
-        let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
-        // As `cache_begin`: a slot whose K/V slid starts over.
-        if keys.is_empty() || self.windowed(self.cur) { return 0; }
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
-            .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids) && self.parked_fits(p))
-            .map(|p| p.ids.len()).max()
-            .filter(|&n| n > stashed && !(extends && n <= hit));
-        if let Some(n) = best { n } else if extends { hit } else { stashed }
     }
 
     /// The part that computes the logits.
@@ -6019,13 +5992,6 @@ mod tests {
             (block, streak) = super::dflash_probe(block, streak, accepted);
             assert_eq!((block - 1).min(3), expected);
         }
-    }
-
-    #[test]
-    fn draft_head_excludes_saved_image_keys() {
-        let ids = [4, 5, 6];
-        assert!(!super::image_reuse_keys(&ids, 2, true).starts_with(&ids[..2]));
-        assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
     }
 
     /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its

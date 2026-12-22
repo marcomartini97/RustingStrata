@@ -433,32 +433,6 @@ pub fn on_host(il: usize) -> bool {
     }
 }
 
-/// The CPU side of the `ha_post`/`ha_wait` mailbox at host address `mb` (u32 words: request at 0, context pointer
-/// at 4-5, done at 16). Spins while requests come, naps after 2 ms without one.
-pub fn start_worker(mb: usize) {
-    std::thread::Builder::new().name("host-attn".into()).spawn(move || {
-        let w = mb as *mut u32;
-        let mut last = 0u32;
-        let mut idle = std::time::Instant::now();
-        loop {
-            let r = unsafe { std::ptr::read_volatile(w) };
-            if r != last {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                let ctx = unsafe { std::ptr::read_volatile(w.add(4) as *const u64) } as usize;
-                run(unsafe { &*(ctx as *const HostAttn) });
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                unsafe { std::ptr::write_volatile(w.add(16), r) };
-                last = r;
-                idle = std::time::Instant::now();
-            } else if idle.elapsed() > std::time::Duration::from_millis(2) {
-                std::thread::sleep(std::time::Duration::from_micros(50));
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    }).expect("host-attn thread");
-}
-
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;

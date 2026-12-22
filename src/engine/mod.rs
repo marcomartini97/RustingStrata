@@ -15,6 +15,8 @@ mod tests;
 
 pub use prompt::{Frame, ImageTokens, Images, Media, Prompt, Rows};
 pub use reply::{Part, Pieces, Reply, Sink, TagReply, Tags};
+#[cfg(test)]
+pub(crate) use run::read_part;
 pub use run::{Attached, chat, decode, generate, greedy};
 pub use serve::{Host, SlotOp, host};
 pub use steer::{Marks, Steer};
@@ -156,6 +158,9 @@ pub trait Model: Send + Sized {
         if Result::is_err(&r) { for m in slots { m.reset(); } }
         r
     }
+    /// Reads the first few of these whole prompts, opened and not yet read, together where that is faster than one by one.
+    /// Returns the logits of those it read, none if it reads none: `toks` tells what a sequence still holds then.
+    fn read_batch(_slots: &mut [&mut Self], _wants: &[Want]) -> Result<Vec<Vec<f32>>> { Ok(vec![]) }
     /// A reply of `n` tokens ended, `by_model` with its end token: the moment to keep its state and save statistics.
     fn finished(&mut self, _n: usize, _by_model: bool) {}
     /// The request's effort, for models that take it outside the prompt.

@@ -50,7 +50,6 @@ pub struct DFlashConfig {
 }
 
 impl DFlashConfig {
-    pub fn is_dflash2(&self) -> bool { self.selector_rank > 0 }
 }
 
 /// What differs between the supported architectures; everything else comes from GGUF metadata.

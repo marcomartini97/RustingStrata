@@ -27,7 +27,7 @@ mkdir -p "$O"
     --kernel-name 'regex:(gemv|gemvn|moe_gemv|moe_route|moe_combine|swiglu|rms_norm|attn_decode)' \
     --metrics dram__bytes_read.sum,dram__bytes.sum,dram__throughput.avg.pct_of_peak_sustained_elapsed,gpu__time_duration.sum \
     --csv --page raw \
-    "$BIN" bench --model "$M" --gpu --backend cuda --pp 512 --tg "$TG" --reps 1 --ctx 4200 \
+    "$BIN" bench --model "$M" --backend cuda --pp 512 --tg "$TG" --reps 1 --ctx 4200 \
     > "$O/raw.csv" 2> "$O/raw.err" || {
         echo "ncu failed; the tail of $O/raw.err:" >&2
         tail -5 "$O/raw.err" >&2

@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
-    /// `--gpu`: None until an engine or the user decides.
+    /// Whether to use a GPU: None until an engine or the user decides.
     pub gpu: Option<bool>,
     pub backend: Option<String>,
     /// `--device`, empty when not given.

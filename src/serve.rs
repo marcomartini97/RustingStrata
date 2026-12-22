@@ -323,18 +323,6 @@ impl Prefilled for (usize, Vec<f32>) {
     fn read_whole(&self) -> bool { true }
 }
 
-/// The prompt phase of a model with its own chat (`Own`): `alive_progress` if the request asked for it, else `alive`.
-/// `f` says how much it takes from the cache with `term::reused`, before it reads the rest.
-pub fn alive_prompt<T: Prefilled>(c: &std::net::TcpStream, q: &ChatRequest, model: &str, total: usize, f: impl FnOnce() -> T) -> T {
-    if q.stream && q.return_progress {
-        let first = serde_json::json!({"object": "chat.completion.chunk", "model": model,
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]});
-        alive_progress(c, total, first, f)
-    } else {
-        alive(c, q.stream, f)
-    }
-}
-
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
 /// such as Inkling 2). After `QUEUE_HEAD` in the queue its response head goes out, then `: keep-alive` every 15 s,
 /// so a client with a time limit for the head (OpenCode) waits for its turn instead of giving up. `take` ends that

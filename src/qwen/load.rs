@@ -22,8 +22,7 @@ impl Engine {
             }
         }
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
-        let bk = match self.gpu.then(open).transpose() {
-            Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
+        let bk = match self.gpu().then(open).transpose() {
             r => r?,
         };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
@@ -81,9 +80,9 @@ impl Engine {
         let eff_cpu_frac = self.cpu_frac.or(cal_cpu_frac);
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
-        // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
+        // 6-core/12-thread Ryzen). The fast CPU path is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
         // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
-        let fast_cpu = self.fast_cpu && !self.gpu;
+        let fast_cpu = self.fast_cpu();
         let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
@@ -114,11 +113,6 @@ impl Engine {
             let budget = if fast_cpu { self.cache_ram.saturating_mul(1 << 20) } else { 0 };
             return Ok(Loaded::Cpu(Box::new(State::new(&m.cfg)), Cache::new(budget)));
         };
-        // The GPU forwards know DeltaNet and attention layers only.
-        anyhow::ensure!(!m.cfg.layers.contains(&crate::config::LayerKind::Conv),
-            "{} has short-convolution layers, which run on the CPU only: drop --gpu (use --fast-cpu)", m.cfg.arch);
-        anyhow::ensure!(m.cfg.arch != "nanbeige",
-            "nanbeige runs on the CPU only: drop --gpu (use --fast-cpu)");
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
@@ -272,13 +266,13 @@ impl Engine {
     }
 
     pub fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        let gpu_rt_lora = self.gpu
+        let gpu_rt_lora = self.gpu()
             && self.backend.as_deref().is_none_or(|b| b == "cuda")
             && !crate::cuda::device_uuids().is_empty();
         if gpu_rt_lora {
             Model::load_for_gpu(g, aux, &self.lora_specs())
         } else {
-            Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+            Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu())
         }
     }
 
@@ -314,8 +308,8 @@ pub fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> 
     anyhow::ensure!((1..=255).contains(&p), "--parallel {parallel}: 1 to 255 slots");
     let mut notes = vec![];
     if !gpu {
-        if p > 1 { notes.push(format!("--parallel {p}: requires --gpu (the CPU answers one request at a time)")); }
-        if mtp > 0 { notes.push(format!("--mtp {mtp}: requires --gpu: decoding without drafts")); }
+        if p > 1 { notes.push(format!("--parallel {p}: needs a GPU (the CPU answers one request at a time)")); }
+        if mtp > 0 { notes.push(format!("--mtp {mtp}: needs a GPU: decoding without drafts")); }
         return Ok((notes, p, 0));
     }
     if p > 1 && mtp > 0 {

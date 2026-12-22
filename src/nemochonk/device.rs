@@ -476,7 +476,7 @@ fn gpu_chain_matches_host_recurrence() -> Result<()> {
 /// Exercise real Nano weights independently of the synthetic GPU test. The complete
 /// path uses the output projection after the three updates and the recurrent gate.
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_first_recurrent_layer() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
@@ -805,7 +805,7 @@ impl Attention<'_> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_attention_prefix_matches_host() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
@@ -2313,7 +2313,7 @@ fn cuda_mxfp4_gemv_and_gemm_match_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_ffn_matches_host_activation() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;

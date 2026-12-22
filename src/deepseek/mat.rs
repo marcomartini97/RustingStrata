@@ -70,7 +70,7 @@ pub fn device_ids() -> Vec<usize> {
     dev::get().map(|d| d.lock().unwrap().parts.iter().map(|p| p.device).collect()).unwrap_or_default()
 }
 
-/// Optional GPU offload of the non-expert matvecs (--gpu). Weights stay resident in VRAM; the activation is
+/// Optional GPU offload of the non-expert matvecs. Weights stay resident in VRAM; the activation is
 /// copied up and the result down per call, so everything else in the forward stays the CPU reference code.
 /// --backend (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and --device (such as 0,1) pick the GPUs; with several,
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
@@ -1664,48 +1664,6 @@ pub(crate) mod dev {
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
             Some(NemoGdp { conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }
-        /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
-        #[allow(dead_code)]
-        pub fn nemo_gdp_set(&self, g: &NemoGdp, conv: &[f32], state: &[f32]) -> Option<()> {
-            let p = self.parts.first()?;
-            p.be.put(conv, &g.conv, 0).ok()?;
-            p.be.put(state, &g.state, 0).ok()
-        }
-        /// The device conv state and delta-net state of `g`.
-        #[allow(dead_code)]
-        pub fn nemo_gdp_get(&self, g: &NemoGdp, conv_len: usize, state_len: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-            let p = self.parts.first()?;
-            trip();
-            Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
-        }
-        /// NemoChonk's MoE input of one token in one round trip: the router logits `gate` and the latent `lat` of `xr`, then the
-        /// shared expert on `xc` (its up `up_sh`, the clamped squared ReLU, its down `down_sh`). Returns (logits, latent, shared
-        /// down rows). None unless the four matrices are in VRAM on the first GPU.
-        #[allow(dead_code)]
-        pub fn nemo_moe_in(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: &[f32], xc: &[f32], lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-            let p = self.parts.first()?;
-            let all = [*gate, *lat, *up_sh, *down_sh];
-            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let (ng, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
-            if xr.len() + xc.len() > p.x.len() / 4 || ng + nl + nu + nd > p.y.len() / 4 { return None; }
-            let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            p.be.put(xr, &p.x, 0).ok()?;
-            p.be.put(xc, &p.x, xr.len()).ok()?;
-            let (xa, ya) = (p.x.addr(), p.y.addr());
-            let y = |i: usize| ya + 4 * i as u64;
-            p.be.gemv(&ts[0], xa, y(0)).ok()?;
-            p.be.gemv(&ts[1], xa, y(ng)).ok()?;
-            p.be.gemv(&ts[2], xa + 4 * xr.len() as u64, y(ng + nl)).ok()?;
-            p.be.relu_sqr(y(ng + nl), nu, lim).ok()?;
-            p.be.gemv(&ts[3], y(ng + nl), y(ng + nl + nu)).ok()?;
-            trip();
-            let mut v = p.be.get(&p.y, 0, ng + nl + nu + nd).ok()?;
-            drop(owned);
-            let shared = v.split_off(ng + nl + nu)[..].to_vec();
-            v.truncate(ng + nl);
-            let latent = v.split_off(ng);
-            Some((v, latent, shared))
-        }
         /// NemoChonk's MoE projections of a prompt chunk of `nt` tokens in one round trip: the router `gate` and the
         /// latent `lat` on the routed rows `xr`, the shared expert (`up_sh`, the clamped squared ReLU, `down_sh`) on
         /// the conditioned rows `xc`. Returns (logits, latent, shared down rows), each token-major. None unless the
@@ -1824,42 +1782,6 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
-        /// The persistent buffer holds the keys, values and index keys of just
-        /// this layer. Only the appended suffix crosses PCIe after the first call.
-        #[allow(clippy::too_many_arguments, dead_code)]
-        pub(crate) fn nemo_sparse(&self, cache: &mut Option<NemoSparse>, k: &[f32], v: &[f32], ik: &[f32],
-                                  q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
-            let p = self.parts.first()?;
-            let be = &*p.be;
-            // Bound temporary memory and use the CPU path for larger shapes.
-            if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
-                || nt > 1024 || nt * n > 16 * 1024 * 1024
-                || k.len() != n * 256 || v.len() != k.len() || ik.len() != n * 128
-                || q.len() != nt * 4096 || iq.len() != nt * 512 || iw.len() != nt * 4 { return None; }
-            if cache.as_ref().is_none_or(|c| c.capacity < n || c.rows > n - nt) {
-                *cache = None;
-                // Leave room for decode even at exact prompt chunk boundaries.
-                let capacity = (n + 128).next_multiple_of(2048).min(32768);
-                *cache = Some(NemoSparse { buf: be.alloc(4 * capacity * 640).ok()?, capacity, rows: 0 });
-            }
-            let c = cache.as_mut()?;
-            let m = c.capacity * 256;
-            be.put(&k[c.rows * 256..], &c.buf, c.rows * 256).ok()?;
-            be.put(&v[c.rows * 256..], &c.buf, m + c.rows * 256).ok()?;
-            be.put(&ik[c.rows * 128..], &c.buf, 2 * m + c.rows * 128).ok()?;
-            c.rows = n;
-            let (tmp, off) = sections(p, &[4*q.len(), 4*iq.len(), 4*iw.len(), 4*nt*n, 4*nt*2048, 4*q.len()])?;
-            let addr = |i: usize| tmp.addr() + off[i] as u64;
-            for (i, src) in [q, iq, iw].into_iter().enumerate() { be.put(src, &tmp, off[i] / 4).ok()?; }
-            let ka = c.buf.addr();
-            let va = ka + (4 * m) as u64;
-            let ia = ka + (8 * m) as u64;
-            be.nemo_select(addr(1), addr(2), ia, addr(3), addr(4), nt, n, 1.0 / 512f32.sqrt()).ok()?;
-            be.nemo_attend(addr(0), ka, va, addr(4), addr(5), n - nt, nt, 16, 1.0 / 16.0).ok()?;
-            trip();
-            be.get(&tmp, off[5] / 4, q.len()).ok()
-        }
-
         /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
         /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
         /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the
@@ -2773,7 +2695,7 @@ pub struct Mat<'a> {
     pub cols: usize,
     /// Routed-expert tensor: llama.cpp runs these on the CPU (Q8_K activations); the rest runs on CUDA (Q8_1 blocks of 32).
     pub cpu: bool,
-    /// Index of the VRAM copy (--gpu).
+    /// Index of the VRAM copy.
     pub gpu: Option<u32>,
     /// Multiplier of every value: the scalar F32 `<stem>.scale` of the file, else 1. A per-expert `.scale` (one value
     /// per expert) is not read here: the forward that owns the experts applies it (`inkling2::forward`).

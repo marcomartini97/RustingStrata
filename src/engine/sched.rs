@@ -181,6 +181,26 @@ impl<M: Model> Sched<M> {
         }
     }
 
+    /// The new prompts that the model reads together.
+    fn read_batch(&self, st: &mut State<M>, tok: &Tokenizer) {
+        let new: Vec<usize> = (0..st.reading.len()).filter(|&i| {
+            let j = &st.reading[i];
+            j.ready.is_none() && j.pos == j.keep && !j.r.cancel.load(Relaxed)
+        }).collect();
+        if new.len() < 2 { return; }
+        let t = Instant::now();
+        let mut models: Vec<Option<&mut M>> = st.slots.iter_mut().map(|s| Some(&mut s.model)).collect();
+        let mut models: Vec<&mut M> = new.iter().map(|&i| models[st.reading[i].slot].take().unwrap()).collect();
+        let wants: Vec<Want> = new.iter().map(|&i| { let r = &st.reading[i].r; Want { prompt: &r.prompt, owner: r.owner, sys: r.sys, keep: r.keep } }).collect();
+        let read = M::read_batch(&mut models, &wants);
+        for (m, &i) in models.iter().zip(&new) { st.reading[i].pos = m.toks().len(); }
+        let logits = read.unwrap_or_else(|e| { crate::say!("reading {} prompts together: {e:#}; one by one instead", new.len()); vec![] });
+        if logits.is_empty() { return; }
+        if !st.active.is_empty() { st.owed = t.elapsed(); }
+        let done: Vec<Reading> = new[..logits.len()].iter().rev().map(|&i| st.reading.remove(i).unwrap()).collect();
+        for (j, l) in done.into_iter().rev().zip(logits) { self.was_read(st, tok, j, l); }
+    }
+
     /// One chunk of one prompt, so that new requests, other prompts and cancels wait for a chunk at most.
     fn read(&self, st: &mut State<M>, tok: &Tokenizer) {
         let Some(mut j) = st.reading.pop_front() else { return };
@@ -189,7 +209,7 @@ impl<M: Model> Sched<M> {
         let (t, waiting) = (Instant::now(), !st.active.is_empty());
         let m = &mut st.slots[j.slot].model;
         let total = j.r.prompt.ids.len();
-        let mut logits = match j.ready.take() {
+        let logits = match j.ready.take() {
             Some(l) => { j.pos = total; l }
             None => {
                 let want = Want { prompt: &j.r.prompt, owner: j.r.owner, sys: j.r.sys, keep: j.r.keep };
@@ -214,6 +234,12 @@ impl<M: Model> Sched<M> {
         self.on_slot(j.slot, |x, id| { x.slot_list[id].advance(read); x.slot_list[id].n_cache_tokens = j.pos; });
         let _ = j.r.tx.send(Event::Read { cached: j.keep, read });
         if j.pos < total { return st.reading.push_back(j); }
+        self.was_read(st, tok, j, logits);
+    }
+
+    /// The reply to the prompt `j` begins.
+    fn was_read(&self, st: &mut State<M>, tok: &Tokenizer, j: Reading, mut logits: Vec<f32>) {
+        let read = j.r.prompt.ids.len() - j.keep;
         let secs = j.t0.elapsed().as_secs_f64();
         self.on_slot(j.slot, |x, _| x.finish_prefill(read, secs));
         let _ = j.r.tx.send(Event::Prefilled { cached: j.keep, secs });
@@ -297,7 +323,7 @@ impl<M: Model> Sched<M> {
     fn tick(&self, tok: &Tokenizer) {
         let mut st = self.state.lock().unwrap();
         self.admit(&mut st);
-        if st.active.is_empty() || st.owed.is_zero() { st.owed = Duration::ZERO; self.read(&mut st, tok); }
+        if st.active.is_empty() || st.owed.is_zero() { st.owed = Duration::ZERO; self.read_batch(&mut st, tok); if st.owed.is_zero() { self.read(&mut st, tok); } }
         let t = Instant::now();
         self.step(&mut st, tok);
         st.owed = st.owed.saturating_sub(t.elapsed());
