@@ -1,5 +1,5 @@
 use rusting_strata::chat::{Hold, Jinja, Json, Msg, Template};
-use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use rusting_strata::serve::{Deadline, Keys, Who, chat_request, hub_models, key_ok, list_models, loopback_host, messages_body, models, read_request};
 
 /// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
 /// intentional preservation cases below; a request llama.cpp rejects must be rejected too.
@@ -599,13 +599,8 @@ fn parses_request() {
 
 #[test]
 fn rejects_bad_hosts_and_huge_headers() {
-    assert!(host_ok("localhost:8080", "127.0.0.1:8080", &[]) && host_ok("127.0.0.1", "127.0.0.1:8080", &[]) && host_ok("[::1]:9", "x:1", &[]));
-    assert!(host_ok("box.lan:8080", "box.lan:8080", &[]));
-    assert!(!host_ok("evil.example:8080", "127.0.0.1:8080", &[]) && !host_ok("", "127.0.0.1:8080", &[]));
-    let lan = ["ai-server.lan".to_string()];
-    assert!(host_ok("ai-server.lan:8080", "0.0.0.0:8080", &lan));
-    assert!(host_ok("AI-SERVER.LAN.:8080", "0.0.0.0:8080", &lan));
-    assert!(!host_ok("evil.example:8080", "0.0.0.0:8080", &lan) && !host_ok("ai-server.lan.evil:8080", "0.0.0.0:8080", &lan));
+    assert!(loopback_host("localhost:8080") && loopback_host("LOCALHOST.") && loopback_host("127.0.0.1") && loopback_host("[::1]:9"));
+    assert!(!loopback_host("evil.example:8080") && !loopback_host("localhost.evil:8080") && !loopback_host(""));
     let raw = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(70_000));
     assert!(read_request(&mut raw.as_bytes()).is_err());
     let bad = |raw: &str| read_request(&mut raw.as_bytes()).err().map(|e| e.to_string());
@@ -1175,17 +1170,17 @@ fn slots_list_shows_a_customer_key_only_its_own_slots() {
     assert_eq!(ids(slots_for(v, None)), Vec::<u64>::new());
 }
 
-/// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
+/// A server with no keys answers under any `Host` name.
 #[test]
-fn serve_allows_configured_host_names() {
+fn serve_answers_any_host_name() {
     use std::io::{Read, Write};
     let dir = std::env::temp_dir().join(format!("strata-host-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--allowed-hosts", "ai-server.lan"])
+        .args(["serve", "--addr", &addr])
         .arg("--models-dir").arg(&dir)
-        .env_remove("STRATA_API_KEY").env_remove("STRATA_ALLOWED_HOSTS")
+        .env_remove("STRATA_API_KEY")
         .stderr(std::process::Stdio::null()).spawn().unwrap();
     let get = |host: &str| -> String {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
@@ -1196,7 +1191,7 @@ fn serve_allows_configured_host_names() {
         s.lines().next().unwrap_or_default().to_string()
     };
     assert!(get("ai-server.lan:8080").contains("200"));
-    assert!(get("evil.example:8080").contains("403"));
+    assert!(get("other.example:8080").contains("200"));
     let _ = p.kill();
     let _ = p.wait();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1714,7 +1709,7 @@ fn keyless_mcp_routes_refuse_a_proxy() {
     std::fs::create_dir_all(&dir).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--allowed-hosts", "chat.example.com", "--models-dir"]).arg(&dir).arg("--mcp").arg(dir.join("mcp.json"))
+        .args(["serve", "--addr", &addr, "--models-dir"]).arg(&dir).arg("--mcp").arg(dir.join("mcp.json"))
         .stderr(std::process::Stdio::null()).spawn().unwrap();
     let get = |headers: &str| -> String {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))

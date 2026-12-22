@@ -218,15 +218,12 @@ pub fn plain_file_name(f: &str) -> bool {
     !f.is_empty() && f.len() <= 255 && !f.starts_with('.') && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-/// Host header check against DNS rebinding: a loopback name, the host the server was bound to, or a name the user
-/// explicitly allowed (`--allowed-hosts` / `STRATA_ALLOWED_HOSTS`).
-pub fn host_ok(host: &str, bound: &str, allowed: &[String]) -> bool {
-    let name = |s: &str| {
-        let s = s.trim();
-        s.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(s, |x| x.0).trim_end_matches('.').to_ascii_lowercase()
-    };
-    let n = name(host);
-    !n.is_empty() && (matches!(n.as_str(), "localhost" | "127.0.0.1" | "[::1]") || n == name(bound) || allowed.iter().any(|a| name(a) == n))
+/// Whether a `Host` header names this computer. Without a key the tools, sandbox and chat routes need it: it keeps out
+/// DNS rebinding and proxies that pass on their own name.
+pub fn loopback_host(host: &str) -> bool {
+    let s = host.trim();
+    let n = s.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(s, |x| x.0).trim_end_matches('.').to_ascii_lowercase();
+    matches!(n.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// Whether the client closed the connection (it sends nothing more after its request).

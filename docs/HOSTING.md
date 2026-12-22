@@ -76,9 +76,8 @@ sudo sh -c 'cp /etc/strata/keys.txt /etc/strata/keys.new && echo "gamma $(openss
 - A file with no keys removes all customer keys. Without an admin key it is refused, as at start.
 - To cut off a customer who used up a prepaid budget, sum the usage log per key and remove the key.
 
-Without keys the server checks the `Host` header. For a LAN name on a server bound to `0.0.0.0`, add
-`--allowed-hosts ai-server.lan,ai-server.local` (or `STRATA_ALLOWED_HOSTS`). Names match exactly, ignoring case and
-port.
+Without keys the server answers anyone who can reach it, under any `Host` name. Only tools, the sandbox and saved chats
+stay limited to this computer. A web page can reach a keyless server through DNS rebinding; set a key to prevent that.
 
 ## Limits per request
 
@@ -302,8 +301,8 @@ docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache ru
 - `/cache` keeps the calibration, the compiled CUDA kernels and the expert placement. Without that mount every new
   container compiles the kernels again and runs uncalibrated. Only the `not calibrated on this machine` line says so.
 - The image sets `XDG_CACHE_HOME=/cache`. In an image of your own, set it to a mounted path too.
-- The port is published on the loopback address only. For a LAN name, add `-e STRATA_ALLOWED_HOSTS=that-name`. Set
-  `-e STRATA_API_KEY=...` before the port faces a network.
+- The port is published on the loopback address only. Set `-e STRATA_API_KEY=...` before
+  the port faces a network.
 - For a Vulkan card (AMD, Intel), pass `--device /dev/dri` in place of `--gpus all` and add `--backend vulkan` to the
   command. This path has not been run on an AMD or Intel card yet.
 

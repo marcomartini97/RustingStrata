@@ -8,7 +8,7 @@
 # Extra arguments go to `serve`, e.g. ./run-nemochonk.sh --addr 0.0.0.0:8080
 set -euo pipefail
 cd "$(dirname "$0")"
-derisked=$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf
+derisked=$HOME/LLM/Fixed-Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf
 model=${NEMO_MODEL:-$derisked}
 if [[ $model == concise ]]; then model=$derisked; fi
 shards=("$model")

@@ -491,10 +491,6 @@ struct Hosting {
     /// [default: no limit besides `--max-waiting`].
     #[arg(long)]
     max_per_key: Option<usize>,
-    /// Extra `Host` header names accepted by the chat page, model list and stats, comma-separated. Needed when the
-    /// server is reached through a LAN name while bound to `0.0.0.0`. [default: $STRATA_ALLOWED_HOSTS]
-    #[arg(long, value_delimiter = ',')]
-    allowed_hosts: Vec<String>,
     /// Origins whose web pages may call the server from a browser (CORS), comma-separated, or `*` for any. The
     /// responses then carry `Access-Control-Allow-*` headers and a preflight `OPTIONS` gets `204` without a key; every
     /// other request still needs the key. [default: none, no CORS headers]
@@ -3886,10 +3882,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
-            let mut allowed_hosts = host.allowed_hosts.clone();
-            if allowed_hosts.is_empty() && let Ok(v) = std::env::var("STRATA_ALLOWED_HOSTS") {
-                allowed_hosts.extend(v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned));
-            }
             let mut keys_time = host.api_keys.as_ref().and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
             let users = match &host.api_keys {
                 Some(f) => serve::Keys::parse(&std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?)
@@ -3927,7 +3919,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let open_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
-            let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
+            let (st, k, t0) = (stats.clone(), keys.clone(), Instant::now());
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
@@ -3978,17 +3970,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Err(e) => say!("{}: {e:#}, keeping the old keys", f.display()),
                     }
                 }
-                let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
+                let (tx, oc, st, k, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), k.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
-                    // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
+                    // computer, not through a proxy; `tools_ok`: that, an admin key, and JSON for a
                     // POST. It also decides who may send the larger bodies of a saved chat or a sandbox file.
                     let local = |r: &serve::Request| k.read().unwrap().any()
-                        || (c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[]));
-                    let tools_ok = |r: &serve::Request| local(r) && (r.method == "GET" || r.json) && {
-                        let k = k.read().unwrap();
-                        (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
-                    };
+                        || (c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::loopback_host(&r.host));
+                    let tools_ok = |r: &serve::Request| local(r) && (r.method == "GET" || r.json)
+                        && k.read().unwrap().who(&r.auth).is_some_and(|w| w.admin);
                     let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
                         .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &tools_ok));
                     let reply = |v: serde_json::Value, status: &str| {
@@ -4005,7 +3995,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         oc.fetch_sub(1, Relaxed);
                         return;
                     }
-                    // For load balancers: no key, no Host check, and an answer while a reply is generated.
+                    // For load balancers: no key, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
                         let (model, loading, slots, unloaded, name, max_context) = { let g = st.lock().unwrap();
                             (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded,
@@ -4017,9 +4007,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
                     // The page's side panel is answered here, so it stays current while a reply is generated or a
-                    // model loads. A bad Host or key falls through to `handle`, which refuses it.
+                    // model loads. A bad key falls through to `handle`, which refuses it.
                     if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/metrics") && let k = k.read().unwrap().clone()
-                        && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
+                        && k.who(&r.auth).is_some_and(|w| w.admin) {
                         if r.path == "/metrics" {
                             let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -4035,11 +4025,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     // MCP tools, the sandbox and the stored chats of the page (one guard for all three). Answered here:
                     // a tool or a command can run for minutes and must not hold the model's queue. The checks are those
-                    // of `handle`: Host (or a key), admin, and JSON for a POST (a form post from another site needs no
+                    // of `handle`: admin, and JSON for a POST (a form post from another site needs no
                     // CORS preflight, a JSON one does and gets no answer). A request that fails one falls through to
                     // `handle`, which refuses it.
                     // Without keys only this computer may use them: on `--addr 0.0.0.0` a tool call from the network
-                    // would otherwise need nothing but a matching Host header. Behind a reverse proxy or a tunnel on
+                    // would otherwise need nothing. Behind a reverse proxy or a tunnel on
                     // this computer every peer is loopback, so a proxy's header or a Host that is not a loopback
                     // name is refused too. A proxy that sends neither cannot be told apart from a local browser:
                     // docs/USAGE.md says to set a key there.
@@ -4077,7 +4067,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // A malformed request, a wrong key, the page and the model list are answered here, not in the queue,
                     // where without `--parallel` they would wait for the reply being generated (`handle` checks the key
                     // again: the keys may change meanwhile). The page holds no secret, so it loads without the key (it
-                    // asks for it); without keys the Host check stops DNS rebinding.
+                    // asks for it).
                     let who = q.as_ref().ok().and_then(|r| k.read().unwrap().who(&r.auth));
                     match &q {
                         Err(e) => {
@@ -4100,14 +4090,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
-                        Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path == "/" && !no_webui => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
                         // The KaTeX files of the page (math in replies), under /katex/ with the same checks as the page.
                         // The files never change with the server running, so the browser may keep them.
-                        Ok(r) if r.method == "GET" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
+                        Ok(r) if r.method == "GET"
                             && let Some(file) = r.path.strip_prefix("/katex/")
                             && let Some((_, ty, b)) = serve::KATEX.iter().find(|&(n, _, _)| *n == file) => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nCache-Control: max-age=31536000, immutable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
@@ -4118,7 +4108,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Ok(_) if who.is_none() =>
                             return reply(json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}), "401 Unauthorized"),
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
-                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                             let (m, file, n_ctx, n_ctx_train, efforts) = {
                                 let state = st.lock().unwrap();
@@ -4147,7 +4137,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                         // llama-server's server properties: clients with a llama.cpp provider (maki, issue #131) read
                         // the context length here.
-                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/props") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/props") => {
                             let state = st.lock().unwrap();
                             let alias = state.model.clone().unwrap_or_else(|| state.file.clone());
                             let b = json!({"role": "model", "model_alias": alias, "model_path": state.file, "total_slots": state.slots.max(1),
@@ -4157,8 +4147,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             return reply(b, "200 OK");
                         }
                         // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it can answer during prefill.
-                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/slots")
-                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/slots") => {
                             let (status, body) = {
                                 let mut st = st.lock().unwrap();
                                 if st.slot_list.len() == 1 && st.state == "reading" {
@@ -4189,14 +4178,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // A streamed chat for a model that answers one request at a time gets its head while it waits.
                     let mut q = q;
                     if let Ok(r) = &mut q && st.lock().unwrap().own && r.method == "POST" && r.path == "/v1/chat/completions" && who.is_some()
-                        && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
                         && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
                         r.queued = serve::Queued::start(&c).ok();
                     }
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { rx: rx.into(), waiting, stop, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -6136,8 +6124,6 @@ struct Serving {
     waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Set by SIGTERM.
     stop: &'static std::sync::atomic::AtomicBool,
-    addr: String,
-    allowed_hosts: Vec<String>,
     keys: std::sync::Arc<std::sync::RwLock<serve::Keys>>,
     usage: Option<std::sync::Mutex<std::fs::File>>,
     max_tokens: usize,
@@ -6302,13 +6288,13 @@ impl Serving {
         (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
         *self.asleep.lock().unwrap() = Some((model, ctx));
     }
-    /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
+    /// A request for the model that `handle` does not refuse for its key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
         r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
-            && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
+            && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
@@ -7366,7 +7352,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, form, body, .. } = match q {
+    let serve::Request { method, path, auth, json, form, body, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -7374,13 +7360,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         }
     };
     let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
-    // Browsers can reach a loopback server: the Host check stops DNS rebinding, and requiring a JSON content type
-    // makes a cross-site POST need a CORS preflight, which is answered only with `--cors-origin`.
-    // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
+    // Browsers can reach a loopback server: requiring a JSON content type makes a cross-site POST need a CORS
+    // preflight, which is answered only with `--cors-origin`. Any `Host` is accepted, so only a key stops DNS rebinding.
     // Claude Code adds `?beta=true`.
     let route = path.split('?').next().unwrap_or_default();
     let keys = s.keys.read().unwrap().clone();
-    if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     // `/api/unload` also takes a form post or an empty body (a chat server's slash command), but only with a key:
     // without one, any web page could send that request from the browser of the person who runs the server.
     if method == "POST" && !json && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty())) {

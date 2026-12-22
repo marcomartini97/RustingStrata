@@ -402,7 +402,6 @@ flags work with the Qwen-family models only.
 | `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
 | `--no-webui` | off | Serves only the API. `/` answers `404`. |
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
-| `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
