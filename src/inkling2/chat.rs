@@ -4,6 +4,7 @@ use super::forward::{Checkpoint, Inkling2Model};
 use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Place, Reply, Rows, Sink, Turn}, gguf::Gguf, ops::Sampler, serve::DraftModel, tokenizer::Tokenizer};
 use anyhow::{Context, bail};
 
+#[derive(Default)]
 pub struct Inkling2;
 
 /// The model with its state at the end of the last prompt, to which a regenerated or edited reply goes back.
@@ -66,22 +67,22 @@ impl Arch for Inkling2 {
         }
         Ok(Seq { m, turn: None })
     }
-    fn render(t: &Turn) -> anyhow::Result<String> {
+    fn render(&self, t: &Turn) -> anyhow::Result<String> {
         Ok(render_with_effort(t.msgs, t.tools, &parse_effort(t.effort, t.think_set.then_some(t.think), t.think)?))
     }
-    fn raw_image() -> String { format!("{USER}{IMAGE}{IMAGE_MARK}{END}") }
-    fn body_calls(bodies: &[String], _: &[Json]) -> Option<Calls> {
+    fn raw_image(&self) -> String { format!("{USER}{IMAGE}{IMAGE_MARK}{END}") }
+    fn body_calls(&self, bodies: &[String], _: &[Json]) -> Option<Calls> {
         let c: Calls = bodies.iter().filter_map(|b| parse_call(b)).collect();
         (!c.is_empty()).then_some(c)
     }
-    fn reply(tok: &Tokenizer, _: bool) -> Box<dyn Reply> {
+    fn reply(&self, tok: &Tokenizer, _: bool) -> Box<dyn Reply> {
         let id = |t| tok.token_id(t);
         Box::new(Blocks { model: id(MODEL), end: id(END), kinds: [(id(TEXT), Part::Text), (id(THINKING), Part::Think), (id(INVOKE), Part::Call)],
             part: Some(Part::Text), pieces: Default::default() })
     }
-    fn opens_think(_: &str, _: &[Msg]) -> bool { false }
-    fn marks(tok: &Tokenizer) -> Marks { Marks { close: tok.encode(&format!("{END}{MODEL}{TEXT}")).unwrap_or_default(), ..Default::default() } }
-    fn image_tokens(tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
+    fn opens_think(&self, _: &str, _: &[Msg]) -> bool { false }
+    fn marks(&self, tok: &Tokenizer) -> Marks { Marks { close: tok.encode(&format!("{END}{MODEL}{TEXT}")).unwrap_or_default(), ..Default::default() } }
+    fn image_tokens(&self, tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
         Some(tok.token_id(IMAGE_PAD).with_context(|| format!("tokenizer has no {IMAGE_PAD}")).map(|t| ImageTokens { before: None, soft: t, after: None }))
     }
     fn projector(kind: crate::vision::ProjectorKind) -> bool { kind == crate::vision::ProjectorKind::Inkling2V }

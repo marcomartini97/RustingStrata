@@ -61,45 +61,45 @@ impl Out<'_> {
 }
 
 /// The tool calls of a finished reply and the text around them; the flag: the token limit cut the last call off.
-fn find_calls<A: Arch>(o: &mut Out, q: &ChatRequest, capped: bool) -> (Option<Calls>, Option<String>, bool) {
+fn find_calls<A: Arch>(a: &A, o: &mut Out, q: &ChatRequest, capped: bool) -> (Option<Calls>, Option<String>, bool) {
     if !q.tool_calls || q.tools.is_empty() { return (None, None, false); }
     let one = |mut c: Calls| { if !q.parallel_tool_calls { c.truncate(1); } c };
     if o.bodies.is_empty() {
-        return A::calls(&o.hold.text, &q.tools).map_or((None, None, false), |(text, c)| (Some(one(c)), Some(text), false));
+        return a.calls(&o.hold.text, &q.tools).map_or((None, None, false), |(text, c)| (Some(one(c)), Some(text), false));
     }
     let mut cut = false;
-    if capped && A::body_calls(&o.bodies[o.bodies.len() - 1..], &q.tools).is_none() { o.bodies.pop(); cut = true; }
-    (A::body_calls(&o.bodies, &q.tools).filter(|c| !c.is_empty()).map(one), None, cut)
+    if capped && a.body_calls(&o.bodies[o.bodies.len() - 1..], &q.tools).is_none() { o.bodies.pop(); cut = true; }
+    (a.body_calls(&o.bodies, &q.tools).filter(|c| !c.is_empty()).map(one), None, cut)
 }
 
 /// The tokens of a request's prompt; `grids` gives the size of each image in tokens without encoding it.
-pub fn prompt_tokens<A: Arch>(tok: &Tokenizer, q: &ChatRequest, think: bool, grids: impl FnOnce(&[String]) -> Result<Vec<(usize, usize)>>) -> Result<usize> {
+pub fn prompt_tokens<A: Arch>(a: &A, tok: &Tokenizer, q: &ChatRequest, think: bool, grids: impl FnOnce(&[String]) -> Result<Vec<(usize, usize)>>) -> Result<usize> {
     let t = Turn { msgs: &q.messages, tools: &q.tools, think: q.think.unwrap_or(think), think_set: q.think.is_some(), effort: q.reasoning_effort.as_deref(), preserve: q.preserve_thinking };
     let mut n = 0;
-    for part in A::render(&t)?.split(crate::chat::IMAGE_MARK) { n += tok.encode(part)?.len(); }
+    for part in a.render(&t)?.split(crate::chat::IMAGE_MARK) { n += tok.encode(part)?.len(); }
     let images: Vec<String> = q.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
     if images.is_empty() { return Ok(n); }
-    let around = A::image_tokens(tok).ok_or_else(|| anyhow::anyhow!("this model takes no images"))??;
+    let around = a.image_tokens(tok).ok_or_else(|| anyhow::anyhow!("this model takes no images"))??;
     let around = around.before.is_some() as usize + around.after.is_some() as usize;
     Ok(n + grids(&images)?.iter().map(|(x, y)| x * y + around).sum::<usize>())
 }
 
-fn answer<A: Arch>(sched: &Sched<A::Model<'_>>, images: &Images, o: &Opts, tok: &Tokenizer, name: &str, ctx: usize, vision: bool, id: u64,
+fn answer<A: Arch>(a: &A, sched: &Sched<A::Model<'_>>, images: &Images, o: &Opts, tok: &Tokenizer, name: &str, ctx: usize, vision: bool, id: u64,
     c: &mut TcpStream, q: &ChatRequest) -> Result<Done> {
     ensure!(A::TOOLS || q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "this model takes no tools");
     let smp = request_sampler(&o.sampler, q, tok, name, o.seed)?;
     let effort = q.reasoning_effort.as_deref().or(o.effort.as_deref());
     let think = q.think.unwrap_or(o.think);
-    let text = A::render(&Turn { msgs: &q.messages, tools: &q.tools, think, think_set: q.think.is_some(), effort, preserve: q.preserve_thinking })?;
+    let text = a.render(&Turn { msgs: &q.messages, tools: &q.tools, think, think_set: q.think.is_some(), effort, preserve: q.preserve_thinking })?;
     let sources: Vec<&str> = q.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
     ensure!(sources.is_empty() || vision, "these weights take no images");
-    let prompt = images.prompt::<A>(tok, &text, &sources, ctx, false)?;
+    let prompt = images.prompt(a, tok, &text, &sources, ctx, false)?;
     let total = prompt.ids.len();
     let max = q.max_tokens.unwrap_or(usize::MAX).min(ctx - total);
-    let (eos, budget) = (A::stops(tok), q.thinking_budget.unwrap_or_else(|| A::budget(q, o.thinking_budget, max)));
-    let mut steer = Steer::for_request(A::marks(tok), eos.clone(), budget, tok, q)?;
-    steer.think_open = A::opens_think(&text, &q.messages);
-    let decoder = Decoder::new::<A>(tok, smp, steer, eos);
+    let (eos, budget) = (a.stops(tok), q.thinking_budget.unwrap_or_else(|| a.budget(q, o.thinking_budget, max)));
+    let mut steer = Steer::for_request(a.marks(tok), eos.clone(), budget, tok, q)?;
+    steer.think_open = a.opens_think(&text, &q.messages);
+    let decoder = Decoder::new(a, tok, smp, steer, eos);
 
     let t = Instant::now();
     if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
@@ -107,7 +107,7 @@ fn answer<A: Arch>(sched: &Sched<A::Model<'_>>, images: &Images, o: &Opts, tok: 
     let (tx, rx) = std::sync::mpsc::channel();
     sched.push(Request { owner: q.owner, prompt, max, decoder, effort: (effort.map(str::to_string), think), cancel: cancel.clone(), tx });
 
-    let hold = Hold::new(q.tool_calls && !q.tools.is_empty() && !A::CALL_TAG.is_empty(), q.stop.clone()).tagged(A::CALL_TAG);
+    let hold = Hold::new(q.tool_calls && !q.tools.is_empty() && !a.call_tag().is_empty(), q.stop.clone()).tagged(a.call_tag());
     let mut out = Out { c, name, stream: q.stream, hold, reasoning: String::new(), bodies: vec![], alive: Instant::now() };
     let (mut cached, mut prefill_s) = (0, 0.0);
     // Hears `ev`; the end of the reply when it is over.
@@ -144,18 +144,18 @@ fn answer<A: Arch>(sched: &Sched<A::Model<'_>>, images: &Images, o: &Opts, tok: 
     let (completion, by_model, drafts) = end?;
 
     let stopped = by_model || out.hold.stopped;
-    let (calls, text, cut) = find_calls::<A>(&mut out, q, !stopped);
+    let (calls, text, cut) = find_calls(a, &mut out, q, !stopped);
     // Call markup that is no call after all is text.
     let mut tail = String::new();
     if calls.is_none() && !out.bodies.is_empty() {
-        let mark = A::marks(tok).call.and_then(|t| tok.decode(&[t]).ok()).unwrap_or_default();
+        let mark = a.marks(tok).call.and_then(|t| tok.decode(&[t]).ok()).unwrap_or_default();
         let b: String = out.bodies.iter().map(|b| format!("{mark}{b}")).collect();
         tail += out.hold.push(&b);
     }
     tail += match &text { Some(t) => out.hold.rest_of(t), None => out.hold.rest() };
     let finish = if calls.is_some() && !cut { "tool_calls" } else if stopped { "stop" } else { "length" };
-    let calls: Option<Vec<Value>> = calls.map(|c| c.into_iter().enumerate().map(|(k, (f, a))| {
-        let mut v = json!({"id": format!("call_{id}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+    let calls: Option<Vec<Value>> = calls.map(|c| c.into_iter().enumerate().map(|(k, (f, args))| {
+        let mut v = json!({"id": format!("call_{id}_{k}"), "type": "function", "function": {"name": f, "arguments": args}});
         if q.stream { v["index"] = k.into(); }
         v
     }).collect());
@@ -184,6 +184,7 @@ fn answer<A: Arch>(sched: &Sched<A::Model<'_>>, images: &Images, o: &Opts, tok: 
 
 /// Loads the model and returns a handler for each sequence that fits (`o.parallel` at most).
 pub fn workers<'a, A: Arch>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, o: Opts, stats: Arc<Mutex<Stats>>) -> Result<Vec<Worker<'a>>> {
+    let a = A::open(g, &o)?;
     let mut m = A::load(g, tok, &o)?;
     crate::serve::warm_up(tok, |ids| { let _ = m.prefill(ids, Default::default()); m.reset(); })?;
     let (ctx, vision) = (m.ctx(), A::takes_images(&m));
@@ -194,12 +195,12 @@ pub fn workers<'a, A: Arch>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, o: O
     models.push(m);
     let n = models.len();
     if n < want { crate::say!("--parallel {want} lowered to {n}: {}", if n == 1 { "this model answers one request at a time, or no more fit" } else { "no more sequences fit in VRAM" }); }
-    let shared = Arc::new((Sched::new(models, stats), images, o, AtomicU64::new(0)));
+    let shared = Arc::new((a, Sched::new(models, stats), images, o, AtomicU64::new(0)));
     Ok((0..n).map(|_| {
         let shared = shared.clone();
         Box::new(move |c: &mut TcpStream, q: &ChatRequest| {
-            let (sched, images, o, count) = &*shared;
-            answer::<A>(sched, images, o, tok, name, ctx, vision, count.fetch_add(1, Relaxed) + 1, c, q)
+            let (a, sched, images, o, count) = &*shared;
+            answer(a, sched, images, o, tok, name, ctx, vision, count.fetch_add(1, Relaxed) + 1, c, q)
         }) as Worker<'a>
     }).collect())
 }

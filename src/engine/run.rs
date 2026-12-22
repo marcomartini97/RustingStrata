@@ -47,14 +47,15 @@ fn say_drafts(m: &impl Model) {
 /// Raw prompt (no template), prints the continuation.
 pub fn generate<A: Arch>(g: &Gguf, prompt: &str, n: usize, images: &[String], o: Opts) -> Result<()> {
     let tok = Tokenizer::from_gguf(g)?;
+    let a = A::open(g, &o)?;
     let mut m = A::load(g, &tok, &o)?;
     let ctx = m.ctx();
     let sources: Vec<&str> = images.iter().map(String::as_str).collect();
     ensure!(sources.is_empty() || A::takes_images(&m), "these weights take no images");
-    let p = Images::new(o.mmproj, m.dims().1).prompt::<A>(&tok, &with_images(prompt, images.len(), &A::raw_image()), &sources, ctx, true)?;
+    let p = Images::new(o.mmproj, m.dims().1).prompt(&a, &tok, &with_images(prompt, images.len(), &a.raw_image()), &sources, ctx, true)?;
     crate::term::add_prefill_total(p.ids.len());
     let logits = m.prefill(&p.ids, p.rows(0, p.ids.len()))?;
-    let eos = A::stops(&tok);
+    let eos = a.stops(&tok);
     let mut d = Decoder::raw(o.sampler, eos);
     let mut out = |_, s: &str| show(s);
     decode(&mut m, &tok, &mut d, logits, n.min(ctx - p.ids.len()), &mut out)?;
@@ -67,10 +68,10 @@ pub fn generate<A: Arch>(g: &Gguf, prompt: &str, n: usize, images: &[String], o:
 
 /// The text that continues a chat after a reply: its end, the next user turn and the start of the reply to that. The
 /// template itself says so, with a stand-in for the reply. `None` when it does not print the reply as it is.
-fn next_turn<A: Arch>(line: &str, o: &Opts) -> Result<Option<String>> {
+fn next_turn<A: Arch>(a: &A, line: &str, o: &Opts) -> Result<Option<String>> {
     const REPLY: &str = "\u{1}";
     let msgs = [Msg::new("user", "."), Msg::new("assistant", REPLY), Msg::new("user", line)];
-    let s = A::render(&turn(&msgs, o))?;
+    let s = a.render(&turn(&msgs, o))?;
     Ok(s.rsplit_once(REPLY).map(|(_, after)| after.to_string()))
 }
 
@@ -81,12 +82,13 @@ fn turn<'q>(msgs: &'q [Msg], o: &'q Opts) -> Turn<'q> {
 /// Interactive chat. The sequence holds the whole conversation, reasoning included, so each turn adds only its own text.
 pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, images: &[String], mut o: Opts) -> Result<()> {
     let tok = Tokenizer::from_gguf(g)?;
+    let a = A::open(g, &o)?;
     let mut m = A::load(g, &tok, &o)?;
     m.set_effort(o.effort.as_deref(), o.think);
     let ctx = m.ctx();
     ensure!(images.is_empty() || A::takes_images(&m), "these weights take no images");
     let enc = Images::new(o.mmproj.take(), m.dims().1);
-    let eos = A::stops(&tok);
+    let eos = a.stops(&tok);
     let mut history: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
     let mut unread = None;
     loop {
@@ -103,12 +105,12 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, images: &[Strin
             msg.images = images.to_vec();
         }
         history.push(msg);
-        let next = if first { None } else { next_turn::<A>(line, &o)? };
+        let next = if first { None } else { next_turn(&a, line, &o)? };
         let whole = next.is_none();
-        let text = match next { Some(t) => t, None => A::render(&turn(&history, &o))? };
-        let think_open = A::opens_think(&text, &history);
+        let text = match next { Some(t) => t, None => a.render(&turn(&history, &o))? };
+        let think_open = a.opens_think(&text, &history);
         let sources: Vec<&str> = if whole { history.iter().flat_map(|m| &m.images).map(String::as_str).collect() } else { vec![] };
-        let mut p = enc.prompt::<A>(&tok, &text, &sources, usize::MAX / 2, false)?;
+        let mut p = enc.prompt(&a, &tok, &text, &sources, usize::MAX / 2, false)?;
         let logits = if whole {
             if p.ids.len() >= ctx { println!("context is full ({ctx} tokens); restart the chat"); break; }
             let (keep, ready) = m.resume(&p.ids);
@@ -121,10 +123,10 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, images: &[Strin
             crate::term::add_prefill_total(p.ids.len());
             m.prefill(&p.ids, Default::default())?
         };
-        let mut steer = Steer::new(A::marks(&tok), eos.clone(), o.thinking_budget);
+        let mut steer = Steer::new(a.marks(&tok), eos.clone(), o.thinking_budget);
         steer.think_open = think_open;
         // The penalties count this reply only.
-        let mut d = Decoder::new::<A>(&tok, o.sampler.clone(), steer, eos.clone());
+        let mut d = Decoder::new(&a, &tok, o.sampler.clone(), steer, eos.clone());
         let (mut last, mut answer, color) = (Part::Text, String::new(), crate::term::out());
         let mut out = |p: Part, s: &str| {
             if p != last {

@@ -8,6 +8,7 @@ const END: &str = "<|message_sep|>\n\n";
 const THINK_END: &str = "</think>";
 const CALL: &str = "<｜GCML｜tool_calls>";
 
+#[derive(Default)]
 pub struct GigaChat4;
 
 impl engine::Model for GigaChat4Model<'_> {
@@ -29,14 +30,14 @@ impl Arch for GigaChat4 {
     type Model<'a> = GigaChat4Model<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     const RAW_BOS: bool = true;
-    const CALL_TAG: &'static str = CALL;
+    fn call_tag(&self) -> &'static str { CALL }
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<GigaChat4Model<'a>> {
         engine::use_gpu();
         super::MTP.store(o.mtp > 0, std::sync::atomic::Ordering::Relaxed);
         GigaChat4Model::new(g)
     }
-    fn render(t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think && t.effort != Some("none"))) }
-    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think && t.effort != Some("none"))) }
+    fn calls(&self, text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
 }
 
 /// The GGUF's chat template with `add_generation_prompt`; `think` is its `reasoning` (off: every think block is empty

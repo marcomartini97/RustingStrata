@@ -18,6 +18,7 @@ const IMAGE_START: &str = "<|image_start|>";
 const IMAGE_END: &str = "<|image_end|>";
 const PATCH: &str = "<|patch|>";
 
+#[derive(Default)]
 pub struct Muse;
 
 /// The model with its drafter.
@@ -79,14 +80,14 @@ impl Arch for Muse {
         if let Some(d) = &dflash { m.set_capture_layers(d.layers()); }
         Ok(Seq { m, dflash })
     }
-    fn render(t: &Turn) -> Result<String> { Ok(render(t.msgs, t.tools, effort_for(Some(t.think), t.effort))) }
-    fn body_calls(bodies: &[String], _: &[Json]) -> Option<Calls> {
+    fn render(&self, t: &Turn) -> Result<String> { Ok(render(t.msgs, t.tools, effort_for(Some(t.think), t.effort))) }
+    fn body_calls(&self, bodies: &[String], _: &[Json]) -> Option<Calls> {
         bodies.iter().map(|b| b.split_once('\n').map(|(n, a)| (n.to_string(), a.to_string()))).collect()
     }
-    fn reply(_: &Tokenizer, _: bool) -> Box<dyn Reply> { Box::new(Atem(vec![])) }
-    fn opens_think(_: &str, _: &[Msg]) -> bool { false }
-    fn marks(_: &Tokenizer) -> Marks { Marks::default() }
-    fn image_tokens(tok: &Tokenizer) -> Option<Result<ImageTokens>> {
+    fn reply(&self, _: &Tokenizer, _: bool) -> Box<dyn Reply> { Box::new(Atem(vec![])) }
+    fn opens_think(&self, _: &str, _: &[Msg]) -> bool { false }
+    fn marks(&self, _: &Tokenizer) -> Marks { Marks::default() }
+    fn image_tokens(&self, tok: &Tokenizer) -> Option<Result<ImageTokens>> {
         let id = |t: &str| tok.token_id(t).with_context(|| format!("tokenizer has no {t}"));
         Some((|| { let before = id(IMAGE_START)?; Ok(ImageTokens { before: Some(before), soft: tok.token_id(PATCH).unwrap_or(before), after: Some(id(IMAGE_END)?) }) })())
     }

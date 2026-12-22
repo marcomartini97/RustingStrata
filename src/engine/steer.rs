@@ -99,7 +99,7 @@ pub enum Took { Token(u32), End, Stopped }
 pub struct Decoder { pub(super) smp: Sampler, steer: Steer, reply: Box<dyn Reply>, eos: Vec<u32>, temp: f32, pub n: usize }
 
 impl Decoder {
-    pub fn new<A: Arch>(tok: &Tokenizer, mut smp: Sampler, steer: Steer, eos: Vec<u32>) -> Decoder {
+    pub fn new<A: Arch>(a: &A, tok: &Tokenizer, mut smp: Sampler, steer: Steer, eos: Vec<u32>) -> Decoder {
         // A grammar holds for the answer: from the end of the reasoning on when there is some, which the token the
         // sampler takes first decides.
         if let Some(c) = smp.limit.as_mut() {
@@ -109,7 +109,7 @@ impl Decoder {
             }
         }
         let temp = smp.temp;
-        Decoder { reply: A::reply(tok, steer.think_open), smp, steer, eos, temp, n: 0 }
+        Decoder { reply: a.reply(tok, steer.think_open), smp, steer, eos, temp, n: 0 }
     }
 
     /// For a continuation that is shown as it comes, its special tokens included.

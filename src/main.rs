@@ -2739,7 +2739,7 @@ fn bench_own<A: rusting_strata::engine::Arch>(g: &Gguf, model: &Path, pp: &[usiz
     use rusting_strata::{deepseek::mat::{self, ExpertTraffic}, engine::{self as core, Model as _}};
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = A::load(g, &tok, &core::Opts { ctx: engine.ctx, ..engine.own_opts(model)? })?;
-    let eos = A::stops(&tok);
+    let eos = A::open(g, &engine.own_opts(model)?)?.stops(&tok);
     let (mut total, mut steps) = (ExpertTraffic::default(), 0u64);
     let (mut details, mut results) = (Vec::new(), Vec::with_capacity(pp.len()));
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -5380,7 +5380,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let arch = rusting_strata::gguf::Gguf::arch(&l.target.path).unwrap_or_default();
-                if let Some(n) = with_arch!(&arch, A => rusting_strata::engine::prompt_tokens::<A>(l.tok, &req, e.think_default, |images| {
+                if let Some(n) = with_arch!(&arch, A => rusting_strata::engine::prompt_tokens(&A::default(), l.tok, &req, e.think_default, |images| {
                     let mmproj = e.mmproj_for(&l.target.path);
                     Ok(media_grids(mmproj.as_deref().context("image input needs --mmproj")?, images, false)?.grids)
                 })) { return n; }

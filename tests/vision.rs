@@ -501,7 +501,7 @@ fn inkling2v_red_image_predicts_red() {
     msg.images = vec!["red.png".into()];
     let rendered = rusting_strata::inkling2::chat::render_with_effort(&[msg], &[], "0");
     let (before, after) = rendered.split_once(rusting_strata::chat::IMAGE_MARK).unwrap();
-    let pad = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::image_tokens(&tok).unwrap().unwrap().soft;
+    let pad = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::image_tokens(&rusting_strata::inkling2::Inkling2, &tok).unwrap().unwrap().soft;
     let text = |t: &str| tok.encode(t).unwrap().into_iter().map(|t| (t, None)).collect::<Vec<(u32, Option<&[f32]>)>>();
     let seq = [text(before), feats.iter().map(|r| (pad, Some(&r[..]))).collect(), text(after)].concat();
     let logits = m.prefill_embds(&seq);

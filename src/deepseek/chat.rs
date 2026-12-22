@@ -2,6 +2,7 @@
 use super::forward::{DsModel, IMAGE};
 use crate::{chat::{Json, Template, IMAGE_MARK}, engine::{self, Arch, Calls, ImageTokens, Opts, Rows, Turn}, gguf::Gguf, tokenizer::Tokenizer};
 
+#[derive(Default)]
 pub struct DeepSeek;
 
 impl engine::Model for DsModel<'_> {
@@ -32,7 +33,7 @@ impl Arch for DeepSeek {
     type Model<'a> = DsModel<'a>;
     const NAMES: &'static [&'static str] = &["deepseek41"];
     const CHUNK: usize = 512;
-    const CALL_TAG: &'static str = crate::chat::DS_CALLS;
+    fn call_tag(&self) -> &'static str { crate::chat::DS_CALLS }
     /// Without `--device` it runs on every CUDA device: a second card adds VRAM for the expert cache.
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<DsModel<'a>> {
         engine::use_gpu();
@@ -48,11 +49,11 @@ impl Arch for DeepSeek {
         c.validate(g)?;
         Ok(describe(&c))
     }
-    fn render(t: &Turn) -> anyhow::Result<String> { Ok(Template::Ds.render(t.msgs, t.tools, t.think, t.preserve.unwrap_or(true), true)) }
-    fn calls(text: &str, tools: &[Json]) -> Option<(String, Calls)> { Template::Ds.parse_calls(text, tools) }
-    fn raw_image() -> String { format!("{IMAGE_MARK}\n\n") }
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(Template::Ds.render(t.msgs, t.tools, t.think, t.preserve.unwrap_or(true), true)) }
+    fn calls(&self, text: &str, tools: &[Json]) -> Option<(String, Calls)> { Template::Ds.parse_calls(text, tools) }
+    fn raw_image(&self) -> String { format!("{IMAGE_MARK}\n\n") }
     /// An image row is never a vocabulary lookup: `IMAGE` is no token of the vocabulary.
-    fn image_tokens(_: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> { Some(Ok(ImageTokens { before: None, soft: IMAGE, after: None })) }
+    fn image_tokens(&self, _: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> { Some(Ok(ImageTokens { before: None, soft: IMAGE, after: None })) }
     fn projector(kind: crate::vision::ProjectorKind) -> bool { kind == crate::vision::ProjectorKind::DeepSeek41V }
     fn takes_images(m: &DsModel) -> bool { m.supports_images() }
 }

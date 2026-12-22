@@ -7,11 +7,11 @@ fn tekken() -> Tokenizer {
     Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap()
 }
 
-fn steer_for(tok: &Tokenizer, q: &ChatRequest) -> anyhow::Result<Steer> { Steer::for_request(NemoChonk::marks(tok), tok.eos_ids(), 0, tok, q) }
+fn steer_for(tok: &Tokenizer, q: &ChatRequest) -> anyhow::Result<Steer> { Steer::for_request(NemoChonk.marks(tok), tok.eos_ids(), 0, tok, q) }
 
 /// A reply of a "model" that prefers `script[i]` at step i (logit 10, the rest 0). Leaves the sampler as the reply ended it.
 fn steered(tok: &Tokenizer, steer: &mut Steer, smp: &mut Sampler, script: &[u32]) -> Vec<u32> {
-    let mut d = Decoder::new::<NemoChonk>(tok, smp.clone(), std::mem::take(steer), tok.eos_ids());
+    let mut d = Decoder::new(&NemoChonk, tok, smp.clone(), std::mem::take(steer), tok.eos_ids());
     let mut out = vec![];
     for &want in script {
         let mut logits = vec![0f32; tok.vocab_size()];
@@ -32,7 +32,7 @@ fn budget_and_tool_choice() {
     let words = tok.encode(" a b c d e f").unwrap();
     // the budget: three reasoning tokens, then [/THINK] forced and the answer goes on
     let script: Vec<u32> = [think].into_iter().chain(words.iter().copied()).collect();
-    let out = steered(&tok, &mut Steer::new(NemoChonk::marks(&tok), tok.eos_ids(), 3), &mut Sampler::greedy(), &script);
+    let out = steered(&tok, &mut Steer::new(NemoChonk.marks(&tok), tok.eos_ids(), 3), &mut Sampler::greedy(), &script);
     assert_eq!(out[..5], [think, words[0], words[1], words[2], end]);
     assert_eq!(out[5..], script[5..]);
     let req = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}}}}},{{"type":"function","function":{{"name":"ping","parameters":{{}}}}}}]{extra}}}"#).as_bytes()).unwrap();
@@ -107,7 +107,7 @@ fn grammar_follows_the_sampled_first_token() {
     (logits[think as usize], logits[word as usize]) = (10.0, 5.0);
     let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
     (smp.presence, smp.hist) = (20.0, vec![think as usize]);
-    let mut d = Decoder::new::<NemoChonk>(&tok, smp, Steer::new(NemoChonk::marks(&tok), vec![], 0), vec![]);
+    let mut d = Decoder::new(&NemoChonk, &tok, smp, Steer::new(NemoChonk.marks(&tok), vec![], 0), vec![]);
     let t = d.smp.pick(&logits).unwrap() as u32;
     assert!(t != think && t != word, "the grammar refuses a word as the start of a JSON object");
     assert!(tok.decode(&[t]).unwrap().trim_start().starts_with('{'));
@@ -117,7 +117,7 @@ fn grammar_follows_the_sampled_first_token() {
     (logits[think as usize], logits[word as usize]) = (9.0, 10.0);
     let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
     (smp.presence, smp.hist) = (20.0, vec![word as usize]);
-    let mut d = Decoder::new::<NemoChonk>(&tok, smp, Steer::new(NemoChonk::marks(&tok), vec![], 0), vec![]);
+    let mut d = Decoder::new(&NemoChonk, &tok, smp, Steer::new(NemoChonk.marks(&tok), vec![], 0), vec![]);
     assert_eq!(d.smp.pick(&logits).unwrap() as u32, think);
     let c = d.smp.limit.as_ref().unwrap();
     assert!(c.waiting() && c.allows(word));

@@ -102,14 +102,14 @@ impl Images {
 
     /// The prompt of `text`, in which each image mark stands for the source at its place. `raw`: a prompt typed by
     /// hand, not a rendered template.
-    pub fn prompt<A: Arch>(&self, tok: &Tokenizer, text: &str, sources: &[&str], ctx: usize, raw: bool) -> Result<Prompt> {
+    pub fn prompt<A: Arch>(&self, a: &A, tok: &Tokenizer, text: &str, sources: &[&str], ctx: usize, raw: bool) -> Result<Prompt> {
         let enc = |s: &str, first: bool| if raw && A::RAW_BOS { tok.encode_special(s, first) } else { tok.encode(s) };
         let too_long = |n: usize| crate::serve::too_long(n, ctx);
         let mut out = Prompt::default();
         if sources.is_empty() {
             out.ids = enc(text, true)?;
         } else {
-            let t = A::image_tokens(tok).context("this model takes no images")??;
+            let t = a.image_tokens(tok).context("this model takes no images")??;
             ensure!(text.matches(IMAGE_MARK).count() == sources.len(), "image placeholder count differs from the number of images");
             for s in sources { ensure!(A::VIDEO || crate::chat::video_source(s).is_none(), "this model takes no video"); }
             let mut parts = text.split(IMAGE_MARK).enumerate().map(|(i, p)| enc(p, i == 0)).collect::<Result<Vec<_>>>()?.into_iter();

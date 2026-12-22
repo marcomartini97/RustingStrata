@@ -16,6 +16,7 @@ const KEY_END: &str = "</arg_key:opensource>";
 const VAL: &str = "<arg_value:opensource>";
 const VAL_END: &str = "</arg_value:opensource>";
 
+#[derive(Default)]
 pub struct Hy4;
 
 impl engine::Model for Hy4Model<'_> {
@@ -27,11 +28,11 @@ impl engine::Model for Hy4Model<'_> {
 impl Arch for Hy4 {
     type Model<'a> = Hy4Model<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
-    const CALL_TAG: &'static str = CALLS;
+    fn call_tag(&self) -> &'static str { CALLS }
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<Hy4Model<'a>> { engine::use_gpu(); Hy4Model::new(g) }
-    fn render(t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
-    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
-    fn think_tags() -> Option<Tags> { Some(Tags { open: THINK, close: THINK_END }) }
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
+    fn calls(&self, text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+    fn think_tags(&self) -> Option<Tags> { Some(Tags { open: THINK, close: THINK_END }) }
 }
 
 /// The GGUF's chat template with `add_generation_prompt`. `think` picks `reasoning_effort` high or no_think;

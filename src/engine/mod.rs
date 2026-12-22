@@ -129,45 +129,47 @@ pub struct Turn<'q> {
 pub type Calls = Vec<(String, String)>;
 
 /// An architecture: loading, prompt text and reply text.
-pub trait Arch: 'static {
+pub trait Arch: Default + Send + Sync + 'static {
     type Model<'a>: Model + 'a;
     /// The `general.architecture` names it answers to.
     const NAMES: &'static [&'static str];
     /// A raw prompt (`generate`) starts with BOS and may hold special tokens.
     const RAW_BOS: bool = false;
     /// The tag that starts the tool calls of a reply, which is not sent as text. Empty: the reply splitter finds them.
-    const CALL_TAG: &'static str = "";
+    fn call_tag(&self) -> &'static str { "" }
     /// Prompt tokens the forward reads at once unless the user says otherwise.
     const CHUNK: usize = 1024;
     const TOOLS: bool = true;
     const VIDEO: bool = false;
 
+    /// What the text of this file needs besides the architecture's name, such as its own template.
+    fn open(_g: &Gguf, _o: &Opts) -> Result<Self> { Ok(Self::default()) }
     fn load<'a>(g: &'a Gguf, tok: &Tokenizer, o: &Opts) -> Result<Self::Model<'a>>;
     /// The chat template. Each image is `chat::IMAGE_MARK` in the text.
-    fn render(t: &Turn) -> Result<String>;
+    fn render(&self, t: &Turn) -> Result<String>;
     /// What stands for an image in a raw prompt, with the tokens the template puts around one.
-    fn raw_image() -> String { crate::chat::IMAGE_MARK.into() }
+    fn raw_image(&self) -> String { crate::chat::IMAGE_MARK.into() }
     /// `rustingstrata check`: every tensor is there. For weights too large to load just for that, override it.
     fn check(g: &Gguf) -> Result<String> { Ok(Self::load(g, &Tokenizer::from_gguf(g)?, &Opts::default())?.describe()) }
     /// The calls in the reply's text and the text before them.
-    fn calls(_text: &str, _tools: &[Json]) -> Option<(String, Calls)> { None }
+    fn calls(&self, _text: &str, _tools: &[Json]) -> Option<(String, Calls)> { None }
     /// Calls from the bodies a splitter collected (`Part::Call`).
-    fn body_calls(_bodies: &[String], _tools: &[Json]) -> Option<Calls> { None }
+    fn body_calls(&self, _bodies: &[String], _tools: &[Json]) -> Option<Calls> { None }
     /// The tags around the reasoning in reply text.
-    fn think_tags() -> Option<Tags> { Some(Tags { open: "<think>", close: "</think>" }) }
+    fn think_tags(&self) -> Option<Tags> { Some(Tags { open: "<think>", close: "</think>" }) }
     /// Splits a reply into reasoning, text and calls; `open`: the reply starts inside the reasoning.
-    fn reply(_tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(TagReply::new(Self::think_tags(), open)) }
+    fn reply(&self, _tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(TagReply::new(self.think_tags(), open)) }
     /// The prompt ends inside the reasoning.
-    fn opens_think(prompt: &str, _msgs: &[Msg]) -> bool {
-        Self::think_tags().is_some_and(|t| prompt.trim_end().ends_with(t.open))
+    fn opens_think(&self, prompt: &str, _msgs: &[Msg]) -> bool {
+        self.think_tags().is_some_and(|t| prompt.trim_end().ends_with(t.open))
     }
     /// The tokens a thinking budget, a forced call or a grammar needs.
-    fn marks(tok: &Tokenizer) -> Marks {
-        Marks { close: Self::think_tags().and_then(|t| tok.encode(t.close).ok()).unwrap_or_default(), ..Default::default() }
+    fn marks(&self, tok: &Tokenizer) -> Marks {
+        Marks { close: self.think_tags().and_then(|t| tok.encode(t.close).ok()).unwrap_or_default(), ..Default::default() }
     }
-    fn stops(tok: &Tokenizer) -> Vec<u32> { tok.eos_ids() }
+    fn stops(&self, tok: &Tokenizer) -> Vec<u32> { tok.eos_ids() }
     /// The tokens of an image in a prompt. None: no image input.
-    fn image_tokens(_tok: &Tokenizer) -> Option<Result<ImageTokens>> { None }
+    fn image_tokens(&self, _tok: &Tokenizer) -> Option<Result<ImageTokens>> { None }
     /// The projector `--mmproj` must be.
     fn projector(_kind: crate::vision::ProjectorKind) -> bool { true }
     /// Held while an image is encoded, for the VRAM it needs.
@@ -175,7 +177,7 @@ pub trait Arch: 'static {
     /// The model can take images at all (weights that lack the routing for them cannot).
     fn takes_images(_m: &Self::Model<'_>) -> bool { true }
     /// The thinking budget of a request that sets none, for a reply of at most `n` tokens.
-    fn budget(_q: &crate::serve::ChatRequest, server: usize, _n: usize) -> usize { server }
+    fn budget(&self, _q: &crate::serve::ChatRequest, server: usize, _n: usize) -> usize { server }
 }
 
 /// Runs `$body` with `$A` as the [`Arch`] named `$arch` (`general.architecture`): `Some` of its value, or `None` for a model of

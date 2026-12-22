@@ -3,6 +3,7 @@ use super::forward::{IMAGE, NemoModel};
 use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafts, ImageTokens, Marks, Opts, Part, Reply, Rows, Sink, Turn}, gguf::Gguf, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 
+#[derive(Default)]
 pub struct NemoChonk;
 
 impl engine::Model for NemoModel<'_> {
@@ -34,20 +35,20 @@ impl Arch for NemoChonk {
     const CHUNK: usize = super::CHUNK;
     const RAW_BOS: bool = true;
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> Result<NemoModel<'a>> { engine::use_gpu(); NemoModel::for_inference(g) }
-    fn render(t: &Turn) -> Result<String> { render(t.msgs, t.tools, effort(Some(t.think), t.effort)) }
-    fn body_calls(bodies: &[String], tools: &[Json]) -> Option<Calls> { parse_calls(bodies, tools) }
-    fn reply(tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(Parts::new(tok, open)) }
-    fn opens_think(_: &str, msgs: &[Msg]) -> bool { continues_thinking(msgs) }
-    fn marks(tok: &Tokenizer) -> Marks {
+    fn render(&self, t: &Turn) -> Result<String> { render(t.msgs, t.tools, effort(Some(t.think), t.effort)) }
+    fn body_calls(&self, bodies: &[String], tools: &[Json]) -> Option<Calls> { parse_calls(bodies, tools) }
+    fn reply(&self, tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(Parts::new(tok, open)) }
+    fn opens_think(&self, _: &str, msgs: &[Msg]) -> bool { continues_thinking(msgs) }
+    fn marks(&self, tok: &Tokenizer) -> Marks {
         let id = |t| tok.token_id(t);
         Marks { open: id(THINK), close: id(THINK_END).into_iter().collect(), call: id(CALLS), args: id(ARGS) }
     }
-    fn image_tokens(tok: &Tokenizer) -> Option<Result<ImageTokens>> {
+    fn image_tokens(&self, tok: &Tokenizer) -> Option<Result<ImageTokens>> {
         Some(tok.token_id(IMG_END).with_context(|| format!("tokenizer has no {IMG_END}")).map(|t| ImageTokens { before: None, soft: IMAGE, after: Some(t) }))
     }
     fn projector(kind: crate::vision::ProjectorKind) -> bool { kind == crate::vision::ProjectorKind::Pixtral }
     fn encoder_room() -> Option<Box<dyn std::any::Any>> { Some(Box::new(super::vram::image_room())) }
-    fn budget(q: &crate::serve::ChatRequest, server: usize, n: usize) -> usize { followup_budget(q, server, n) }
+    fn budget(&self, q: &crate::serve::ChatRequest, server: usize, n: usize) -> usize { followup_budget(q, server, n) }
 }
 
 pub(crate) const THINK: &str = "[THINK]";

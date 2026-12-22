@@ -7,6 +7,7 @@ const THINK_END: &str = "</think>";
 const CALL: &str = "<tool_call>";
 const CALL_END: &str = "</tool_call>";
 
+#[derive(Default)]
 pub struct Kolibri;
 
 impl engine::Model for KolibriModel<'_> {
@@ -18,12 +19,12 @@ impl engine::Model for KolibriModel<'_> {
 impl Arch for Kolibri {
     type Model<'a> = KolibriModel<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
-    const CALL_TAG: &'static str = CALL;
+    fn call_tag(&self) -> &'static str { CALL }
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<KolibriModel<'a>> { engine::use_gpu(); KolibriModel::new(g) }
-    fn render(t: &Turn) -> anyhow::Result<String> {
+    fn render(&self, t: &Turn) -> anyhow::Result<String> {
         Ok(render(t.msgs, t.tools, effort(Some(t.think), t.effort), t.preserve.unwrap_or(false)))
     }
-    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+    fn calls(&self, text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
 }
 
 /// The template's reasoning effort: `reasoning_effort` when given, else "none" when thinking is switched off, else high.

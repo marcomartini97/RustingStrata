@@ -9,6 +9,7 @@ const THINK_EMPTY: &str = "<think></think>\n\n";
 const THINK_END: &str = "</think>";
 const CALL_TAG: &str = "<tool_call>";
 
+#[derive(Default)]
 pub struct Raon;
 
 /// The model with its drafter; without one, the drafts are what followed the same tokens earlier in the text.
@@ -58,7 +59,7 @@ impl Arch for Raon {
     type Model<'a> = Seq<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     const CHUNK: usize = 256;
-    const CALL_TAG: &'static str = CALL_TAG;
+    fn call_tag(&self) -> &'static str { CALL_TAG }
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
         engine::use_gpu();
         let dflash = o.draft_model.as_deref().map(|p| Drafter::open(p, 2048)).transpose()?;
@@ -66,8 +67,8 @@ impl Arch for Raon {
         if let Some(d) = &dflash { m.set_capture_layers(d.layers()); }
         Ok(Seq { m, dflash, suffix: (0, 0) })
     }
-    fn render(t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
-    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
+    fn calls(&self, text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
 }
 
 /// Render messages + optional tools using KRAFTON Raon-1 mini's ChatML SFT template.

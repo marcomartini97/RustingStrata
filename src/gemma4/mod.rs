@@ -119,6 +119,7 @@ fn strip_thinking(text: &str) -> String {
     out.trim().to_string()
 }
 
+#[derive(Default)]
 pub struct Gemma4;
 
 impl engine::Model for forward::Gemma4Model<'_> {
@@ -144,18 +145,18 @@ impl Arch for Gemma4 {
         engine::place(Place { share: Some("0.9"), fixed: true, ..Default::default() });
         forward::Gemma4Model::new(g)
     }
-    fn render(t: &Turn) -> anyhow::Result<String> {
+    fn render(&self, t: &Turn) -> anyhow::Result<String> {
         let view: Vec<(&str, &str)> = t.msgs.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         Ok(format!("<bos>{}", chat_prompt(&view, t.think)))
     }
-    fn think_tags() -> Option<Tags> { Some(Tags { open: "<|channel>thought\n", close: "<channel|>" }) }
-    fn stops(tok: &Tokenizer) -> Vec<u32> {
+    fn think_tags(&self) -> Option<Tags> { Some(Tags { open: "<|channel>thought\n", close: "<channel|>" }) }
+    fn stops(&self, tok: &Tokenizer) -> Vec<u32> {
         let mut e = tok.eos_ids();
         if let Some(t) = tok.token_id("<turn|>") && !e.contains(&t) { e.push(t); }
         e
     }
     /// The soft tokens are fed as the projector's embeddings, unscaled, at ordinary positions, as in llama.cpp.
-    fn image_tokens(tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
+    fn image_tokens(&self, tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
         let id = |t: &str| tok.token_id(t).with_context(|| format!("tokenizer has no {t}"));
         Some((|| Ok(ImageTokens { before: Some(id("<|image>")?), soft: id("<|image|>")?, after: Some(id("<image|>")?) }))())
     }

@@ -303,6 +303,7 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
     })
 }
 
+#[derive(Default)]
 pub struct Glm;
 
 impl engine::Model for forward::GlmModel<'_> {
@@ -324,17 +325,17 @@ impl Arch for Glm {
     type Model<'a> = forward::GlmModel<'a>;
     const NAMES: &'static [&'static str] = &["glm5-next"];
     const CHUNK: usize = 512;
-    const CALL_TAG: &'static str = "<tool_call>";
+    fn call_tag(&self) -> &'static str { "<tool_call>" }
     /// Two layers of read-ahead cover the SSD's latency; more would evict the pages the current layer needs.
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
         engine::place(Place { share: Some("0.9"), prefetch: Some(2), ..Default::default() });
         forward::GlmModel::new(g)
     }
     /// The template has no switch for the reasoning.
-    fn render(t: &Turn) -> anyhow::Result<String> { Ok(chat_prompt_tools(t.msgs, t.tools)) }
-    fn calls(text: &str, tools: &[Json]) -> Option<(String, Calls)> { parse_calls(text, tools) }
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(chat_prompt_tools(t.msgs, t.tools)) }
+    fn calls(&self, text: &str, tools: &[Json]) -> Option<(String, Calls)> { parse_calls(text, tools) }
     /// The end-of-turn and end-of-message tokens end a reply too, as in llama.cpp.
-    fn stops(tok: &Tokenizer) -> Vec<u32> {
+    fn stops(&self, tok: &Tokenizer) -> Vec<u32> {
         let mut e = tok.eos_ids();
         for t in ["<|user|>", "<|observation|>"] { if let Some(t) = tok.token_id(t) && !e.contains(&t) { e.push(t); } }
         e
