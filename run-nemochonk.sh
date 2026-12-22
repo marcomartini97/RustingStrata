@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Serve NemoChonk Nano on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
-# Run the EXL3 Basalt model with NEMO_MODEL=basalt ./run-nemochonk.sh
 # Override the model with NEMO_MODEL, projector with NEMO_MMPROJ (unset auto-discovers sibling mmproj*.gguf),
 # backend with NEMO_BACKEND, threads with NEMO_THREADS, KV format with NEMO_KV, or fixed CPU/GPU expert split
 # with NEMO_CPU_FRAC (auto uses calibration). Override the context with NEMO_CTX.
@@ -12,9 +11,6 @@ cd "$(dirname "$0")"
 derisked=$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf
 model=${NEMO_MODEL:-$derisked}
 if [[ $model == concise ]]; then model=$derisked; fi
-if [[ $model == basalt ]]; then
-    model=$HOME/LLM/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt
-fi
 shards=("$model")
 if [[ $model == *-00001-of-00002* ]]; then
     shards+=("${model/-00001-of-00002/-00002-of-00002}")

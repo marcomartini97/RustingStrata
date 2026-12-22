@@ -219,6 +219,10 @@ struct Engine {
     /// Run independent CPU and GPU work concurrently (default on). Use --overlap off to serialize it.
     #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     overlap: Option<bool>,
+    /// How to hold the dense EXL3 projections of a NemoChonk Nano .basalt pack: `native` computes them from the trellis
+    /// (less VRAM; CUDA or CPU), `q8_0` converts them at load (faster decode) [default: native on CUDA, otherwise q8_0]
+    #[arg(long, value_name = "native|q8_0", hide_possible_values = true, value_parser = ["native", "q8_0"])]
+    exl3_dense: Option<String>,
     /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
     /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
     /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
@@ -438,6 +442,9 @@ struct CalibSetup {
     /// As `--host-share` of the other commands.
     #[arg(long, value_name = "N", value_parser = parse_host_share)]
     host_share: Option<i32>,
+    /// As `--exl3-dense` of the other commands.
+    #[arg(long, value_name = "native|q8_0", hide_possible_values = true, value_parser = ["native", "q8_0"])]
+    exl3_dense: Option<String>,
 }
 
 impl CalibSetup {
@@ -454,6 +461,7 @@ impl CalibSetup {
         val("--max-ram", self.max_ram.map(|n| n.to_string()));
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
+        val("--exl3-dense", self.exl3_dense.clone());
         if self.arena.arena.is_some() || self.arena.no_arena {
             a.push(if self.arena.enabled() { "--arena" } else { "--no-arena" }.into());
         }
@@ -770,6 +778,20 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
+    /// `--exl3-dense`, or its default for the backend.
+    fn exl3_native(&self) -> anyhow::Result<bool> {
+        // Without `--backend`, the first of CUDA and Vulkan that loads.
+        let cuda = || self.backend.as_deref().map_or_else(rusting_strata::cuda::present, |b| b == "cuda");
+        match self.exl3_dense.as_deref() {
+            Some("native") => {
+                anyhow::ensure!(!self.gpu || cuda(), "--exl3-dense native needs CUDA or the CPU; use q8_0 on this backend");
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+            None => Ok(self.gpu && cuda()),
+        }
+    }
+
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         self.open_model_with_defer(path, false)
     }
@@ -780,13 +802,7 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
             nemo_drafts: if self.parallel > 1 { 0 } else { self.mtp.unwrap_or(0).min(3) },
-            exl3_dense: match std::env::var("STRATA_EXL3_DENSE").as_deref() {
-                Ok("native") => true,
-                Ok("q8_0") => false,
-                Ok(v) => anyhow::bail!("STRATA_EXL3_DENSE={v}: expected native or q8_0"),
-                // Without `--backend`, the first of CUDA and Vulkan that loads.
-                Err(_) => self.gpu && self.backend.as_deref().map_or_else(rusting_strata::cuda::present, |b| b == "cuda"),
-            },
+            exl3_dense: self.exl3_native()?,
         })?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
@@ -1392,6 +1408,7 @@ impl Engine {
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),
+            exl3_dense: self.exl3_dense.clone(),
         }
     }
 
@@ -9522,6 +9539,22 @@ mod calibrate_cli_tests {
         let ok = |a: &str| Cli::try_parse_from(["rs", "generate", "--model", "m.gguf", "--prompt", "hi", a]).is_ok();
         assert!(ok("--repeat-penalty=1.1") && ok("--min-p=0.05") && ok("--presence-penalty=-1.5") && ok("--temp=0"));
         assert!(!ok("--repeat-penalty=0") && !ok("--min-p=5") && !ok("--top-p=0") && !ok("--temp=-1") && !ok("--temp=inf"));
+    }
+
+    #[test]
+    fn exl3_dense_flag_overrides_the_backend_default() {
+        let native = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["rs", "generate", "--model", "m.basalt", "--prompt", "hi"].iter().chain(args)).ok()?;
+            let Some(Cmd::Generate { engine, .. }) = cli.cmd else { unreachable!() };
+            engine.exl3_native().ok()
+        };
+        assert_eq!(native(&["--gpu", "--backend", "cuda"]), Some(true));
+        assert_eq!(native(&["--gpu", "--backend", "cuda", "--exl3-dense", "q8_0"]), Some(false));
+        assert_eq!(native(&["--gpu", "--backend", "vulkan"]), Some(false));
+        assert_eq!(native(&["--gpu", "--backend", "vulkan", "--exl3-dense", "native"]), None);
+        assert_eq!(native(&[]), Some(false));
+        assert_eq!(native(&["--exl3-dense", "native"]), Some(true));
+        assert_eq!(native(&["--exl3-dense", "q4"]), None);
     }
 
     /// The six sampling flags tell "not given" from a given value, so the GGUF's defaults can fill the gap; an

@@ -382,7 +382,8 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   upstream's loader (`nemochonk/forward.rs`); the loader in this branch does not repack. It runs the MXFP8 matrices a
   `.basalt` pack already holds, on CUDA, Vulkan and the CPU.
 - EXL3 packs: CUDA multiplies by the dense projections and the output head straight from the trellis, at the size they
-  have in the file. Vulkan and HIP get them as Q8_0. The routed experts stay EXL3 in RAM. With AVX-512 VNNI and VBMI2
+  have in the file. `--exl3-dense q8_0` converts them to Q8_0 at load instead: faster decode for more VRAM. Vulkan and
+  HIP always get them as Q8_0. The routed experts stay EXL3 in RAM. With AVX-512 VNNI and VBMI2
   the CPU runs them on int16, without the codebook's rounding to fp16 (a relative difference of about 3e-4 in a
   product); other CPUs take the much slower f32 path.
 
@@ -437,7 +438,6 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 | `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
-| `STRATA_EXL3_DENSE` | `native` on CUDA | `q8_0` converts the dense EXL3 projections of a `.basalt` pack to Q8_0 at load: faster decode for more VRAM. Other backends always convert |
 | `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
@@ -732,7 +732,6 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 
 | Name | What it does |
 |---|---|
-| `STRATA_EXL3_DENSE` | `q8_0` or `native`: how CUDA holds the dense EXL3 projections of a NemoChonk Nano `.basalt` pack |
 | `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 1024 |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
