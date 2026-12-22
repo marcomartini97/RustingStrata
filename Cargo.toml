@@ -50,5 +50,16 @@ debug = 1
 codegen-units = 1
 lto = "thin"
 
+# Release code without its single-threaded steps (one codegen unit, LTO): a rebuild takes a fraction of the time.
+# `cargo build --profile fast`, in target/fast.
+[profile.fast]
+inherits = "release"
+debug = 0
+codegen-units = 32
+lto = "off"
+incremental = true
+
+# Full debug info makes each of the ~50 test binaries 0.5-1 GB.
 [profile.test]
+debug = "line-tables-only"
 opt-level = 3

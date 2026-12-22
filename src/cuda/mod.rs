@@ -184,6 +184,8 @@ pub struct Gpu {
     vec_width: usize,
     /// The GPU has int8 tensor-core mma (sm_80+). Turing runs the prefill GEMM on the f16 path instead.
     pub int8_mma: bool,
+    /// The tensor-core vision attention (`vit_attn_tc_*`): sm_80+ and Turing cards that have tensor cores.
+    vit_tc: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
     turing: bool,
     /// RTX Turing QSA kernels available and enabled. Evaluated once, outside graph capture.
@@ -1151,7 +1153,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1845,6 +1847,7 @@ impl Backend for Gpu {
             qsa_policy: self.qsa_policy,
             qsa_auto_log: std::sync::OnceLock::new(),
             int8_mma: self.int8_mma,
+            vit_tc: self.vit_tc,
             vec_width: self.vec_width,
             turing: self.turing,
             qsa_tc: self.qsa_tc,
@@ -3071,9 +3074,9 @@ impl Backend for Gpu {
 
 
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
-        // sm_80+: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps the scalar one).
+        // Turing RTX and sm_80+: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps the scalar one).
         let tc = [80, 128].into_iter().find(|&p| hd <= p);
-        if let Some(p) = tc.filter(|_| self.int8_mma && hd % 4 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none()) {
+        if let Some(p) = tc.filter(|_| self.vit_tc && hd % 4 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none()) {
             launch!(self, &format!("vit_attn_tc_{p}"), cfg((n.div_ceil(64) as u32, nh as u32), 128, 0),
                 q, k, v, out, n as i32, nh as i32, hd as i32, scale);
             return Ok(());

@@ -4695,13 +4695,13 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
     }
 }
 
-// vit_attn on the tensor cores (sm_80+): flash attention over f16 copies of q, k and v, f32 softmax and output.
+// vit_attn on the tensor cores (Turing RTX and sm_80+): flash attention over f16 copies of q, k and v, f32 softmax and output.
 // A block takes 64 query rows of head blockIdx.y (16 a warp) and walks the keys 32 at a time, as attn_prefill_t's
 // mma16816 path but without a mask (only the keys past n) and with the head padded to HP (a multiple of 16) by zero
 // columns. hd % 4 == 0 (float4 loads). Other GPUs, and HIP, run the scalar vit_attn (the launcher picks).
 template <int HP>
 __device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
-#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+#if !STRATA_HIP && __CUDA_ARCH__ >= 750 && !MMA_FMA
     constexpr int BQ = 64, BK = 32, PQ = HP + 8;
     __shared__ __align__(16) u16 qs[BQ * PQ], ks[BK * PQ], vs[BK * PQ];
     const int h = blockIdx.y, q0 = blockIdx.x * BQ, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
