@@ -455,12 +455,12 @@ fn parallel_http(model: &std::path::Path, room: &str) {
     };
     let request = |path: &str, body: String| serde_json::from_str::<Value>(&raw(path, body)).unwrap();
     let chat = |msg: &str| request("/v1/chat/completions",
-        json!({"messages":[{"role":"user","content":msg}], "max_tokens":32}).to_string())["choices"].clone();
+        json!({"messages":[{"role":"user","content":msg}], "max_tokens":32, "chat_template_kwargs":{"enable_thinking":false}}).to_string())["choices"].clone();
     let (a, b) = ("alpha", "bravo");
     let expected = [chat(a), chat(b)];
     let stream = |stop: Vec<&str>| {
         let s = raw("/v1/chat/completions",
-            json!({"messages":[{"role":"user","content":a}], "max_tokens":32, "stream":true, "stop":stop}).to_string());
+            json!({"messages":[{"role":"user","content":a}], "max_tokens":32, "chat_template_kwargs":{"enable_thinking":false}, "stream":true, "stop":stop}).to_string());
         assert!(s.contains("data: [DONE]"));
         let deltas: Vec<Value> = s.lines().filter_map(|line| line.strip_prefix("data: "))
             .filter(|&payload| payload != "[DONE]").map(|payload| serde_json::from_str(payload).unwrap()).collect();

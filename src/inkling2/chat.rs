@@ -1,59 +1,108 @@
-//! `rustingstrata generate|chat|serve` for Inkling 2: greedy, GPU for the matvecs and the expert cache, state kept across turns.
-//! A reply is a list of blocks, each `<|message_model|>`, a content token, the body and `<|end_message|>`; the model
-//! writes the block headers itself, so the prompt has no generation prefix.
+//! Inkling 2 on the shared engine. A reply is a list of blocks, each `<|message_model|>`, a content token, the body and
+//! `<|end_message|>`; the model writes the block headers itself, so the prompt has no generation prefix.
 use super::forward::{Checkpoint, Inkling2Model};
-use crate::{chat::{Hold, Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
-use anyhow::{Context, bail, ensure};
-use std::io::{BufRead, Write};
+use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Place, Reply, Rows, Sink, Turn}, gguf::Gguf, ops::Sampler, serve::DraftModel, tokenizer::Tokenizer};
+use anyhow::{Context, bail};
 
-/// Runtime options for Inkling 2 `generate`, `chat`, and `serve`.
-#[derive(Clone, Debug)]
-pub struct Inkling2Opts {
-    pub max_ctx: usize,
-    pub sampler: Sampler,
-    /// `serve` uses this seed for requests without one, or the clock if both are absent.
-    pub seed: Option<u64>,
-    pub thinking_budget: usize,
-    pub think_default: bool,
-    pub mmproj: Option<std::path::PathBuf>,
-    pub draft_model: Option<std::path::PathBuf>,
-    pub ngram_cfg: crate::ngram::NgramConfig,
-}
+pub struct Inkling2;
 
-impl Default for Inkling2Opts {
-    fn default() -> Self {
-        Self {
-            max_ctx: 0,
-            sampler: Sampler::greedy(),
-            seed: None,
-            thinking_budget: 0,
-            think_default: true,
-            mmproj: None,
-            draft_model: None,
-            ngram_cfg: crate::ngram::NgramConfig::default(),
-        }
+/// The model with its state at the end of the last prompt, to which a regenerated or edited reply goes back.
+pub struct Seq<'a> { pub m: Inkling2Model<'a>, turn: Option<(Checkpoint, Vec<f32>)> }
+
+impl engine::Model for Seq<'_> {
+    fn toks(&self) -> &[u32] { &self.m.toks }
+    fn ctx(&self) -> usize { self.m.max_ctx }
+    fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
+    fn chunk(&self) -> usize { engine::chunk(Inkling2::CHUNK) }
+    fn reset(&mut self) { self.m.reset(); self.turn = None; }
+    fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.m.prefill_embds(&rows.seq(ids))) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(self.m.step(id)) }
+    fn reusable(&self, ids: &[u32]) -> usize {
+        let t = &self.m.toks;
+        if t.len() < ids.len() && ids.starts_with(t) { return t.len(); }
+        self.turn.as_ref().filter(|(c, _)| ids.starts_with(&c.toks)).map_or(0, |(c, _)| c.toks.len())
+    }
+    fn resume(&mut self, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
+        let n = self.reusable(ids);
+        if n == 0 { self.reset(); }
+        if n == 0 || n == self.m.toks.len() && n < ids.len() && ids.starts_with(&self.m.toks) { return (n, None); }
+        let (c, l) = self.turn.as_ref().unwrap();
+        self.m.restore(c);
+        (n, (n == ids.len()).then(|| l.clone()))
+    }
+    fn mark(&mut self, logits: Option<&[f32]>) { if let Some(l) = logits { self.turn = Some((self.m.checkpoint(), l.to_vec())); } }
+    fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
+        Ok(self.m.has_spec().then(|| Drafted { toks: self.m.spec_step(id, room, eos, smp), logits: None }))
+    }
+    fn drafts(&self) -> Drafts {
+        let model = if self.m.dspark.is_some() { DraftModel::Dspark } else { DraftModel::None };
+        Some((crate::serve::draft_kind(model, crate::serve::ngram_enabled(self.m.ngram.as_ref())), self.m.drafts.0, self.m.drafts.1))
+    }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.m.cfg.n_layer, self.m.cfg.n_expert, self.m.slab_layers())) }
+    fn describe(&self) -> String {
+        let c = &self.m.cfg;
+        format!("inkling2: {} layers ({} layer runs a token), {} experts ({} used)", c.n_layer, c.n_slot(), c.n_expert, c.n_used)
     }
 }
 
-impl Inkling2Opts {
-    /// Load `Inkling2Model` with optional `DsparkDrafter` (loaded before `Device::new` so its weights are counted in VRAM budget)
-    /// and `NgramDrafter`.
-    pub fn build_model<'a>(&self, g: &'a Gguf, tok: &Tokenizer) -> anyhow::Result<Inkling2Model<'a>> {
-        let dspark = match &self.draft_model {
-            Some(p) => Some(super::dspark::DsparkDrafter::open(p)?),
-            None => None,
-        };
-        let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
+impl Arch for Inkling2 {
+    type Model<'a> = Seq<'a>;
+    const NAMES: &'static [&'static str] = &[super::ARCH, super::ARCH_RUNS];
+    const CHUNK: usize = 2048;
+    fn load<'a>(g: &'a Gguf, tok: &Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
+        // With several GPUs the plain weights stay on GPU 0, where the device decode state lives.
+        engine::place(Place { share: Some("0.6,0.9"), plain_first: true, ..Default::default() });
+        // Before the model, so its weights count in the VRAM budget.
+        let dspark = o.draft_model.as_deref().map(super::dspark::DsparkDrafter::open).transpose()?;
+        let mut m = Inkling2Model::new_with_ctx(g, o.ctx)?;
         m.dspark = dspark;
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
         // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
-        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
-        if self.ngram_cfg.is_enabled() {
-            let mut cfg = self.ngram_cfg.clone();
+        m.spec_draft_max = if o.ngram.draft_max != 16 { o.ngram.draft_max } else { 3 };
+        if o.ngram.is_enabled() {
+            let mut cfg = o.ngram.clone();
             cfg.n_vocab = m.cfg.n_vocab;
             m.ngram = Some(crate::ngram::NgramDrafter::new(cfg, Some(tok))?);
         }
-        Ok(m)
+        Ok(Seq { m, turn: None })
+    }
+    fn render(t: &Turn) -> anyhow::Result<String> {
+        Ok(render_with_effort(t.msgs, t.tools, &parse_effort(t.effort, t.think_set.then_some(t.think), t.think)?))
+    }
+    fn raw_image() -> String { format!("{USER}{IMAGE}{IMAGE_MARK}{END}") }
+    fn body_calls(bodies: &[String], _: &[Json]) -> Option<Calls> {
+        let c: Calls = bodies.iter().filter_map(|b| parse_call(b)).collect();
+        (!c.is_empty()).then_some(c)
+    }
+    fn reply(tok: &Tokenizer, _: bool) -> Box<dyn Reply> {
+        let id = |t| tok.token_id(t);
+        Box::new(Blocks { model: id(MODEL), end: id(END), kinds: [(id(TEXT), Part::Text), (id(THINKING), Part::Think), (id(INVOKE), Part::Call)],
+            part: Some(Part::Text), pieces: Default::default() })
+    }
+    fn opens_think(_: &str, _: &[Msg]) -> bool { false }
+    fn marks(tok: &Tokenizer) -> Marks { Marks { close: tok.encode(&format!("{END}{MODEL}{TEXT}")).unwrap_or_default(), ..Default::default() } }
+    fn image_tokens(tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
+        Some(tok.token_id(IMAGE_PAD).with_context(|| format!("tokenizer has no {IMAGE_PAD}")).map(|t| ImageTokens { before: None, soft: t, after: None }))
+    }
+    fn projector(kind: crate::vision::ProjectorKind) -> bool { kind == crate::vision::ProjectorKind::Inkling2V }
+}
+
+/// Splits the blocks of a reply. `part` is None inside a block header (the tool name of a call); text outside a block is answer.
+struct Blocks { model: Option<u32>, end: Option<u32>, kinds: [(Option<u32>, Part); 3], part: Option<Part>, pieces: engine::Pieces }
+
+impl Reply for Blocks {
+    fn part(&self) -> Part { self.part.unwrap_or(Part::Text) }
+    fn push(&mut self, tok: &Tokenizer, t: u32, out: &mut Sink) -> bool {
+        let to = if Some(t) == self.model { Some(None) } else if Some(t) == self.end { Some(Some(Part::Text)) } else {
+            self.kinds.iter().find(|k| k.0 == Some(t)).map(|k| Some(k.1))
+        };
+        if let Some(p) = to {
+            (self.part, self.pieces) = (p, Default::default());
+            return p != Some(Part::Call) || out(Part::Call, "");
+        }
+        let Some(p) = self.part else { return true };
+        let s = self.pieces.push(&tok.decode_piece(t));
+        s.is_empty() || out(p, s)
     }
 }
 
@@ -69,13 +118,6 @@ const INVOKE: &str = "<|content_invoke_tool_json|>";
 const END: &str = "<|end_message|>";
 /// Ends an assistant turn. The model stops on it, so a later prompt adds it after the kept reply.
 const DONE: &str = "<|content_model_end_sampling|>";
-
-pub fn gpu_defaults() {
-    crate::deepseek::chat::gpu_defaults();
-    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9") } }
-    // Local patch: with several GPUs the plain weights stay on GPU 0, where the device decode state lives.
-    if std::env::var_os("STRATA_DS_PLAIN_FIRST").is_none() { unsafe { std::env::set_var("STRATA_DS_PLAIN_FIRST", "1") } }
-}
 
 /// The template's `tojson(sort_keys=true, separators=(",", ":"))`.
 // ponytail: also sorts the keys inside a tool call's argument values (the template sorts only the top level).
@@ -155,19 +197,19 @@ pub fn render_with_effort(msgs: &[Msg], tools: &[Json], effort_level: &str) -> S
 }
 
 /// Render a user or tool message, splitting any image marks (`chat::IMAGE_MARK`) or `m.images` into
-/// `<|message_user|><|content_image|><|unused_200054|><|end_message|>` blocks per the GGUF Jinja template.
+/// `<|message_user|><|content_image|>..<|end_message|>` blocks per the GGUF Jinja template.
 fn render_user_or_tool(s: &mut String, rtok: &str, content: &str, n_images: usize) {
-    if content.contains(crate::chat::IMAGE_MARK) {
-        let parts: Vec<&str> = content.split(crate::chat::IMAGE_MARK).collect();
+    if content.contains(IMAGE_MARK) {
+        let parts: Vec<&str> = content.split(IMAGE_MARK).collect();
         for (i, part) in parts.iter().enumerate() {
-            if i > 0 { *s += &format!("{rtok}{IMAGE}{IMAGE_PAD}{END}"); }
+            if i > 0 { *s += &format!("{rtok}{IMAGE}{IMAGE_MARK}{END}"); }
             if !part.is_empty() || (parts.len() == 1 && n_images == 0) {
                 *s += &format!("{rtok}{TEXT}{part}{END}");
             }
         }
     } else {
         for _ in 0..n_images {
-            *s += &format!("{rtok}{IMAGE}{IMAGE_PAD}{END}");
+            *s += &format!("{rtok}{IMAGE}{IMAGE_MARK}{END}");
         }
         if !content.is_empty() || n_images == 0 {
             *s += &format!("{rtok}{TEXT}{content}{END}");
@@ -175,492 +217,10 @@ fn render_user_or_tool(s: &mut String, rtok: &str, content: &str, n_images: usiz
     }
 }
 
-/// Expand `<|unused_200054|>` (or `<image>` in raw prompts) into one `(soft_id, Some(&feats[row]))` per
-/// projected vision token row, keeping `(id, None)` for text tokens.
-pub fn prompt_seq<'a>(
-    tok: &Tokenizer,
-    prompt: &str,
-    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
-) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
-    let (grids, embeddings) = images.unwrap_or((&[], &[]));
-    ensure!(embeddings.len() == grids.len(), "image count mismatch");
-    if grids.is_empty() {
-        let ids = tok.encode(prompt)?;
-        return Ok(ids.into_iter().map(|id| (id, None)).collect());
-    }
-    let soft = tok.token_id(IMAGE_PAD).context("tokenizer has no <|unused_200054|>")?;
-    let expanded = if prompt.contains(IMAGE_PAD) {
-        prompt.to_string()
-    } else if prompt.contains("<image>") {
-        let rep = format!("{USER}{IMAGE}{IMAGE_PAD}{END}");
-        prompt.replace("<image>", &rep)
-    } else {
-        let prefix = format!("{USER}{IMAGE}{IMAGE_PAD}{END}").repeat(grids.len());
-        format!("{prefix}{prompt}")
-    };
-    let ids = tok.encode(&expanded)?;
-    let n_pad = ids.iter().filter(|&&id| id == soft).count();
-    ensure!(n_pad == grids.len(), "prompt has {n_pad} image placeholder(s) for {} image(s)", grids.len());
-    let mut seq = Vec::with_capacity(ids.len() + grids.iter().map(|(w, h)| w * h).sum::<usize>());
-    let mut img = 0usize;
-    for id in ids {
-        if id == soft && img < grids.len() {
-            let (nx, ny) = grids[img];
-            let ntok = nx * ny;
-            ensure!(embeddings[img].len() == ntok, "image {img}: {} rows for {ntok} tokens", embeddings[img].len());
-            for row in 0..ntok {
-                seq.push((soft, Some(&embeddings[img][row][..])));
-            }
-            img += 1;
-        } else {
-            seq.push((id, None));
-        }
-    }
-    ensure!(img == grids.len(), "used {img} of {} image(s)", grids.len());
-    Ok(seq)
-}
-
-/// What a piece of the reply belongs to.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Part { Text, Think, Call }
-
 /// Name and JSON arguments of a call block body, `{"name":..,"args":{..}}`.
 pub fn parse_call(body: &str) -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     Some((v["name"].as_str()?.to_string(), v.get("args").map_or("{}".into(), |a| a.to_string())))
-}
-
-/// Decode up to `n` tokens with `Sampler`, optional `thinking_budget` (0 = unlimited), and `stops` (`Hold`).
-/// Returns `(tokens_generated, stopped_by_eos_or_stop_string)`.
-pub fn decode_with(
-    m: &mut Inkling2Model,
-    tok: &Tokenizer,
-    logits: Vec<f32>,
-    n: usize,
-    smp: &mut Sampler,
-    thinking_budget: usize,
-    stops: &[String],
-    mut piece: impl FnMut(Part, bool, &str) -> bool,
-) -> (usize, bool) {
-    if n == 0 || logits.is_empty() { return (0, false); }
-    let eos = tok.eos_ids();
-    let id = |t: &str| tok.token_id(t);
-    let (model, end) = (id(MODEL), id(END));
-    let kinds = [(id(TEXT), Part::Text), (id(THINKING), Part::Think), (id(INVOKE), Part::Call)];
-    let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0 && smp.limit.is_none();
-    let pick_tok = |smp: &mut Sampler, l: &[f32]| -> u32 {
-        if pure_greedy {
-            crate::ops::argmax(l) as u32
-        } else {
-            smp.pick(l).unwrap_or_else(|_| crate::ops::argmax(l)) as u32
-        }
-    };
-    let close_think_ids = (thinking_budget > 0)
-        .then(|| tok.encode(&format!("{END}{MODEL}{TEXT}")).unwrap_or_default())
-        .filter(|v| !v.is_empty());
-    let mut hold = (!stops.is_empty()).then(|| Hold::new(false, stops.to_vec()));
-    // Text outside a block is content. `None`: inside a block header (the tool name of a call).
-    let (mut part, mut start, mut buf, mut shown) = (Some(Part::Text), true, vec![], 0);
-    let mut think_tokens = 0usize;
-    let mut next = pick_tok(smp, &logits);
-    let mut pending = std::collections::VecDeque::<u32>::new();
-    let mut i = 0usize;
-    while i < n {
-        if eos.contains(&next) {
-            if let Some(h) = &mut hold && !h.stopped && !h.rest().is_empty() {
-                let _ = piece(Part::Text, start, h.rest());
-            }
-            return (i, true);
-        }
-        let mark = if Some(next) == model {
-            Some(None)
-        } else if Some(next) == end {
-            Some(Some(Part::Text))
-        } else {
-            kinds.iter().find(|k| k.0 == Some(next)).map(|k| Some(k.1))
-        };
-        if let Some(p) = mark {
-            if part == Some(Part::Text) && let Some(h) = &mut hold {
-                if !h.stopped && !h.rest().is_empty() {
-                    let r = h.rest().to_string();
-                    if !piece(Part::Text, start, &r) { return (i + 1, false); }
-                }
-                *h = Hold::new(false, stops.to_vec());
-            }
-            (part, start, shown) = (p, true, 0);
-            buf.clear();
-        } else if let Some(p) = part {
-            if p == Part::Think { think_tokens += 1; }
-            buf.push(next);
-            let s = tok.decode(&buf).unwrap_or_default();
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                let delta = &s[shown..];
-                shown = s.len();
-                if p == Part::Text && let Some(h) = &mut hold {
-                    let safe = h.push(delta);
-                    if !safe.is_empty() {
-                        if !piece(p, start, safe) { return (i + 1, false); }
-                        start = false;
-                    }
-                    if h.stopped { return (i + 1, true); }
-                } else {
-                    if !piece(p, start, delta) { return (i + 1, false); }
-                    start = false;
-                }
-            }
-        }
-        i += 1;
-        crate::term::decoded(1);
-        if part == Some(Part::Think)
-            && thinking_budget > 0
-            && think_tokens >= thinking_budget
-            && i < n
-            && let Some(close_ids) = &close_think_ids
-            && m.toks.len() + 1 + close_ids.len() < m.max_ctx
-        {
-            pending.clear();
-            let mut seq = Vec::with_capacity(1 + close_ids.len());
-            seq.push(next);
-            seq.extend_from_slice(close_ids);
-            let l = m.prefill(&seq);
-            (part, start, shown) = (Some(Part::Text), true, 0);
-            buf.clear();
-            next = pick_tok(smp, &l);
-            continue;
-        }
-        if i < n {
-            if let Some(t) = pending.pop_front() {
-                next = t;
-            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
-                let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
-                    thinking_budget.saturating_sub(think_tokens)
-                } else {
-                    usize::MAX
-                };
-                let rem = (n - i).min(m.max_ctx.saturating_sub(m.toks.len() + 1)).min(budget_cap);
-                let batch = m.spec_step(next, rem, &eos, smp);
-                pending.extend(batch);
-                next = pending.pop_front().unwrap();
-            } else {
-                next = if pure_greedy {
-                    m.step_argmax(next)
-                } else {
-                    let l = m.step(next);
-                    pick_tok(smp, &l)
-                };
-            }
-        }
-    }
-    if let Some(h) = &mut hold && !h.stopped && !h.rest().is_empty() {
-        let _ = piece(Part::Text, start, h.rest());
-    }
-    (n, false)
-}
-
-/// `rustingstrata generate`: raw prompt (no template), prints the continuation with its block tokens.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    generate_opts(g, prompt, n, Inkling2Opts::default())
-}
-
-/// `generate` with an explicit context cap up to `cfg.ctx`.
-pub fn generate_ctx(g: &Gguf, prompt: &str, n: usize, max_ctx: usize) -> anyhow::Result<()> {
-    generate_opts(g, prompt, n, Inkling2Opts { max_ctx, ..Default::default() })
-}
-
-/// `generate` with full `Inkling2Opts` (`max_ctx`, `sampler`).
-pub fn generate_opts(g: &Gguf, prompt: &str, n: usize, opts: Inkling2Opts) -> anyhow::Result<()> {
-    generate_image_opts(g, prompt, None, n, opts)
-}
-
-/// `generate` with optional encoded image grids + embeddings.
-pub fn generate_image_opts(
-    g: &Gguf,
-    prompt: &str,
-    images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
-    n: usize,
-    mut opts: Inkling2Opts,
-) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = opts.build_model(g, &tok)?;
-    let seq = prompt_seq(&tok, prompt, images)?;
-    ensure!(!seq.is_empty() && seq.len() < m.max_ctx, "{}", crate::serve::too_long(seq.len(), m.max_ctx));
-    let trace = std::env::var_os("STRATA_DS_TRACE").is_some();
-    if trace {
-        let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
-        crate::say!("prompt tokens: {ids:?}");
-    }
-    let logits = m.prefill_embds(&seq);
-    let (eos, mut out, mut shown) = (tok.eos_ids(), vec![], 0);
-    let smp = &mut opts.sampler;
-    let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
-    let mut next = if pure_greedy { crate::ops::argmax(&logits) as u32 } else { smp.pick(&logits)? as u32 };
-    let mut pending = std::collections::VecDeque::<u32>::new();
-    let max_gen = n.min(m.max_ctx - seq.len());
-    for i in 0..max_gen {
-        if eos.contains(&next) { break; }
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        if i + 1 < max_gen {
-            if let Some(t) = pending.pop_front() {
-                next = t;
-            } else if m.has_spec() {
-                let rem = (max_gen - (i + 1)).min(m.max_ctx.saturating_sub(m.toks.len() + 1));
-                let batch = m.spec_step(next, rem, &eos, smp);
-                pending.extend(batch);
-                next = pending.pop_front().unwrap();
-            } else {
-                next = if pure_greedy {
-                    m.step_argmax(next)
-                } else {
-                    let l = m.step(next);
-                    smp.pick(&l)? as u32
-                };
-            }
-        }
-    }
-    if m.drafts.0 > 0 {
-        crate::say!("\nspeculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
-    }
-    if trace { crate::say!("\noutput tokens: {out:?}"); }
-    println!();
-    Ok(())
-}
-
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
-    chat_opts(g, system, n, Inkling2Opts { think_default: think, ..Default::default() })
-}
-
-/// Interactive chat with an explicit context cap up to `cfg.ctx`.
-pub fn chat_ctx(g: &Gguf, system: Option<String>, n: usize, think: bool, max_ctx: usize) -> anyhow::Result<()> {
-    chat_opts(g, system, n, Inkling2Opts { max_ctx, think_default: think, ..Default::default() })
-}
-
-/// Interactive chat with full `Inkling2Opts` (`max_ctx`, `sampler`, `thinking_budget`, `think_default`).
-pub fn chat_opts(g: &Gguf, system: Option<String>, n: usize, opts: Inkling2Opts) -> anyhow::Result<()> {
-    chat_image_opts(g, system, n, None, opts)
-}
-
-/// Interactive chat with optional first-turn image grids + embeddings.
-pub fn chat_image_opts(
-    g: &Gguf,
-    system: Option<String>,
-    n: usize,
-    images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
-    opts: Inkling2Opts,
-) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = opts.build_model(g, &tok)?;
-    let stdin = std::io::stdin();
-    let mut ended = true;
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
-        let line = line.trim_end();
-        if line.is_empty() { continue; }
-        let first_turn = m.toks.is_empty();
-        let text = if first_turn {
-            let mut u = Msg::new("user", &line.replace("<image>", crate::chat::IMAGE_MARK));
-            if let Some((grids, _)) = images && !line.contains("<image>") {
-                u.images = vec![String::new(); grids.len()];
-            }
-            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([u]).collect();
-            render(&msgs, &[], opts.think_default)
-        } else {
-            format!("{}{DONE}{USER}{TEXT}{line}{END}", if ended { "" } else { END })
-        };
-        let seq = prompt_seq(&tok, &text, if first_turn { images } else { None })?;
-        if m.toks.len() + seq.len() >= m.max_ctx {
-            println!("context is full ({} tokens); restart the chat", m.max_ctx);
-            break;
-        }
-        let logits = m.prefill_embds(&seq);
-        let left = m.max_ctx - m.toks.len();
-        let mut last = Part::Text;
-        let mut smp = opts.sampler.clone();
-        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], |p, start, s| {
-            if start && p != last {
-                let on = crate::term::out();
-                print!("{}", match p { Part::Think if on => "\x1b[2m", Part::Think => "", _ if last == Part::Think && on => "\x1b[0m\n", _ => "\n" });
-                last = p;
-            }
-            print!("{s}");
-            std::io::stdout().flush().is_ok()
-        });
-        println!("{}", if last == Part::Think && crate::term::out() { "\x1b[0m" } else { "" });
-    }
-    Ok(())
-}
-
-/// The chat of `rustingstrata serve` for Inkling 2 (see `serve::Own`): one request at a time, JSON or SSE, with the
-/// sampler, `reasoning_effort`, `thinking_budget`, `stop` strings, images (with a projector) and the drafts of `opts`.
-/// Thinking is on unless the request turns it off (`chat_template_kwargs.enable_thinking: false`); it arrives as `reasoning_content`.
-/// The state is reused when the new prompt extends the last sequence or the prompt of the last turn (a checkpoint),
-/// so a client need not send `reasoning_content` back.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2Opts) -> anyhow::Result<crate::serve::Own<'a>> {
-    use serde_json::json;
-    gpu_defaults();
-    let mut m = opts.build_model(g, tok)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
-    if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
-    // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
-    // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
-    let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
-    let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
-    let mut req_seq = 0u64;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        req_seq += 1;
-        let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
-        let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
-        let mut fresh = std::collections::HashMap::new();
-        for src in q.messages.iter().flat_map(|msg| &msg.images) {
-            anyhow::ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for inkling2");
-            let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
-            let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
-                Some(e) => e.clone(),
-                None => {
-                    let p = projector.as_ref().context("this server has no --mmproj")?;
-                    let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
-                    ((nx, ny), feats)
-                }
-            };
-            grids.push(e.0);
-            embs.push(e.1.clone());
-            hashes.push(h);
-            fresh.insert(h, e);
-        }
-        encoded = fresh;
-        let has_images = !grids.is_empty();
-        let seq = prompt_seq(tok, &render_with_effort(&q.messages, &q.tools, &effort), has_images.then_some((&grids[..], &embs[..])))?;
-        let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
-        ensure!(!ids.is_empty(), "cannot encode prompt");
-        ensure!(ids.len() < m.max_ctx, "{}", crate::serve::too_long(ids.len(), m.max_ctx));
-        // Images that start before `k` must be the cached ones.
-        let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
-        let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
-        let t = std::time::Instant::now();
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
-            let k = m.toks.len();
-            crate::term::reused(k);
-            (k, m.prefill_embds(&seq[k..]))
-        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
-            let k = ck.toks.len();
-            m.restore(ck);
-            crate::term::reused(k);
-            (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
-        } else {
-            m.reset();
-            crate::term::reused(0);
-            (0, m.prefill_embds(&seq))
-        });
-        cur_imgs = hashes;
-        ckpt_imgs = cur_imgs.clone();
-        turn_ckpt = Some((m.checkpoint(), logits.clone()));
-        let prefill_s = t.elapsed().as_secs_f64();
-
-        let mut smp = request_sampler(&opts.sampler, q, tok, opts.seed)?;
-
-        let budget = q.thinking_budget.unwrap_or(opts.thinking_budget);
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(m.max_ctx - m.toks.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
-        let mut alive = std::time::Instant::now();
-        let d0 = m.drafts;
-        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
-            let key = match p {
-                Part::Call if tools => {
-                    if start { bodies.push(String::new()); }
-                    *bodies.last_mut().unwrap() += s;
-                    return !q.stream || crate::serve::held(c, &mut alive);
-                }
-                Part::Think => { reasoning += s; "reasoning_content" }
-                _ => { content += s; "content" }
-            };
-            !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
-        });
-        let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let kind = crate::serve::draft_kind(
-            if m.dspark.is_some() { crate::serve::DraftModel::Dspark } else { crate::serve::DraftModel::None },
-            crate::serve::ngram_enabled(m.ngram.as_ref()),
-        );
-        let drafts = crate::serve::draft_delta(kind, d0, m.drafts);
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage.clone();
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
-        } else {
-            let mut message = json!({"role": "assistant", "content": content});
-            if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
-            if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
-}
-
-/// Apply the request's sampling fields and grammar to a copy of the server's sampler.
-fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer, seed: Option<u64>) -> anyhow::Result<Sampler> {
-    let mut smp = smp.clone();
-    if let Some(t) = q.temperature { smp.temp = t; }
-    if let Some(k) = q.top_k { smp.top_k = k; }
-    if let Some(p) = q.top_p { smp.top_p = p; }
-    if let Some(p) = q.min_p { smp.min_p = p; }
-    if let Some(p) = q.presence_penalty { smp.presence = p; }
-    if let Some(f) = q.frequency_penalty { smp.frequency = f; }
-    if let Some(rp) = q.repeat_penalty { smp.repeat = rp; }
-    if let Some(ln) = q.penalty_last_n { smp.last_n = ln; }
-    if let Some(dm) = q.dry_multiplier { smp.dry_mult = dm; }
-    if let Some(db) = q.dry_base { smp.dry_base = db; }
-    if let Some(da) = q.dry_allowed_length { smp.dry_allowed = da; }
-    smp.rng = crate::ops::seed(q.seed.or(seed));
-    smp.limit = crate::grammar::Constraint::new(q, tok)?;
-    Ok(smp)
-}
-
-#[test]
-fn request_sampler_seed() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf");
-    let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
-    let base = Sampler { rng: 99, ..Sampler::greedy() };
-    let rng = |extra: &str, seed| {
-        let q = crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
-        request_sampler(&base, &q, &tok, seed).unwrap().rng
-    };
-    let first = rng("", None);
-    assert_ne!(first, 0);
-    assert_ne!(first, base.rng);
-    assert_eq!(rng(r#", "seed": 17"#, Some(29)), crate::ops::seed(Some(17)));
-    assert_eq!(rng(r#", "seed": 0"#, Some(29)), crate::ops::seed(Some(0)));
-    assert_eq!(rng("", Some(29)), crate::ops::seed(Some(29)));
-    assert_eq!(rng("", Some(29)), rng(r#", "seed": 29"#, None));
-    // Allow for clocks with coarse resolution.
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_ne!(rng("", None), first);
 }
 
 #[test]

@@ -380,19 +380,16 @@ pub struct ModelConfig {
     pub dflash: Option<DFlashConfig>,
 }
 
-/// Architectures with their own forward and server outside `ModelConfig` (`src/main.rs` dispatches on them).
-pub const OWN_ARCHS: [&str; 11] = ["gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH, crate::muse_glimmer::ARCH];
-
 /// Whether `serve` / `chat` / `generate` can load a model with this `general.architecture`.
 pub fn is_supported_arch(name: &str) -> bool {
-    arch(name).is_some() || OWN_ARCHS.contains(&name) || name == crate::kazet::ARCH
+    arch(name).is_some() || crate::engine::runs(name) || name == crate::kazet::ARCH
 }
 
 impl ModelConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<ModelConfig> {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
-            ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
+            ensure!(!crate::engine::runs(&arch), "'{arch}' models run with chat, generate, bench and serve only");
             bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, lfm3, nanbeige)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;

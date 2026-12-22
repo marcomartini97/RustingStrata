@@ -2,8 +2,7 @@
 //! Mirrors llama.cpp `src/models/glm5-next.cpp` (hparams and tensor creation).
 
 pub mod forward;
-use crate::chat::{Json, Msg};
-use crate::gguf::Gguf;
+use crate::{chat::{Json, Msg}, engine::{self, Arch, Calls, Opts, Place, Rows, Turn}, gguf::Gguf, tokenizer::Tokenizer};
 use anyhow::{Context, ensure};
 
 /// Token mixer of a layer: Kimi Delta Attention (linear) or DSA (MLA with a k-pool indexer).
@@ -227,45 +226,6 @@ impl GlmConfig {
     }
 }
 
-/// `rustingstrata generate` for glm5-next: raw prompt (no template), greedy, prints the continuation. GPU matvecs unless STRATA_GLM_CPU is set.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    use std::io::Write;
-    gpu_defaults();
-    let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let mut m = forward::GlmModel::new(g)?;
-    let eos = tok.eos_ids();
-    let ids = tok.encode(prompt)?;
-    if std::env::var_os("STRATA_GLM_TRACE").is_some() { crate::say!("prompt ids {ids:?}"); }
-    let mut logits = m.prefill(&ids);
-    let (mut out, mut shown) = (vec![], 0);
-    // STRATA_GLM_FORCE=<file of comma-separated token ids>: teacher-force those tokens (compare top-5 per step with a reference run).
-    let forced: Vec<u32> = std::env::var("STRATA_GLM_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-    for i in 0..n {
-        let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if std::env::var_os("STRATA_GLM_TOP5").is_some() {
-            let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
-            let mut idx: Vec<usize> = (0..logits.len()).collect();
-            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
-            crate::say!("TOP5 {i} {}", t.join(" "));
-        }
-        if let Some(&f) = forced.get(i) { next = f; }
-        if eos.contains(&next) { break; }
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        if i + 1 < n { logits = m.step(next); }
-    }
-    println!();
-    Ok(())
-}
-
 /// GLM-5.3 chat template (default reasoning effort, thinking on). `msgs` = (role, content) with role system|user|assistant.
 /// Matches llama.cpp `/apply-template` for plain text messages (no tools).
 pub fn chat_prompt(msgs: &[(&str, &str)]) -> String {
@@ -343,140 +303,42 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
     })
 }
 
-/// Greedy decode up to `n` tokens from `logits`; `emit` gets each new text piece. Returns (ids, finish reason).
-fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, eos: &[u32], lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, n: usize, emit: &mut dyn FnMut(&str) -> bool) -> (Vec<u32>, &'static str) {
-    let (mut out, mut shown, mut done) = (vec![], 0, "length");
-    for i in 0..n {
-        let next = crate::grammar::greedy(lim, &mut logits);
-        if eos.contains(&next) { done = "stop"; break; }
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let ok = emit(&s[shown..]);
-            shown = s.len();
-            if !ok { break; }
-        }
-        if i + 1 < n { logits = m.step(next); }
+pub struct Glm;
+
+impl engine::Model for forward::GlmModel<'_> {
+    fn toks(&self) -> &[u32] { &self.toks }
+    fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
+    fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
+    fn chunk(&self) -> usize { engine::chunk(Glm::CHUNK) }
+    fn reset(&mut self) { Self::reset(self) }
+    fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> { Ok(Self::prefill(self, ids)) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer.saturating_sub(self.cfg.n_dense), self.cfg.n_expert, 0)) }
+    fn describe(&self) -> String {
+        let c = &self.cfg;
+        format!("glm5-next: {} layers ({} KDA, {} DSA) + {} NextN, {} experts ({} used)", c.n_layer, c.n_kda(), c.n_dsa(), c.n_nextn, c.n_expert, c.n_used)
     }
-    (out, done)
 }
 
-/// Stop ids: eos plus the end-of-turn / end-of-message tokens (<|user|>, <|observation|>) that llama.cpp treats as EOG.
-fn stop_ids(g: &Gguf, tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
-    let mut e = tok.eos_ids();
-    for k in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
-        if let Some(v) = g.meta.get(k).and_then(|v| v.as_u64()) && !e.contains(&(v as u32)) { e.push(v as u32); }
+impl Arch for Glm {
+    type Model<'a> = forward::GlmModel<'a>;
+    const NAMES: &'static [&'static str] = &["glm5-next"];
+    const CHUNK: usize = 512;
+    const CALL_TAG: &'static str = "<tool_call>";
+    /// Two layers of read-ahead cover the SSD's latency; more would evict the pages the current layer needs.
+    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
+        engine::place(Place { share: Some("0.9"), prefetch: Some("2"), ..Default::default() });
+        forward::GlmModel::new(g)
     }
-    e
-}
-
-pub fn gpu_defaults() {
-    if std::env::var_os("STRATA_GLM_CPU").is_some() { return; }
-    // The VRAM budget (plain weights plus expert cache) is sized from free VRAM unless STRATA_DS_GPU_EXPERTS says
-    // otherwise. GLM keeps its tuned 90% share (the old 11 GB default on a 12 GB card).
-    if std::env::var_os("STRATA_DS_GPU").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU", "1") } }
-    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.9") } }
-    // Read the next two layers' predicted expert pages while this one computes (two layers is enough to cover the
-    // SSD latency; farther ahead evicts the pages the current layer needs).
-    if std::env::var_os("STRATA_GLM_PREFETCH").is_none() { unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") } }
-}
-
-/// Context limit per request: `--ctx`, else `STRATA_GLM_CTX`, else the model's trained context.
-fn ctx_limit(m: &forward::GlmModel) -> usize { forward::max_ctx(&m.cfg) }
-
-/// `rustingstrata chat` for GLM: greedy, thinking on, KV kept across turns while the history extends it.
-pub fn chat(g: &Gguf, system: Option<String>, n: usize) -> anyhow::Result<()> {
-    use std::io::{BufRead, Write};
-    gpu_defaults();
-    let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let mut m = forward::GlmModel::new(g)?;
-    let stop = stop_ids(g, &tok);
-    let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
-        if line.trim().is_empty() { continue; }
-        msgs.push(("user".into(), line.trim_end().into()));
-        let view: Vec<(&str, &str)> = msgs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let ids = tok.encode(&chat_prompt(&view))?;
-        if ids.len() >= ctx_limit(&m) { crate::say!("context full ({} tokens)", ids.len()); break; }
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        let logits = m.prefill(&ids[keep..]);
-        let room = n.min(ctx_limit(&m) - ids.len());
-        let (out, _) = decode_greedy(&mut m, &tok, &stop, &mut None, logits, room, &mut |t| { print!("{t}"); let _ = std::io::stdout().flush(); true });
-        println!();
-        msgs.push(("assistant".into(), tok.decode(&out)?));
+    /// The template has no switch for the reasoning.
+    fn render(t: &Turn) -> anyhow::Result<String> { Ok(chat_prompt_tools(t.msgs, t.tools)) }
+    fn calls(text: &str, tools: &[Json]) -> Option<(String, Calls)> { parse_calls(text, tools) }
+    /// The end-of-turn and end-of-message tokens end a reply too, as in llama.cpp.
+    fn stops(tok: &Tokenizer) -> Vec<u32> {
+        let mut e = tok.eos_ids();
+        for t in ["<|user|>", "<|observation|>"] { if let Some(t) = tok.token_id(t) && !e.contains(&t) { e.push(t); } }
+        e
     }
-    Ok(())
-}
-
-/// The chat of `rustingstrata serve` for GLM (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only; prompt + reply limited to the model's context (STRATA_GLM_CTX overrides); KV reused when the prompt extends it.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
-    use serde_json::json;
-    use std::io::Write;
-    gpu_defaults();
-    let mut m = forward::GlmModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    let stop = stop_ids(g, tok);
-    let ctx = ctx_limit(&m);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        let ids = tok.encode(&chat_prompt_tools(&q.messages, &q.tools)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let stream = q.stream;
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, q.stop.clone());
-        let mut alive = std::time::Instant::now();
-        let (out, done) = decode_greedy(&mut m, &tok, &stop, &mut lim, logits, n, &mut |t| {
-            let t = hold.push(t);
-            (!stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-        });
-        let calls = if tools { parse_calls(&hold.text, &q.tools) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
-            "prompt_tokens_details": {"cached_tokens": keep}});
-        if stream {
-            match &calls {
-                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
-                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-                None => {}
-            }
-            // llama-swap and OpenAI clients read the final chunk's usage.
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
-        } else {
-            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
-                "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
 }
 
 #[cfg(test)]

@@ -1288,7 +1288,7 @@ impl<'a> Inkling2Model<'a> {
         eos: &[u32],
         smp: &mut crate::ops::Sampler,
     ) -> Vec<u32> {
-        let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
+        let pure_greedy = smp.is_greedy();
         if pure_greedy {
             return self.spec_step_argmax(anchor_tok, max_draft, eos);
         }

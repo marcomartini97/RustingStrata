@@ -1,8 +1,6 @@
-//! `rustingstrata generate|chat|serve` for KRAFTON Raon-1 mini (`raon1`).
-use super::{dflash::RaonDFlash, forward::RaonModel};
-use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
-use std::path::Path;
+//! KRAFTON Raon-1 mini on the shared engine: its template and tool calls, and its drafts.
+use super::{ARCH, forward::RaonModel};
+use crate::{chat::{Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, Opts, Rows, Turn, dflash::{Drafter, Target}}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -11,7 +9,66 @@ const THINK_EMPTY: &str = "<think></think>\n\n";
 const THINK_END: &str = "</think>";
 const CALL_TAG: &str = "<tool_call>";
 
-pub use crate::deepseek::chat::gpu_defaults;
+pub struct Raon;
+
+/// The model with its drafter; without one, the drafts are what followed the same tokens earlier in the text.
+pub struct Seq<'a> { m: RaonModel<'a>, dflash: Option<Drafter>, suffix: (usize, usize) }
+
+impl Target for RaonModel<'_> {
+    fn embed_tok(&self, tok: u32, out: &mut [f32]) { Self::embed_tok(self, tok, out) }
+    fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { Self::lm_head_rows(self, xs) }
+    fn take_feats(&mut self) -> Vec<Vec<f32>> { self.take_pending_feats() }
+    fn verify(&mut self, id: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>) { self.verify_greedy(id, draft, eos) }
+}
+
+impl engine::Model for Seq<'_> {
+    fn toks(&self) -> &[u32] { &self.m.toks }
+    fn ctx(&self) -> usize { self.m.cfg.n_ctx }
+    fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
+    fn chunk(&self) -> usize { engine::chunk(Raon::CHUNK) }
+    fn reset(&mut self) { self.m.reset(); if let Some(d) = &mut self.dflash { d.reset(); } }
+    fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> {
+        let l = self.m.prefill(ids);
+        if let Some(d) = &mut self.dflash { d.follow(&mut self.m); }
+        Ok(l)
+    }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(self.m.step(id)) }
+    fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
+        if !smp.is_greedy() { return Ok(None); }
+        if let Some(d) = &mut self.dflash { return Ok(d.draft(&mut self.m, id, room, eos)); }
+        let (draft, order) = crate::ngram::suffix_draft_with_order(&self.m.toks, id, room.min(3), eos);
+        if draft.len() < 2 || order < 3 { return Ok(None); }
+        let (toks, logits) = self.m.verify_greedy(id, &draft, eos);
+        self.suffix.0 += draft.len();
+        self.suffix.1 += toks.len();
+        Ok(Some(Drafted { toks, logits: Some(logits) }))
+    }
+    fn drafts(&self) -> Drafts {
+        Some(match &self.dflash { Some(d) => ("DFlash", d.drafts.0, d.drafts.1), None => ("speculative ngram", self.suffix.0, self.suffix.1) })
+    }
+    fn set_effort(&mut self, effort: Option<&str>, think: bool) {
+        self.m.set_effort(effort, think);
+        if self.m.toks.is_empty() && let Some(d) = &mut self.dflash { d.reset(); }
+    }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.m.cfg.n_layer, self.m.cfg.n_expert, 0)) }
+    fn describe(&self) -> String { format!("raon1: {} layers, {} experts ({} used)", self.m.cfg.n_layer, self.m.cfg.n_expert, self.m.cfg.n_used) }
+}
+
+impl Arch for Raon {
+    type Model<'a> = Seq<'a>;
+    const NAMES: &'static [&'static str] = &[ARCH];
+    const CHUNK: usize = 256;
+    const CALL_TAG: &'static str = CALL_TAG;
+    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
+        engine::use_gpu();
+        let dflash = o.draft_model.as_deref().map(|p| Drafter::open(p, 2048)).transpose()?;
+        let mut m = RaonModel::new(g)?;
+        if let Some(d) = &dflash { m.set_capture_layers(d.layers()); }
+        Ok(Seq { m, dflash, suffix: (0, 0) })
+    }
+    fn render(t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
+    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+}
 
 /// Render messages + optional tools using KRAFTON Raon-1 mini's ChatML SFT template.
 pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>) -> String {
@@ -160,224 +217,6 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
         }
         valid_start.map(|vs| (vs, valid_end, (text[from..start].trim().to_string(), calls)))
     })
-}
-
-fn decode(
-    m: &mut RaonModel,
-    mut df: Option<&mut RaonDFlash>,
-    tok: &Tokenizer,
-    lim: &mut Option<crate::grammar::Constraint>,
-    mut logits: Vec<f32>,
-    n: usize,
-    drafts: &mut (usize, usize),
-    mut piece: impl FnMut(&str) -> bool,
-) -> (Vec<u32>, bool) {
-    let eos = tok.eos_ids();
-    // A grammar or bias checks each token, so the drafts are off then.
-    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
-    if lim.is_some() { df = None; }
-    let (mut out, mut shown) = (Vec::new(), 0);
-    let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
-    };
-    while out.len() < n {
-        let next = if lim.is_some() { crate::grammar::greedy(lim, &mut logits) } else { crate::ops::argmax(&logits) as u32 };
-        if eos.contains(&next) { return (out, true); }
-        out.push(next);
-        if !emit(&out, &mut shown) { break; }
-        if out.len() >= n { break; }
-        let rem = n - out.len();
-        if let Some(dflash) = df.as_deref_mut() && rem >= 2 {
-            let t0 = std::time::Instant::now();
-            let feats = m.take_pending_feats();
-            dflash.commit_ctx(&feats);
-            let t1 = std::time::Instant::now();
-            let blk = std::env::var("STRATA_DFLASH_BLOCK")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4)
-                .clamp(2, dflash.block_size.max(2));
-            let k_eff = rem.min(blk - 1);
-            let draft = dflash.draft_block(next, m, k_eff);
-            let t2 = std::time::Instant::now();
-            if !draft.is_empty() {
-                let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
-                drafts.0 += draft.len();
-                drafts.1 += accepted.len();
-                if std::env::var_os("STRATA_RAON_PROF").is_some() {
-                    eprintln!(
-                        "dflash: acc={}/{} commit={:.1}ms draft={:.1}ms verify={:.1}ms",
-                        accepted.len(),
-                        draft.len(),
-                        t1.duration_since(t0).as_secs_f64() * 1e3,
-                        t2.duration_since(t1).as_secs_f64() * 1e3,
-                        t2.elapsed().as_secs_f64() * 1e3,
-                    );
-                }
-                logits = next_logits;
-                for t in accepted {
-                    out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
-                }
-                continue;
-            }
-        } else if spec_on && rem >= 2 {
-            let max_d = rem.min(3);
-            let (draft, order) = crate::ngram::suffix_draft_with_order(&m.toks, next, max_d, &eos);
-            if draft.len() >= 2 && order >= 3 {
-                let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
-                drafts.0 += draft.len();
-                drafts.1 += accepted.len();
-                logits = next_logits;
-                for t in accepted {
-                    out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
-                }
-                continue;
-            }
-        }
-        logits = m.step(next);
-    }
-    (out, false)
-}
-
-fn show(s: &str) -> bool {
-    print!("{s}");
-    std::io::stdout().flush().is_ok()
-}
-
-pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = RaonModel::new(g)?;
-    let df_gguf = draft_model.map(Gguf::open).transpose()?;
-    let mut df = df_gguf.as_ref().map(RaonDFlash::load).transpose()?;
-    if let Some(d) = &df {
-        m.set_capture_layers(d.target_layers.clone());
-    }
-    let max_ctx = m.cfg.n_ctx;
-    let ids = tok.encode(prompt)?;
-    anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-    let logits = m.prefill(&ids);
-    let mut drafts = (0, 0);
-    decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
-    println!();
-    Ok(())
-}
-
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model: Option<&Path>) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = RaonModel::new(g)?;
-    let df_gguf = draft_model.map(Gguf::open).transpose()?;
-    let mut df = df_gguf.as_ref().map(RaonDFlash::load).transpose()?;
-    if let Some(d) = &df {
-        m.set_capture_layers(d.target_layers.clone());
-    }
-    m.set_effort(None, think);
-    let max_ctx = m.cfg.n_ctx;
-    let stdin = std::io::stdin();
-    let mut history: Vec<Msg> = system.into_iter().map(|s| Msg::new("system", &s)).collect();
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
-        let line = line.trim_end();
-        if line.is_empty() { continue; }
-        history.push(Msg::new("user", line));
-        let text = render(&history, &[], think, None);
-        let ids = tok.encode(&text)?;
-        if ids.len() >= max_ctx {
-            println!("context is full ({max_ctx} tokens); restart the chat");
-            break;
-        }
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        let logits = m.prefill(&ids[keep..]);
-        let mut drafts = (0, 0);
-        let (out, _) = decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
-        println!();
-        let reply = tok.decode(&out).unwrap_or_default();
-        let stored = if think { format!("{THINK_OPEN}{reply}") } else { reply };
-        history.push(Msg::new("assistant", &stored));
-    }
-    Ok(())
-}
-
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
-    use serde_json::json;
-    gpu_defaults();
-    let mut m = RaonModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    let max_ctx = m.cfg.n_ctx;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let think = q.think.unwrap_or(false);
-        m.set_effort(q.reasoning_effort.as_deref(), think);
-        let ids = tok.encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
-            .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL_TAG);
-        let mut alive = std::time::Instant::now();
-        let mut drafts = (0, 0);
-        let (out, stopped) = decode(&mut m, None, &tok, &mut lim, logits, n, &mut drafts, |p| {
-            let t = hold.push(p);
-            (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-        });
-        let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
-        let drafts = crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::None, true), (0, 0), drafts);
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            match &calls {
-                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
-                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-                None => {}
-            }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
-        } else {
-            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
-                "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
 }
 
 #[test]

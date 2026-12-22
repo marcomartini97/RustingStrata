@@ -2,6 +2,7 @@
 //! Mirrors llama.cpp `llama_model_deepseek41::load_arch_hparams` / `load_arch_tensors`.
 
 pub mod chat;
+pub use chat::DeepSeek;
 pub mod forward;
 mod host_prefill;
 pub mod mat;
@@ -16,6 +17,7 @@ pub enum AttnKind { Window, Csa, Hca }
 
 #[derive(Clone, Debug)]
 pub struct DsConfig {
+    pub n_ctx_train: usize,
     pub n_layer: usize,
     pub n_embd: usize,
     pub n_head: usize,
@@ -140,6 +142,7 @@ impl DsConfig {
 
         let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
         let c = DsConfig {
+            n_ctx_train: u("context_length").unwrap_or(usize::MAX),
             n_layer,
             n_embd: u("embedding_length")?,
             n_head: u("attention.head_count")?,

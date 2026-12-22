@@ -1,16 +1,43 @@
-//! `rustingstrata generate|chat|serve` for GigaChat 4: greedy, CUDA for the matvecs and expert staging, the cache kept
-//! across turns. Tools go in a `function descriptions` turn as a TypeScript namespace, calls come back as a
+//! GigaChat 4 on the shared engine. Tools go in a `function descriptions` turn as a TypeScript namespace, calls come back as a
 //! `<｜GCML｜tool_calls>` block, results go in a `function result` turn.
-use super::forward::GigaChat4Model;
-use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
+use super::{ARCH, forward::GigaChat4Model};
+use crate::{chat::{Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, Opts, Rows, Turn}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 
 const SEP: &str = "<|role_sep|>\n";
 const END: &str = "<|message_sep|>\n\n";
 const THINK_END: &str = "</think>";
 const CALL: &str = "<｜GCML｜tool_calls>";
 
-pub use crate::deepseek::chat::gpu_defaults;
+pub struct GigaChat4;
+
+impl engine::Model for GigaChat4Model<'_> {
+    engine::basics!("gigachat4", 1024);
+    fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> { Ok(Self::prefill(self, ids)) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    /// The MTP block drafts one token, and one trunk pass checks it with the step's own.
+    fn draft(&mut self, id: u32, _: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
+        if !smp.is_greedy() || !self.mtp_ready() { return Ok(None); }
+        let d = Self::draft(self, id);
+        if eos.contains(&d) { return Ok(None); }
+        let (ok, logits) = self.verify(id, d);
+        Ok(Some(Drafted { toks: if ok { vec![d] } else { vec![] }, logits: Some(logits) }))
+    }
+    fn drafts(&self) -> Drafts { Some(("MTP", self.drafts.0, self.drafts.1)) }
+}
+
+impl Arch for GigaChat4 {
+    type Model<'a> = GigaChat4Model<'a>;
+    const NAMES: &'static [&'static str] = &[ARCH];
+    const RAW_BOS: bool = true;
+    const CALL_TAG: &'static str = CALL;
+    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<GigaChat4Model<'a>> {
+        engine::use_gpu();
+        super::MTP.store(o.mtp > 0, std::sync::atomic::Ordering::Relaxed);
+        GigaChat4Model::new(g)
+    }
+    fn render(t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think && t.effort != Some("none"))) }
+    fn calls(text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
+}
 
 /// The GGUF's chat template with `add_generation_prompt`; `think` is its `reasoning` (off: every think block is empty
 /// and the reply starts after an empty one).
@@ -214,186 +241,6 @@ fn ts(s: &Json, indent: &str, root: &Json, chain: &mut Vec<String>) -> String {
 
 /// The tool calls of a reply: the text before the block and (name, JSON arguments) per call.
 pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { crate::chat::markup_calls(text, "｜GCML｜", "tool_calls") }
-
-/// Greedy decode of up to `n` tokens after `logits`; `piece` gets each new piece of text and returns false to stop.
-/// Returns the tokens and whether the model ended the reply itself.
-fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Constraint>, logits: Vec<f32>, n: usize, mut piece: impl FnMut(&str) -> bool) -> (Vec<u32>, bool) {
-    let (mut out, mut shown) = (vec![], 0);
-    let stopped = greedy_run(m, lim, logits, &tok.eos_ids(), n, |next| {
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { return false; }
-            shown = s.len();
-        }
-        true
-    });
-    (out, stopped)
-}
-
-/// Greedy tokens after `logits`, up to `n` or an end token; `emit` gets each and returns false to stop. Returns
-/// whether the model ended the reply itself. With MTP and no grammar, each step drafts the token after its own and
-/// checks both in one trunk pass, so an accepted draft is a token for free.
-pub fn greedy_run(m: &mut GigaChat4Model, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, eos: &[u32], n: usize, mut emit: impl FnMut(u32) -> bool) -> bool {
-    // An accepted draft: already in the caches, and `logits` are those after it.
-    let mut ahead = None;
-    for i in 0..n {
-        let (next, cached) = match ahead.take() { Some(d) => (d, true), None => (crate::grammar::greedy(lim, &mut logits), false) };
-        if eos.contains(&next) { return true; }
-        if !emit(next) { break; }
-        if cached { continue; }
-        // Only when the draft has room to be emitted (the step after this one).
-        if lim.is_none() && i + 2 < n && m.mtp_ready() {
-            let d = m.draft(next);
-            if !eos.contains(&d) {
-                let (ok, l) = m.verify(next, d);
-                logits = l;
-                if ok { ahead = Some(d); }
-                continue;
-            }
-        }
-        if i + 1 < n { logits = m.step(next); }
-    }
-    false
-}
-
-fn show(s: &str) -> bool {
-    print!("{s}");
-    std::io::stdout().flush().is_ok()
-}
-
-/// `rustingstrata generate`: raw prompt (BOS, no template), greedy, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = GigaChat4Model::new(g)?;
-    let max_ctx = m.cfg.n_ctx;
-    let ids = tok.encode_special(prompt, true)?;
-    anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-    if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
-    let logits = m.prefill(&ids);
-    let (out, _) = decode(&mut m, &tok, &mut None, logits, n.min(max_ctx - ids.len()), show);
-    if m.drafts.0 > 0 {
-        crate::say!("\nMTP drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
-    }
-    if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
-    println!();
-    Ok(())
-}
-
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = GigaChat4Model::new(g)?;
-    let max_ctx = m.cfg.n_ctx;
-    let stdin = std::io::stdin();
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
-        let line = line.trim_end();
-        if line.is_empty() { continue; }
-        // First turn: the full template. Later turns: the cache holds everything up to the reply, so append the end of
-        // the turn and the next user turn.
-        let user = [Msg::new("user", line)];
-        let text = if m.toks.is_empty() {
-            let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain(user).collect();
-            render(&msgs, &[], think)
-        } else {
-            let r = render(&user, &[], think);
-            format!("{END}{}", &r[r.find("user").unwrap()..])
-        };
-        let ids = tok.encode(&text)?;
-        if m.toks.len() + ids.len() >= max_ctx {
-            println!("context is full ({max_ctx} tokens); restart the chat");
-            break;
-        }
-        let logits = m.prefill(&ids);
-        let left = max_ctx - m.toks.len();
-        decode(&mut m, &tok, &mut None, logits, n.min(left), show);
-        println!();
-    }
-    Ok(())
-}
-
-/// The chat of `rustingstrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only; thinking arrives as `reasoning_content`; the
-/// cache is reused only when the new prompt extends the last sequence.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
-    use serde_json::json;
-    gpu_defaults();
-    let mut m = GigaChat4Model::new(g)?;
-    let max_ctx = m.cfg.n_ctx;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let think = q.think.unwrap_or(true) && q.reasoning_effort.as_deref() != Some("none");
-        let text = render(&q.messages, &q.tools, think);
-        let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
-        anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL);
-        let mut alive = std::time::Instant::now();
-        // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
-        let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
-        let d0 = m.drafts;
-        let (out, stopped) = decode(&mut m, tok, &mut lim, logits, n, |p| {
-            let mut p = p;
-            if thinking {
-                let (r, rest) = match p.find(THINK_END) { Some(i) => (&p[..i], Some(&p[i + THINK_END.len()..])), None => (p, None) };
-                reasoning += r;
-                if q.stream && !r.is_empty() && write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": r}), None)).is_err() { return false; }
-                match rest { Some(x) => { thinking = false; p = x; } None => return true }
-            }
-            if lead { p = p.trim_start(); lead = p.is_empty(); }
-            let t = hold.push(p);
-            (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-        });
-        let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
-        let drafts = crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts);
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if q.stream {
-            match &calls {
-                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
-                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-                None => {}
-            }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage.clone();
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
-        } else {
-            let mut message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
-            if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
-}
 
 #[test]
 fn template() {

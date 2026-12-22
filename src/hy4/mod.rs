@@ -1,6 +1,7 @@
 //! Tencent Hy4-flash (`hy_v4_flash`): hyper-connection streams, gated MLA attention with sinks, latent MoE, Engram.
 //! CPU forward that mirrors llama.cpp `src/models/hy-v4-flash.cpp`; matvecs and routed experts reuse `deepseek::mat`.
 pub mod chat;
+pub use chat::Hy4;
 pub mod forward;
 
 use crate::deepseek::EngramConfig;

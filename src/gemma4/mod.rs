@@ -1,7 +1,7 @@
 //! Gemma 4: sliding-window + full attention, dense FFN beside routed experts (or dense-only when the model has
 //! no router), final logit softcapping. CPU reference forward mirroring llama.cpp `gemma4.cpp`; matvecs go to the
-//! GPU when STRATA_DS_GPU is set (see `gpu_defaults`).
-use crate::gguf::Gguf;
+//! GPU when STRATA_DS_GPU is set (see `Gemma4::load`).
+use crate::{engine::{self, Arch, ImageTokens, Opts, Place, Rows, Tags, Turn}, gguf::Gguf, tokenizer::Tokenizer};
 use anyhow::{Context, ensure};
 
 pub mod forward;
@@ -119,431 +119,51 @@ fn strip_thinking(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// GPU on, the weights in 90% of the free VRAM (a fixed 11 GB overcommitted a 12 GB card that other programs
-/// use, and left a larger card half empty).
-pub fn gpu_defaults() {
-    if std::env::var_os("STRATA_G4_CPU").is_some() { return; }
-    for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_GPU_FRACTION", "0.9"), ("STRATA_DS_NOEVICT", "1")] {
-        if std::env::var_os(k).is_none() { unsafe { std::env::set_var(k, v) } }
+pub struct Gemma4;
+
+impl engine::Model for forward::Gemma4Model<'_> {
+    fn toks(&self) -> &[u32] { &self.toks }
+    fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
+    fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
+    fn chunk(&self) -> usize { engine::chunk(Gemma4::CHUNK) }
+    fn reset(&mut self) { Self::reset(self) }
+    fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.prefill_seq(&rows.seq(ids))) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
+    fn describe(&self) -> String { format!("gemma4: {} layers, {} experts ({} used)", self.cfg.n_layer, self.cfg.n_expert, self.cfg.n_used) }
+}
+
+impl Arch for Gemma4 {
+    type Model<'a> = forward::Gemma4Model<'a>;
+    const NAMES: &'static [&'static str] = &["gemma4"];
+    const CHUNK: usize = 256;
+    const RAW_BOS: bool = true;
+    const TOOLS: bool = false;
+    const VIDEO: bool = true;
+    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::Gemma4Model<'a>> {
+        engine::place(Place { share: Some("0.9"), fixed: true, ..Default::default() });
+        forward::Gemma4Model::new(g)
     }
-}
-
-/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), greedy.
-/// STRATA_G4_FORCE=<file of comma-separated ids> teacher-forces those tokens, STRATA_G4_TOP5 prints top-5 log-probs per step.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let seq = prompt_seq(&tok, prompt, None)?;
-    let mut m = forward::Gemma4Model::new(g)?;
-    let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
-}
-
-/// Image prompt: each `<image>` becomes `<|image>` (BOI) + one soft token per projector output row +
-/// `<image|>` (EOI). The soft tokens are fed as the projector's embeddings, unscaled like llama.cpp's
-/// embedding batches. Positions are the token index (Gemma 4 uses normal RoPE, not M-RoPE).
-pub fn generate_image(
-    g: &Gguf,
-    prompt: &str,
-    grids: &[(usize, usize)],
-    embeddings: &[Vec<Vec<f32>>],
-    n: usize,
-) -> anyhow::Result<()> {
-    gpu_defaults();
-    let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let seq = prompt_seq(&tok, prompt, Some((grids, embeddings)))?;
-    if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
-    let mut m = forward::Gemma4Model::new(g)?;
-    let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
-}
-
-/// What one `<image>` mark of a prompt stands for: an image, or a video as llama.cpp lays out one for Gemma 4, the
-/// text `lead` and then each frame as an image with `marks[i]` after frame `i`.
-pub struct Attachment { pub lead: String, pub marks: Vec<String> }
-
-impl Attachment {
-    fn image() -> Attachment { Attachment { lead: String::new(), marks: vec![String::new()] } }
-    pub fn video(marks: Vec<String>) -> Attachment { Attachment { lead: "Video:".into(), marks } }
-}
-
-/// Build the BOS + prompt token sequence, expanding each `<image>` into BOI + one soft token per projector
-/// row + EOI. When the prompt has no marker, all images are placed first.
-fn prompt_seq<'a>(
-    tok: &crate::tokenizer::Tokenizer,
-    prompt: &str,
-    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
-) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
-    let atts: Vec<Attachment> = (0..images.map_or(0, |i| i.0.len())).map(|_| Attachment::image()).collect();
-    prompt_seq_with(tok, prompt, &atts, images)
-}
-
-/// `prompt_seq` for `atts`, one per mark; `images` holds the grids and embeddings of all their frames in order.
-pub fn prompt_seq_with<'a>(
-    tok: &crate::tokenizer::Tokenizer,
-    prompt: &str,
-    atts: &[Attachment],
-    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
-) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
-    let (grids, embeddings) = images.unwrap_or((&[], &[]));
-    anyhow::ensure!(embeddings.len() == grids.len(), "image count mismatch");
-    anyhow::ensure!(atts.iter().map(|a| a.marks.len()).sum::<usize>() == grids.len(), "attachments and images do not match");
-    let begin = tok.token_id("<|image>").context("tokenizer has no <|image>")?;
-    let soft = tok.token_id("<|image|>").context("tokenizer has no <|image|>")?;
-    let end = tok.token_id("<image|>").context("tokenizer has no <image|>")?;
-    // The text around each attachment is tokenized apart from it, as mtmd does with its chunks.
-    let put = |ids: &mut Vec<u32>, a: &Attachment| -> anyhow::Result<()> {
-        if !a.lead.is_empty() { ids.extend(tok.encode(&a.lead)?); }
-        for m in &a.marks {
-            ids.extend([begin, soft, end]);
-            if !m.is_empty() { ids.extend(tok.encode(m)?); }
-        }
-        Ok(())
-    };
-
-    let parts: Vec<&str> = prompt.split(crate::chat::image_mark(prompt)).collect();
-    let n_mark = if atts.is_empty() { 0 } else { parts.len() - 1 };
-    anyhow::ensure!(n_mark == 0 || n_mark == atts.len(),
-        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", atts.len());
-    let mut ids = vec![2u32];
-    if n_mark == 0 {
-        for a in atts { put(&mut ids, a)?; }
-        ids.extend(tok.encode(prompt)?);
-    } else {
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 { put(&mut ids, &atts[i - 1])?; }
-            ids.extend(tok.encode(part)?);
-        }
+    fn render(t: &Turn) -> anyhow::Result<String> {
+        let view: Vec<(&str, &str)> = t.msgs.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        Ok(format!("<bos>{}", chat_prompt(&view, t.think)))
     }
-
-    let mut seq = Vec::with_capacity(ids.len());
-    let (mut img, mut row) = (0usize, 0usize);
-    for &id in &ids {
-        if id == soft && img < grids.len() {
-            let (nx, ny) = grids[img];
-            let ntok = nx * ny;
-            anyhow::ensure!(embeddings[img].len() == ntok, "image {img}: {} rows for {ntok} tokens", embeddings[img].len());
-            for _ in 0..ntok {
-                seq.push((soft, Some(&embeddings[img][row][..])));
-                row += 1;
-            }
-            img += 1;
-            row = 0;
-        } else {
-            seq.push((id, None));
-        }
+    fn think_tags() -> Option<Tags> { Some(Tags { open: "<|channel>thought\n", close: "<channel|>" }) }
+    fn stops(tok: &Tokenizer) -> Vec<u32> {
+        let mut e = tok.eos_ids();
+        if let Some(t) = tok.token_id("<turn|>") && !e.contains(&t) { e.push(t); }
+        e
     }
-    anyhow::ensure!(img == grids.len(), "used {img} of {} image(s)", grids.len());
-    Ok(seq)
-}
-
-/// Feed `seq`, returning the logits for its last token. Embedding rows are passed unscaled.
-fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)]) -> anyhow::Result<Vec<f32>> {
-    if let Some((_, Some(e))) = seq.iter().find(|(_, e)| e.is_some()) {
-        anyhow::ensure!(e.len() == m.cfg.n_embd,
-            "projector produces {} features but the text model expects {}", e.len(), m.cfg.n_embd);
+    /// The soft tokens are fed as the projector's embeddings, unscaled, at ordinary positions, as in llama.cpp.
+    fn image_tokens(tok: &Tokenizer) -> Option<anyhow::Result<ImageTokens>> {
+        let id = |t: &str| tok.token_id(t).with_context(|| format!("tokenizer has no {t}"));
+        Some((|| Ok(ImageTokens { before: Some(id("<|image>")?), soft: id("<|image|>")?, after: Some(id("<image|>")?) }))())
     }
-    let t = std::time::Instant::now();
-    let logits = m.prefill_seq(seq);
-    if std::env::var_os("STRATA_G4_PROF").is_some() {
-        crate::say!("PROF prefill {} tokens in {:.2} s ({:.1} tok/s)", seq.len(), t.elapsed().as_secs_f64(), seq.len() as f64 / t.elapsed().as_secs_f64());
-    }
-    Ok(logits)
-}
-
-const VISUAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
-type VisualRows = Vec<(usize, Vec<f32>)>;
-
-fn visual_rows<'a>(seq: &'a [(u32, Option<&'a [f32]>)]) -> impl Iterator<Item = (usize, &'a [f32])> {
-    seq.iter().enumerate().filter_map(|(i, (_, row))| row.map(|r| (i, r)))
-}
-
-fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
-    let bytes = visual_rows(seq).fold(0usize, |acc, (_, row)| acc.saturating_add(std::mem::size_of_val(row)));
-    if bytes > VISUAL_CACHE_BYTES { return None; }
-    Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
-}
-
-fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)]) -> bool {
-    if cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
-    let Some(old) = visual else { return false };
-    // Different images can have identical soft token IDs.
-    let mut rows = visual_rows(&seq[..cached.len()]);
-    for (pos, saved) in old {
-        let Some((i, row)) = rows.next() else { return false };
-        if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return false; }
-    }
-    rows.next().is_none()
-}
-
-/// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
-/// `images` are encoded once by the caller and placed at the first `<image>` marker (or before the first user
-/// turn when the marker is absent).
-pub fn chat(
-    g: &Gguf,
-    system: Option<String>,
-    n: usize,
-    think: bool,
-    images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
-) -> anyhow::Result<()> {
-    use std::io::{BufRead, Write};
-    gpu_defaults();
-    let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
-    let mut m = forward::Gemma4Model::new(g)?;
-    let stop = stop_ids(&tok);
-    let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
-    let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
-    let mut first_user = true;
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
-        if line.trim().is_empty() { continue; }
-        let mut text = line.trim_end().to_string();
-        if first_user {
-            first_user = false;
-            if let Some((grids, _)) = images && !text.contains("<image>") {
-                text = format!("{}{}", "<image>".repeat(grids.len()), text);
-            }
-        }
-        msgs.push(("user".into(), text));
-        let view: Vec<(&str, &str)> = msgs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let seq = prompt_seq(&tok, &chat_prompt(&view, think), images)?;
-        let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
-        if ids.len() >= ctx {
-            crate::say!("context full ({} tokens)", ids.len());
-            break;
-        }
-        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if keep >= seq.len() { m.reset(); keep = 0; }
-        let logits = feed(&mut m, &seq[keep..])?;
-        let room = n.min(ctx - ids.len());
-        let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, &mut |t| {
-            print!("{t}");
-            let _ = std::io::stdout().flush();
-            true
-        });
-        println!();
-        msgs.push(("assistant".into(), tok.decode(&out)?));
-    }
-    Ok(())
-}
-
-/// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// Greedy only (sampling is not applied); prompt + reply limited
-/// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
-/// `mmproj` when given.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>) -> anyhow::Result<crate::serve::Own<'a>> {
-    use serde_json::json;
-    use std::io::Write;
-    gpu_defaults();
-    let mut m = forward::Gemma4Model::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
-    let stop = stop_ids(tok);
-    let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
-    // A video is every frame at `STRATA_VIDEO_FPS` (llama.cpp's `--video-fps`, 4 by default), at most
-    // `STRATA_VIDEO_MAX_TOKENS` of the context (half of it by default): a longer video gets a lower rate.
-    let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
-    let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
-    let mut visual = Some(vec![]);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
-        let mut grids = vec![];
-        let mut embs = vec![];
-        let mut atts = vec![];
-        for msg in &q.messages {
-            for src in &msg.images {
-                let p = projector.as_ref().context("this server has no --mmproj")?;
-                if let Some(url) = crate::chat::video_source(src) {
-                    let bytes = crate::vision::load_remote_bytes(url, crate::vision::video::max_video_bytes()).context("video")?;
-                    let t = std::time::Instant::now();
-                    let set = crate::vision::video::encode_frames(p, &crate::vision::VideoSource::Bytes(bytes.into()), video_fps, video_tokens)?;
-                    crate::say!("video: {} frames at {:.2} fps encoded in {:.1} s", set.frames.len(), set.fps, t.elapsed().as_secs_f64());
-                    atts.push(Attachment::video(set.marks));
-                    for (grid, feats) in set.frames { grids.push(grid); embs.push(feats); }
-                    continue;
-                }
-                let img = crate::vision::load_image(src)?;
-                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
-                grids.push((nx, ny));
-                embs.push(feats);
-                atts.push(Attachment::image());
-            }
-        }
-        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
-        let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
-        let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
-        anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
-        let t = std::time::Instant::now();
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
-        // A failed feed leaves part of the prompt in the cache, so the next request starts over.
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
-            Ok(l) => l,
-            Err(e) => {
-                m.reset();
-                visual = None;
-                // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
-                if !q.stream { return Err(e); }
-                crate::say!("request: {e:#}");
-                let _ = write!(c, "data: {}\n\n", json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}));
-                return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error", drafts: None });
-            }
-        };
-        visual = visual_snapshot(&seq);
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
-        let stream = q.stream;
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
-        // `decode_greedy` finishes with "stop" when the callback ends the reply.
-        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
-            let t = hold.push(t);
-            (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
-        });
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
-        if stream {
-            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage;
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
-        } else {
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": hold.text}, "finish_reason": done}],
-                "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
-}
-
-/// EOS plus the end-of-turn token that llama.cpp treats as EOG for gemma4.
-fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
-    let mut e = tok.eos_ids();
-    if let Some(t) = tok.token_id("<turn|>") && !e.contains(&t) { e.push(t); }
-    e
-}
-
-fn decode_greedy(
-    tok: &crate::tokenizer::Tokenizer,
-    m: &mut forward::Gemma4Model,
-    stop: &[u32],
-    lim: &mut Option<crate::grammar::Constraint>,
-    mut logits: Vec<f32>,
-    n: usize,
-    emit: &mut dyn FnMut(&str) -> bool,
-) -> (Vec<u32>, &'static str) {
-    let (mut out, mut shown, mut done) = (vec![], 0, "length");
-    for i in 0..n {
-        let next = crate::grammar::greedy(lim, &mut logits);
-        if stop.contains(&next) { done = "stop"; break; }
-        out.push(next);
-        crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let ok = emit(&s[shown..]);
-            shown = s.len();
-            if !ok { done = "stop"; break; }
-        }
-        if i + 1 < n { logits = m.step(next); }
-    }
-    (out, done)
-}
-
-fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize) -> anyhow::Result<()> {
-    use std::io::Write;
-    let eos = tok.eos_ids();
-    forward::PROF.iter().for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
-    let t_dec = std::time::Instant::now();
-    let (mut out, mut shown) = (vec![], 0);
-    let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-    for i in 0..n {
-        let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if std::env::var_os("STRATA_G4_TOP5").is_some() {
-            let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
-            let mut idx: Vec<usize> = (0..logits.len()).collect();
-            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
-            crate::say!("TOP5 {i} {}", t.join(" "));
-        }
-        if let Some(&f) = forced.get(i) { next = f; }
-        if eos.contains(&next) { break; }
-        out.push(next);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        if i + 1 < n { logits = m.step(next); }
-    }
-    println!();
-    if std::env::var_os("STRATA_G4_PROF").is_some() {
-        let p: Vec<f64> = forward::PROF.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
-        crate::say!("PROF decode {:.1} ms/token over {n} tokens", t_dec.elapsed().as_secs_f64() * 1e3 / n as f64);
-        crate::say!("PROF ms attn={:.0} (prep={:.0} qkv={:.0} core={:.0} wo={:.0}) ffn={:.0} (router={:.0} card={:.0} cpu_exp={:.0}) head={:.0}", p[0], p[11], p[6], p[7], p[8], p[1], p[10], p[4], p[5], p[2]);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod chat_tests {
-    use super::{VISUAL_CACHE_BYTES, chat_prompt, reusable_prefix, visual_snapshot};
-
-    #[test]
-    fn prefix_reuse_checks_image_rows() {
-        let red = [1.0, 0.0];
-        let blue = [0.0, 1.0];
-        let cached = [2, 3, 3, 4];
-        let ids = [2, 3, 3, 4, 5];
-        let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
-        let visual = visual_snapshot(&seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq));
-
-        let mut changed = seq;
-        changed[2].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed));
-
-        let mut missing = seq;
-        missing[2].1 = None;
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing));
-
-        let mut extra = seq;
-        extra[3].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra));
-
-        let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted));
-
-        assert!(!reusable_prefix(&cached, None, &ids, &seq));
-
-        let mut appended = seq;
-        appended[4] = (3, Some(&blue));
-        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended));
-    }
-
-    #[test]
-    fn visual_snapshot_drops_when_over_budget() {
-        let row = vec![0.0f32; 1024];
-        let count = VISUAL_CACHE_BYTES / std::mem::size_of_val(row.as_slice()) + 1;
-        let seq: Vec<(u32, Option<&[f32]>)> = (0..count).map(|_| (3, Some(row.as_slice()))).collect();
-        assert!(visual_snapshot(&seq).is_none());
-    }
-
-    #[test]
-    fn text_prefix_reuse() {
-        let seq = [(2, None), (3, None), (4, None)];
-        let visual = visual_snapshot(&seq[..2]);
-        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq));
-    }
+    use super::chat_prompt;
 
     #[test]
     fn prompt_matches_template() {

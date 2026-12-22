@@ -254,6 +254,10 @@ pub fn dry_breakers(tok: &crate::tokenizer::Tokenizer, model: &str) -> std::sync
 }
 
 impl Sampler {
+    /// Every token is the argmax of its logits, so a draft can be checked by that alone.
+    pub fn is_greedy(&self) -> bool {
+        self.temp <= 0.0 && self.repeat == 1.0 && self.presence == 0.0 && self.frequency == 0.0 && self.dry_mult <= 0.0 && self.limit.is_none()
+    }
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,

@@ -29,6 +29,10 @@ struct Source { start: usize, len: usize, direct: Option<File>, file: File }
 
 struct Pool { base: memmap2::MmapMut, slot: usize, count: usize }
 
+impl Drop for Pool {
+    fn drop(&mut self) { crate::weights::forget_anon(&self.base); }
+}
+
 /// The LRU of one pool: slot links, most recent at `head`.
 struct Lru {
     key: Vec<usize>,

@@ -708,8 +708,7 @@ impl<'a> MuseModel<'a> {
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
         let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+        let chunk: usize = crate::engine::chunk(256);
         for c in head.chunks(chunk) {
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());

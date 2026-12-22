@@ -561,6 +561,9 @@ impl Gguf {
         self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()
     }
 
+    /// `general.architecture`, empty when the file does not say.
+    pub fn arch_name(&self) -> &str { self.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("") }
+
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {

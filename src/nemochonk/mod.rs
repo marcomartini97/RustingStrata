@@ -1,5 +1,6 @@
 //! NemoChonk Nano 95B. Dimensions fixed to the preview checkpoint, validated before inference.
 pub mod chat;
+pub use chat::NemoChonk;
 mod device;
 pub mod forward {
     pub use super::{IMAGE, Model as NemoModel, N_EMBD};
@@ -38,6 +39,7 @@ const EPS: f32 = 1e-5;
 pub struct Config {
     pub n_layer: usize,
     pub n_expert: usize,
+    pub n_vocab: usize,
     pub n_used: usize,
     pub n_ctx: usize,
     scale: f32,
@@ -252,6 +254,7 @@ impl<'a> Model<'a> {
         let cfg = Config {
             n_layer: n_block - n_mtp,
             n_expert: num("expert_count")?,
+            n_vocab: num("vocab_size")?,
             n_used: num("expert_used_count")?,
             n_ctx: crate::ctx_limit(num("context_length")?),
             scale: field("expert_weights_scale")?
@@ -271,7 +274,7 @@ impl<'a> Model<'a> {
                 && cfg.scale.is_finite(),
             "invalid NemoChonk routing parameters"
         );
-        let vocab = num("vocab_size")?;
+        let vocab = cfg.n_vocab;
         ensure!(
             vocab > 0
                 && g.meta
@@ -2782,15 +2785,8 @@ impl<'a> Model<'a> {
     }
     /// Limit simultaneous cold expert pins when the checkpoint exceeds host memory.
     pub fn chunk_size(&self) -> usize {
-        if let Some(n) = std::env::var("STRATA_NEMO_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            return n;
-        }
         let gpu = mat::dev_info();
-        if self.host.is_some() && !matches!(gpu, Some(("cuda", ..))) {
+        crate::engine::chunk(if self.host.is_some() && !matches!(gpu, Some(("cuda", ..))) {
             64
         } else if matches!(gpu, Some(("vulkan", ..))) {
             // Vulkan guarantees 65,535 workgroups per axis. L2 normalization
@@ -2798,7 +2794,7 @@ impl<'a> Model<'a> {
             512
         } else {
             CHUNK
-        }
+        })
     }
     /// A chunk of `n` tokens started at `t`: learn from its time where the experts missing from VRAM run best.
     fn tune_split(&self, n: usize, first: bool, t: std::time::Instant) {
@@ -3694,6 +3690,7 @@ mod tests {
     fn router_bias_selects_but_does_not_weight() {
         let mut cfg = Config {
             n_layer: 1,
+            n_vocab: 0,
             n_ctx: 1,
             n_expert: 3,
             n_used: 2,
@@ -3714,6 +3711,7 @@ mod tests {
     fn router_fills_all_slots_even_with_invalid_scores() {
         let mut cfg = Config {
             n_layer: 1,
+            n_vocab: 0,
             n_ctx: 1,
             n_expert: 512,
             n_used: 8,
@@ -4157,6 +4155,7 @@ mod tests {
         let m0 = Model {
             cfg: Config {
                 n_layer: 2,
+                n_vocab: 0,
                 n_expert: 4,
                 n_used: 2,
                 n_ctx: 128,

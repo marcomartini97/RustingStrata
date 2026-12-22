@@ -488,7 +488,7 @@ fn inkling2v_red_image_predicts_red() {
     let path = std::env::var("STRATA_INKLING2_MODEL").unwrap_or_else(|_| INKLING2_MODEL.into());
     if !Path::new(&path).exists() { eprintln!("skip: {path} missing"); return; }
     let _l = common::gpu_lock();
-    rusting_strata::inkling2::chat::gpu_defaults();
+    rusting_strata::engine::place(rusting_strata::engine::Place { share: Some("0.6,0.9"), plain_first: true, ..Default::default() });
     let g = Gguf::open(Path::new(&path)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut m = rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, 2048).unwrap();
@@ -500,9 +500,10 @@ fn inkling2v_red_image_predicts_red() {
     let mut msg = rusting_strata::chat::Msg::new("user", "What is the main color of this image? Answer with one word.");
     msg.images = vec!["red.png".into()];
     let rendered = rusting_strata::inkling2::chat::render_with_effort(&[msg], &[], "0");
-    let grids = [(nx, ny)];
-    let embs = [feats];
-    let seq = rusting_strata::inkling2::chat::prompt_seq(&tok, &rendered, Some((&grids, &embs))).unwrap();
+    let (before, after) = rendered.split_once(rusting_strata::chat::IMAGE_MARK).unwrap();
+    let pad = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::image_tokens(&tok).unwrap().unwrap().soft;
+    let text = |t: &str| tok.encode(t).unwrap().into_iter().map(|t| (t, None)).collect::<Vec<(u32, Option<&[f32]>)>>();
+    let seq = [text(before), feats.iter().map(|r| (pad, Some(&r[..]))).collect(), text(after)].concat();
     let logits = m.prefill_embds(&seq);
     assert_eq!(logits.len(), m.cfg.n_vocab);
     let mut text = String::new();

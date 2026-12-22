@@ -1,6 +1,7 @@
 //! Inkling 2 (Thinking Machines), the looped text model: GGUF architecture `inkling2_loop` (llama.cpp), or
 //! `inkling2` with `num_loops` (the layout of llama.cpp PR #32695, which Unsloth's files use).
 pub mod chat;
+pub use chat::Inkling2;
 pub mod dspark;
 pub mod forward;
 

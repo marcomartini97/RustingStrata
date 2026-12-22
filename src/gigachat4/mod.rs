@@ -4,6 +4,7 @@
 //! CPU forward that mirrors llama.cpp `src/models/gigachat4.cpp`; matvecs and routed experts reuse `deepseek::mat`.
 //! The MTP block (the last layer of the file) drafts a token a step when `MTP` is on (`--mtp`).
 pub mod chat;
+pub use chat::GigaChat4;
 pub mod forward;
 
 use crate::gguf::Gguf;

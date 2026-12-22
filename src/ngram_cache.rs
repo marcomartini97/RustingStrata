@@ -94,6 +94,10 @@ impl Lut {
 /// The RAM tier and its reader thread, joined on drop (which saves the LUT).
 pub struct NgramCache { inner: Arc<Inner>, thread: Option<std::thread::JoinHandle<()>> }
 
+impl Drop for Inner {
+    fn drop(&mut self) { crate::weights::forget_anon(&self.slots); }
+}
+
 impl Drop for NgramCache {
     fn drop(&mut self) {
         self.inner.closed.store(true, Relaxed);
@@ -154,7 +158,6 @@ impl NgramCache {
         let page = std::env::var("STRATA_NGRAM_TIER").as_deref() != Ok("anon");
         let count = if page { 1 } else { chunks.min(mib("STRATA_NGRAM_CACHE_MIB").map_or(chunks, |b| (b as usize / CHUNK).max(1))) };
         let slots = memmap2::MmapOptions::new().len(count * CHUNK).map_anon().ok()?;
-        crate::weights::anon(&slots, None);
         let file = File::open(path).ok()?;
         let mut score = vec![0f32; chunks];
         let restored = lut.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() == 4 * chunks);
@@ -173,6 +176,7 @@ impl NgramCache {
             reserve, last: AtomicU64::new(0), active: AtomicU32::new(0), page, cap: std::sync::atomic::AtomicUsize::new(usize::MAX), epoch: Instant::now(), closed: AtomicBool::new(false), wake: Condvar::new(),
             idle: Mutex::new(()), settled: AtomicBool::new(false), ram_rows: AtomicU64::new(0), map_rows: AtomicU64::new(0),
         });
+        crate::weights::anon(&inner.slots, None);
         let worker = inner.clone();
         let thread = std::thread::Builder::new().name("strata-ngram".into()).spawn(move || worker.run()).ok()?;
         Some(NgramCache { inner, thread: Some(thread) })

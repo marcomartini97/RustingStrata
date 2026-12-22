@@ -1,12 +1,12 @@
 //! Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF with its MTP block) and a GPU. Skips when unset.
-use rusting_strata::{gguf::Gguf, gigachat4, tokenizer::Tokenizer};
+use rusting_strata::{engine::Model, gguf::Gguf, gigachat4, tokenizer::Tokenizer};
 
 /// Greedy tokens with MTP drafts (accepted ones and rolled-back ones) match plain steps on the same model.
 #[test]
 fn mtp_decode_matches_plain_steps() {
     let Ok(p) = std::env::var("STRATA_GIGACHAT4_MODEL") else { eprintln!("STRATA_GIGACHAT4_MODEL unset, skipping"); return };
     unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") };
-    rusting_strata::deepseek::chat::gpu_defaults();
+    rusting_strata::engine::use_gpu();
     gigachat4::MTP.store(true, std::sync::atomic::Ordering::Relaxed);
     let g = Gguf::open(std::path::Path::new(&p)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -15,8 +15,16 @@ fn mtp_decode_matches_plain_steps() {
     let ids = tok.encode("The history of the printing press began in").unwrap();
     let n = 48;
     let mut with = vec![];
-    let l = m.prefill(&ids);
-    gigachat4::chat::greedy_run(&mut m, &mut None, l, &[], n, |t| { with.push(t); true });
+    let mut l = m.prefill(&ids);
+    while with.len() < n {
+        let t = rusting_strata::grammar::greedy(&mut None, &mut l);
+        with.push(t);
+        l = match Model::draft(&mut m, t, 2, &[], &mut rusting_strata::ops::Sampler::greedy()).unwrap() {
+            Some(d) => { with.extend(d.toks); d.logits.unwrap() }
+            None => m.step(t),
+        };
+    }
+    with.truncate(n);
     assert!(m.mtp_ready(), "a draft could not be rolled back");
     m.reset();
     let mut l = m.prefill(&ids);

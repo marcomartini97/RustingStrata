@@ -3,6 +3,7 @@
 //! of an earlier one; a dense FFN in the leading layers, then a sigmoid-routed MoE with a shared expert.
 //! CPU forward that mirrors llama.cpp `src/models/kolibri1.cpp`; matvecs and routed experts reuse `deepseek::mat`.
 pub mod chat;
+pub use chat::Kolibri;
 pub mod forward;
 
 use crate::gguf::Gguf;
