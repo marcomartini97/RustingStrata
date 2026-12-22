@@ -11,8 +11,11 @@ use rayon::prelude::*;
 
 #[cfg(target_feature = "avx2")]
 pub(crate) mod packed;
+// Without AVX-512 VNNI the fused kernels are compiled out and their helpers have no callers.
+#[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni")), allow(dead_code))]
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+#[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni")), allow(dead_code))]
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod iq_moe;
 

@@ -1,12 +1,34 @@
 //! Fused AVX-512 VNNI prefill and decode kernels for mixed MXFP4 / IQ3_XXS / IQ2_XS / IQ2_XXS
 //! NemoChonk routed experts.
+use super::mxfp4;
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
 use super::mxfp4::{
-    self, ExpertScratch, Group16U, MAX_FUSED, MAX_HORIZ, Packed, activate_slice, activate16,
+    ExpertScratch, Group16U, MAX_FUSED, MAX_HORIZ, Packed, activate_slice, activate16,
     decode_tile, decode_tile_horiz_packed, decode_tile_horiz_q8k, dot_dynamic_r4, pack_block,
     pack_rows,
 };
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
 use super::{Q8K, avx2, quantize_q8k, quantize_q8k_block};
-use crate::quant::{GgmlType, tables::*};
+use crate::quant::GgmlType;
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+use crate::quant::tables::*;
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
 use rayon::prelude::*;
 use std::arch::x86_64::*;
 
