@@ -353,7 +353,8 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Vision: images work in `generate`, `chat` and `serve` on GPU (CUDA and Vulkan) and CPU with a Pixtral `--mmproj` (auto-discovered when placed next to the model). See [VISION.md](VISION.md). No MTP head.
+- Vision: images work in `generate`, `chat` and `serve` on GPU (CUDA and Vulkan) and CPU with a Pixtral `--mmproj` (auto-discovered when placed next to the model). See [VISION.md](VISION.md).
+- MTP: a GGUF has no head the engine runs; `--mtp N` on CUDA takes it from a `.basalt` pack in the same folder, or from `--mtp-model`.
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
@@ -753,7 +754,8 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 
 Use the first shard of Unsloth UD-Q4_K_XL. Both shards must be in the same directory.
 The text and vision path supports `check`, `generate`, `chat`, `score`, `bench` and `serve` (sampling, tool calls,
-and Pixtral `--mmproj` image input on GPU and CPU). It targets the 40-layer Nano preview with Tekken Num3; MTP is unavailable.
+and Pixtral `--mmproj` image input on GPU and CPU). It targets the 40-layer Nano preview with Tekken Num3. The GGUF
+has no MTP head: on CUDA, `--mtp N` drafts with the head of a `.basalt` pack in the same folder (or `--mtp-model PACK`).
 
 ```bash
 export NEMO_MODEL="$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"

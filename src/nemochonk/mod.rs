@@ -464,6 +464,19 @@ impl<'a> Model<'a> {
         let pool = None;
         let pipe = device::GpuPipe::try_new(&layers, &head, &layer_card)
             .map(|p| std::sync::Arc::new(std::sync::Mutex::new(p)));
+        // Before the hot experts, which take all of the weight budget that is left.
+        let mtp = match g.nemo_mtp().filter(|_| g.moe.nemo_drafts > 0) {
+            Some(_) if pipe.is_none() => {
+                crate::say!("warning: NemoChonk decodes without drafts: MTP needs every target layer on a CUDA GPU");
+                None
+            }
+            Some(head) => {
+                let d = mtp::Drafter::load(head, g.moe.nemo_drafts, &cfg, last_card, &output, &layers)?;
+                crate::say!("NemoChonk: MTP enabled (up to {} drafts)", g.moe.nemo_drafts);
+                Some(d)
+            }
+            None => None,
+        };
         // Reserve unused per-GPU weight budget for hot routed experts on each card (CUDA only).
         if pipe.is_some()
             && std::env::var("STRATA_NEMO_GPU_EXPS").as_deref() != Ok("0")
@@ -538,11 +551,6 @@ impl<'a> Model<'a> {
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or_else(|| env_cpu_frac("STRATA_CPU_FRAC"))
             .or_else(|| env_cpu_frac("STRATA_DS_CPU_SHARE"));
-        let mtp = if g.moe.nemo_drafts > 0 && pipe.is_some() && g.tensors.contains_key("mtp.eh_proj") {
-            let d = mtp::Drafter::load(g, &cfg, last_card, &output, &layers)?;
-            crate::say!("NemoChonk: inline MTP enabled (up to {} drafts)", g.moe.nemo_drafts);
-            Some(d)
-        } else { None };
         Ok(Self {
             mtp,
             pool,

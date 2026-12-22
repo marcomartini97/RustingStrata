@@ -19,9 +19,26 @@ NEMO_MODEL=~/LLM/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt ./run-nemochonk.sh
 
 NemoChonk uses ordinary decoding by default. To enable the inline Mistral 5 MTP head, pass `--mtp 1`, `--mtp 2` or `--mtp 3`. This requires a single CUDA slot and target layers that fit the GPU pipeline. `--mtp 0` explicitly disables drafting.
 
+A NemoChonk GGUF has no MTP head of its own. With `--mtp N` it takes the head of the `.basalt` pack next to it, or of the pack given with `--mtp-model`. Only the head is opened (1.6 GB, mostly its routed experts, which stay mapped on the host), not the pack's target weights.
+
 On CUDA, MTP uses a 2-bit draft head shortlist with 64-row rescore against the full head (EXL3, or Q8_0 with `--exl3-dense q8_0`) by default, while EXL3 expert verification runs on the CPU by default. Opt in to GPU EXL3 verification with `STRATA_NEMO_MTP_GPU_EXPERTS=hybrid` (or `=1`) for CPU+GPU hybrid splitting, or `=all` for all-GPU verification. On this RTX 2080 SUPER (PCIe 3.0 x16) paired with the 16-core AVX-512 Ryzen 9 7945HX, streaming EXL3 experts through the pageable staging ring (~7 GB/s effective) is slower than CPU EXL3 decode (~14 GB/s from DDR5) at depths 1–2 and only breaks even in hybrid mode at depth 3.
 
 The target sampler selects every token. A mismatch discards the remaining drafts and replays the committed prefix of that window. This can cost more than ordinary decoding, especially when consecutive drafts rarely match. Compare `timings.predicted_per_second`, `timings.draft_n` and `timings.draft_n_accepted` on the same request. The launcher skips the initial 512-token warm-up for EXL3 packs unless you set `STRATA_WARMUP=1`.
+
+### IQ3_XXS GGUF with the pack's head
+
+The derisked IQ3_XXS GGUF with the head of the EXL3 pack, launcher settings, temperature 0, three short chat prompts
+(67 to 160 tokens each, one run per prompt; two for `--mtp 0` and `2`).
+
+| `--mtp` | Drafts accepted | Decode (tok/s) |
+|---:|---:|---:|
+| 0 | | 47.2-48.9 |
+| 1 | 131 of 182 | 41.0-44.9 |
+| 2 | 156 of 268 | 37.1-42.2 |
+| 3 | 176 of 339 | 35.4-43.0 |
+
+Drafts are slower here. The three depths gave the same text; two of the three replies differ from `--mtp 0`, which
+itself changes with `STRATA_NEMO_GPU_EXPS=0`.
 
 ### Native EXL3 products
 

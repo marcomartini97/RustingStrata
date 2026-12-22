@@ -261,16 +261,35 @@ struct OpenedPart {
 
 /// Open a `.basalt` pack (v2 single-file or v3 multi-part) as a `Gguf`.
 pub fn open_basalt(path: &Path, moe: MoeOptions, head_only: bool) -> anyhow::Result<Gguf> {
-    open_basalt_inner(path, moe, head_only, false)
+    open_basalt_inner(path, moe, head_only, Only::All)
+}
+
+/// Which of a pack's tensors to register.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Only {
+    All,
+    /// The embedded vision tower (`v.*`).
+    Vision,
+    /// The Mistral 5 MTP head (`mtp.*` and its routed experts).
+    Mtp,
+}
+
+/// Open only the MTP head of a Mistral 5 `.basalt` pack, for a target model in another file. Its experts stay mapped;
+/// the pack's bytes do not count toward the model's RAM budget and nothing is preloaded.
+pub fn open_basalt_mtp_only(path: &Path) -> anyhow::Result<Gguf> {
+    let g = open_basalt_inner(path, MoeOptions::default(), false, Only::Mtp)?;
+    ensure!(g.has_nemo_mtp(), "{}: no Mistral 5 MTP head in this pack", path.display());
+    Ok(g)
 }
 
 /// Open only the embedded vision tower (`v.*` tensors + `clip.*` metadata) of a `.basalt` pack,
 /// skipping text-model EXL3/MXFP8 unpacking and expert layout registration.
 pub fn open_basalt_vision_only(path: &Path) -> anyhow::Result<Gguf> {
-    open_basalt_inner(path, MoeOptions::default(), false, true)
+    open_basalt_inner(path, MoeOptions::default(), false, Only::Vision)
 }
 
-fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only: bool) -> anyhow::Result<Gguf> {
+fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, only: Only) -> anyhow::Result<Gguf> {
+    let vision_only = only == Only::Vision;
     let f0 = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let len0 = f0.metadata()?.len();
     let mmap0 = unsafe { Mmap::map(&f0)? };
@@ -380,7 +399,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     };
     if let Some(tmap) = meta_json.get("tensors").and_then(|v| v.as_object()) {
         for (name, val) in tmap {
-            if vision_only && !name.starts_with("v.") {
+            if (vision_only && !name.starts_with("v.")) || (only == Only::Mtp && !name.starts_with("mtp.")) {
                 continue;
             }
             let obj = val.as_object().with_context(|| format!("basalt tensor {name}: not an object"))?;
@@ -501,7 +520,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     }
 
     // 2. Register dense-only tensors from `dense.index` + `dense` section.
-    if !vision_only
+    if only == Only::All
         && let (Some(dense_sec), Some(idx_bytes)) = (sec_map.get("dense"), section_bytes("dense.index"))
     {
         parse_dense_index(idx_bytes, dense_sec, head_only, &mut tensors)?;
@@ -530,7 +549,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
             &mut exl3_tables,
             &mut exl3_groups,
             head_only,
-            vision_only,
+            only,
             path,
         )?;
     } else if let Some((exp_sec, lay)) = expert_layout {
@@ -538,7 +557,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     }
 
     // Build backing storage vector.
-    let counted = !head_only && !vision_only;
+    let counted = !head_only && only == Only::All;
     if counted {
         crate::weights::ram_budget();
         #[cfg(target_os = "linux")]
@@ -568,7 +587,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     let mut g = Gguf::from_foreign(moe, meta, tensors, backings, hf_tokenizer_json, embedded_mmproj, embedded_drafter);
     g.register_exl3_experts(exl3_tables);
     if !head_only { g.register_exl3_dense(&exl3_groups)?; }
-    if !head_only && !vision_only {
+    if counted {
         g.finish_open_preloads(path);
     }
     Ok(g)
@@ -1186,7 +1205,7 @@ fn adapt_mistral5_to_nemochonk(
     exl3_tables: &mut Vec<(String, Vec<crate::exl3::Exl3ExpertSlot>)>,
     exl3_groups: &mut BTreeMap<String, [u32; 2]>,
     head_only: bool,
-    vision_only: bool,
+    only: Only,
     path: &Path,
 ) -> anyhow::Result<()> {
     let get_u = |m: &BTreeMap<String, Value>, k: &str| -> anyhow::Result<usize> {
@@ -1376,16 +1395,18 @@ fn adapt_mistral5_to_nemochonk(
         Ok(())
     };
 
-    if vision_only {
+    if only == Only::Vision {
         remap_mistral5_vision_tensors(&orig, &mut out, head_only)?;
         *tensors = out;
         return Ok(());
     }
 
     // Global tensors.
-    rename(&mut out, "token_embd", "token_embd.weight".into())?;
-    rename(&mut out, "output", "output.weight".into())?;
-    rename(&mut out, "output_norm", "output_norm.weight".into())?;
+    if only == Only::All {
+        rename(&mut out, "token_embd", "token_embd.weight".into())?;
+        rename(&mut out, "output", "output.weight".into())?;
+        rename(&mut out, "output_norm", "output_norm.weight".into())?;
+    }
     if let Some(rt) = orig.get("readout") {
         if head_only {
             push_owned_f32(&mut out, owned, base_file_count, path, "hc_head_read.weight".into(), vec![3], &[], true);
@@ -1460,6 +1481,10 @@ fn adapt_mistral5_to_nemochonk(
             out.insert(name.into(), slice_rows(src, start, count, name.into())?);
         }
         register_experts(&mut out, blocks.len(), moe_counter)?;
+    }
+    if only == Only::Mtp {
+        *tensors = out;
+        return Ok(());
     }
 
     for (k, b) in blocks.iter().enumerate() {
@@ -2667,6 +2692,17 @@ mod tests {
         }
         assert!(native >= 7);
         drop(n);
+
+        // The MTP head alone, for a target in another file: the same bytes as in the full open, and no target tensor.
+        let head = open_basalt_mtp_only(&path).unwrap();
+        assert!(head.tensors.keys().all(|k| k.starts_with("mtp.") || k.starts_with("blk.2.")), "{:?}", head.tensors.keys());
+        for name in ["mtp.eh_proj", "mtp.q", "mtp.k", "mtp.v", "mtp.ik", "mtp.proj", "blk.2.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"] {
+            assert_eq!(head.tensors[name].dims, g.tensors[name].dims, "{name}");
+            assert!(head.bytes(&head.tensors[name]) == g.bytes(&g.tensors[name]), "{name}");
+        }
+        let exp = crate::deepseek::mat::Mat::load_host(&head, "blk.2.ffn_up_exps.weight").unwrap();
+        assert_eq!(crate::gguf::exl3_slice(exp.expert_host(2, n_expert).data).unwrap().k2, 4);
+        drop(head);
 
         // 2. Verify embedded Pixtral vision opens fast via ClipModel::open (vision_only path) with all mapped tensors!
         assert_eq!(crate::vision::embedded(&path), Some(path.clone()));

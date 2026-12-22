@@ -368,6 +368,8 @@ flags work with the Qwen-family models only.
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
+- A NemoChonk Nano GGUF takes its MTP head from a Mistral 5 `.basalt` pack: the one given with `--mtp-model`, else the
+  only fitting pack in its folder when `--mtp N` is given. CUDA and a single slot only, up to 3 drafts.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
   drafts.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit

@@ -793,7 +793,7 @@ impl Engine {
     }
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
-        let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+        let mut g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena.enabled(), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
@@ -825,6 +825,7 @@ impl Engine {
         }
         if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
             self.ds_threads();
+            self.nemo_mtp(path, &mut g)?;
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
@@ -834,6 +835,21 @@ impl Engine {
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
         Ok(g)
+    }
+
+    /// The MTP head of a NemoChonk file that has none: `--mtp-model`, else with `--mtp N` the only `.basalt` pack next
+    /// to the model whose head fits.
+    fn nemo_mtp(&self, path: &Path, g: &mut Gguf) -> anyhow::Result<()> {
+        // `--mtp-model` alone drafts one token, as on the main engine.
+        let drafts = self.mtp.unwrap_or(self.mtp_model.is_some() as usize).min(3);
+        if !self.gpu || self.parallel > 1 || drafts == 0 { return Ok(()); }
+        if !g.has_nemo_mtp() {
+            let Some(p) = self.mtp_model.clone().or_else(|| find_nemo_mtp(path, g)) else { return Ok(()) };
+            g.attach_nemo_mtp(&p)?;
+            say!("MTP head: {}", p.display());
+        }
+        g.moe.nemo_drafts = drafts;
+        Ok(())
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
@@ -1414,13 +1430,24 @@ impl Engine {
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
-        if arch == rusting_strata::nemochonk::ARCH && g.tensors.contains_key("mtp.eh_proj") {
+        if arch == rusting_strata::nemochonk::ARCH && g.nemo_mtp().is_some() {
             if self.parallel > 1 || self.mtp.is_some_and(|n| n > 3) {
                 say!("NemoChonk: using {} drafts (up to 3, single slot only)", g.moe.nemo_drafts);
             }
-            if self.aux_model_path().is_some() || self.spec_type != "none" {
-                say!("NemoChonk uses only the inline MTP head, ignoring external drafts and --spec-type");
+            if self.draft_model.is_some() || self.spec_type != "none" {
+                say!("NemoChonk drafts only with its MTP head, ignoring --draft-model and --spec-type");
             }
+            if self.mtp_model.is_some() && g.has_nemo_mtp() {
+                say!("NemoChonk: this file has its own MTP head, ignoring --mtp-model");
+            }
+            return;
+        }
+        if arch == rusting_strata::nemochonk::ARCH && mtp {
+            let why = if self.parallel > 1 { "MTP needs a single slot (--parallel 1)" }
+                else if !self.gpu { "MTP needs --gpu" }
+                else if self.mtp == Some(0) { "--mtp 0" }
+                else { "this file has no MTP head and no single .basalt pack with one is next to it: give the pack with --mtp-model" };
+            say!("warning: NemoChonk decodes without drafts: {why}");
             return;
         }
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
@@ -4576,7 +4603,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: ($chunk)(&m),
         kv: &engine.kv,
-        mtp: if nemo && backend == "cuda" && g.tensors.contains_key("mtp.eh_proj") { g.moe.nemo_drafts } else { $mtp },
+        mtp: if nemo && backend == "cuda" && g.nemo_mtp().is_some() { g.moe.nemo_drafts } else { $mtp },
         tg,
         reps,
     };
@@ -5158,6 +5185,18 @@ fn find_mtp_head(model: &Path, g: &Gguf) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
         .filter(|p| p.file_name() != model.file_name() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
         .filter(|p| Gguf::head(p).is_ok_and(|h| fits(&h)))
+        .collect();
+    found.sort();
+    pick_mtp_head(model, found)
+}
+
+/// The Mistral 5 `.basalt` pack next to `model` whose MTP head fits it, when there is exactly one (or one named
+/// `mtp-<model>`). A later part of a split pack does not open on its own.
+fn find_nemo_mtp(model: &Path, g: &Gguf) -> Option<PathBuf> {
+    let dir = model.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name() != model.file_name() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("basalt")))
+        .filter(|p| Gguf::head(p).is_ok_and(|h| g.nemo_mtp_fits(&h).is_ok()))
         .collect();
     found.sort();
     pick_mtp_head(model, found)

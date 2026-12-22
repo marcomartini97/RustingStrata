@@ -152,6 +152,8 @@ pub struct Gguf {
     pub embedded_mmproj: Option<(PathBuf, u64, u64)>,
     /// Embedded drafter GGUF byte slice `(part_path, offset, bytes)` inside a `.basalt` pack (`dspark/gguf`, `dflash2`).
     pub embedded_drafter: Option<(PathBuf, u64, u64)>,
+    /// A NemoChonk MTP head taken from another file (`attach_nemo_mtp`).
+    nemo_mtp: Option<Box<Gguf>>,
     /// Keys registered in `STRIDED_EXPERTS` for this `Gguf`, removed on drop.
     strided_keys: Vec<(usize, usize)>,
     /// Keys registered in `EXL3_EXPERTS` and `EXL3_SLICES` for this `Gguf`, removed on drop.
@@ -641,6 +643,7 @@ impl Gguf {
             hf_tokenizer_json,
             embedded_mmproj,
             embedded_drafter,
+            nemo_mtp: None,
             strided_keys,
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
@@ -760,10 +763,47 @@ impl Gguf {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
+            nemo_mtp: None,
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
         })
+    }
+
+    /// Whether this file itself carries NemoChonk's MTP head (a Mistral 5 `.basalt` pack).
+    pub fn has_nemo_mtp(&self) -> bool { self.tensors.contains_key("mtp.eh_proj") }
+
+    /// The file NemoChonk's MTP head is read from: this one, or the one given to `attach_nemo_mtp`.
+    pub fn nemo_mtp(&self) -> Option<&Gguf> {
+        if self.has_nemo_mtp() { Some(self) } else { self.nemo_mtp.as_deref() }
+    }
+
+    /// Whether `head` holds an MTP head for this NemoChonk model: its own routed experts follow the same number of
+    /// target blocks, and both agree on the sizes the head shares with the target.
+    pub fn nemo_mtp_fits(&self, head: &Gguf) -> anyhow::Result<()> {
+        anyhow::ensure!(head.has_nemo_mtp(), "no Mistral 5 MTP head");
+        // A target converted with its (unused) MTP block counts it in `block_count`.
+        let blocks = |g: &Gguf| -> anyhow::Result<u64> {
+            let n = |k: &str| g.meta.get(&format!("nemochonk.{k}")).and_then(Value::as_u64);
+            Ok(n("block_count").context("nemochonk.block_count")?.saturating_sub(n("nextn_predict_layers").unwrap_or(0)))
+        };
+        let (a, b) = (blocks(self)?, blocks(head)?);
+        anyhow::ensure!(a == b, "the head belongs to a model of {b} blocks, this one has {a}");
+        for k in ["embedding_length", "vocab_size", "expert_count", "expert_used_count", "moe_latent_size"] {
+            let key = format!("nemochonk.{k}");
+            let (a, b) = (self.get(&key)?.as_u64(), head.get(&key)?.as_u64());
+            anyhow::ensure!(a == b, "{key} is {b:?} in the head's file and {a:?} in the model");
+        }
+        Ok(())
+    }
+
+    /// Draft with the MTP head of the `.basalt` pack at `path`. Only the head is opened.
+    pub fn attach_nemo_mtp(&mut self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::basalt::is_basalt_magic(path), "{}: NemoChonk takes its MTP head from a .basalt pack", path.display());
+        let head = crate::basalt::open_basalt_mtp_only(path)?;
+        self.nemo_mtp_fits(&head).with_context(|| format!("{}", path.display()))?;
+        self.nemo_mtp = Some(Box::new(head));
+        Ok(())
     }
 
     /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
@@ -847,6 +887,7 @@ impl Gguf {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
+            nemo_mtp: None,
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
@@ -1644,6 +1685,7 @@ mod tests {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
+            nemo_mtp: None,
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),

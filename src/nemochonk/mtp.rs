@@ -30,8 +30,10 @@ pub(super) struct Drafter<'a> {
 }
 
 impl<'a> Drafter<'a> {
+    /// `g`: the file with the `mtp.*` tensors, the target's own or a companion.
     pub(super) fn load(
         g: &'a Gguf,
+        drafts: usize,
         cfg: &Config,
         card: usize,
         output: &Mat,
@@ -52,7 +54,7 @@ impl<'a> Drafter<'a> {
             shape(g, &name, &[x, y, cfg.n_expert])?;
             Mat::load_host(g, &name)
         };
-        let depth = g.moe.nemo_drafts.min(3).min(
+        let depth = drafts.min(3).min(
             g.meta
                 .get("mistral5.nextn_depth")
                 .and_then(|v| v.as_u64())
@@ -296,17 +298,24 @@ impl Model<'_> {
 #[test]
 #[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack, STRATA_DS_GPU=1 and STRATA_DS_BACKEND=cuda"]
 fn checkpoint_reject_and_resume() -> Result<()> {
-    let path = std::env::var("STRATA_NEMO_MODEL")?;
-    let g = Gguf::open_with_moe_options(
-        path.as_ref(),
+    // With `STRATA_NEMO_GGUF`, that file is the target and the pack only gives its head.
+    let pack = std::env::var("STRATA_NEMO_MODEL")?;
+    let gguf = std::env::var("STRATA_NEMO_GGUF").ok();
+    let mut g = Gguf::open_with_moe_options(
+        gguf.as_ref().unwrap_or(&pack).as_ref(),
         crate::gguf::MoeOptions {
             arena: true,
             nemo_drafts: 3,
             ..Default::default()
         },
     )?;
+    if gguf.is_some() {
+        g.attach_nemo_mtp(pack.as_ref())?;
+    }
     let mut m = Model::new(&g)?;
-    mtp_cuda::check_checkpoint(&mut m)?;
+    if gguf.is_none() {
+        mtp_cuda::check_checkpoint(&mut m)?;
+    }
     let prefix = [1, 3, 2000, 4];
     for accepted in 0..=3 {
         m.reset();
@@ -359,5 +368,33 @@ fn checkpoint_reject_and_resume() -> Result<()> {
     m.prefill(&prefix);
     m.prefill(&[42]);
     assert_eq!(resumed, m.prefill(&[43]));
+    Ok(())
+}
+
+/// `STRATA_NEMO_GGUF` drafts with the head of the pack in `STRATA_NEMO_MODEL`: the header checks, the shapes and the
+/// bytes of a head opened on its own. Reads no target weights, so it runs next to a loaded model.
+#[test]
+#[ignore = "set STRATA_NEMO_GGUF to a NemoChonk GGUF without an MTP head and STRATA_NEMO_MODEL to a Mistral 5 Basalt pack"]
+fn companion_head_fits() -> Result<()> {
+    let mut g = Gguf::head(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
+    assert!(g.nemo_mtp().is_none());
+    g.attach_nemo_mtp(std::env::var("STRATA_NEMO_MODEL")?.as_ref())?;
+    let h = g.nemo_mtp().unwrap();
+    let bytes: usize = h.tensors.values().map(|t| h.bytes(t).len()).sum();
+    eprintln!("{} tensors, {} MiB", h.tensors.len(), bytes >> 20);
+    for (name, t) in &h.tensors {
+        eprintln!("{name} {:?} type {}", t.dims, t.ty);
+    }
+    for (name, dims) in [
+        ("mtp.eh_proj", [2 * D, D]),
+        ("mtp.q", [D, 4096]),
+        ("mtp.attn_out", [4096, D]),
+        ("mtp.shexp_up", [D, FF]),
+        ("mtp.moe_lat_down", [D, LAT]),
+    ] {
+        shape(h, name, &dims)?;
+    }
+    shape(h, "blk.40.ffn_up_exps.weight", &[LAT, FF, 512])?;
+    assert!(mat::vec_f32(h, "mtp.norm")?.iter().all(|v| v.is_finite() && *v != 0.));
     Ok(())
 }
