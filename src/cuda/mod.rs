@@ -21,14 +21,14 @@ pub(crate) const QTYPES: [GgmlType; 32] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, MXFP8, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 115] = [
+pub(crate) const KERNELS: [&str; 116] = [
     "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next", "nemo_attn_turbo4_tc", "tq_wht_128",
     "lora_a", "lora_b", "ds_rope", "ds_turbo4_gather", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "idx_pick", "idx_maxima", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_rope_pixtral", "vit_attn_tc_80", "vit_attn_tc_128",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "idx_pick", "idx_maxima", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_rope_pixtral", "vit_kv16", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -3077,8 +3077,12 @@ impl Backend for Gpu {
         // Turing RTX and sm_80+: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps the scalar one).
         let tc = [80, 128].into_iter().find(|&p| hd <= p);
         if let Some(p) = tc.filter(|_| self.vit_tc && hd % 4 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none()) {
+            // `out` has the size of k and v as f16. The kernel reads them there, so its result goes to `k` first.
+            launch!(self, "vit_kv16", cfg((n as u32, 1), 256, 0), k, v, out, n as i32, nh as i32, hd as i32);
             launch!(self, &format!("vit_attn_tc_{p}"), cfg((n.div_ceil(64) as u32, nh as u32), 128, 0),
-                q, k, v, out, n as i32, nh as i32, hd as i32, scale);
+                q, out, k, n as i32, nh as i32, hd as i32, scale);
+            // SAFETY: both are [n][nh][hd] f32 buffers of the caller, copied on the main stream after the kernel.
+            unsafe { result::memcpy_dtod_async(out, k, 4 * n * nh * hd, self.stream.cu_stream()) }?;
             return Ok(());
         }
         // K and V reuse the same shared-memory slab, so hd up to 128 fits inside 48 KiB on every SM.

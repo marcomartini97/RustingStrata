@@ -814,6 +814,7 @@ pub trait Backend: Send {
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
     /// Pixtral 2D vision RoPE on x [n][nh][hd] in row-major patch order (width `pw`), height even freqs / width odd freqs.
     fn vit_rope_pixtral(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _pw: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope_pixtral not implemented", self.name()) }
+    /// Vision attention, `[n][nh][hd]` f32. `k` may be overwritten.
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
     fn ink_pool(&self) -> bool { false }

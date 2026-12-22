@@ -4695,12 +4695,29 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
     }
 }
 
+// K and V of vit_attn_tc_* as f16, one head after another ([nh][n][hd], K then V): every block reads all of both, so
+// the f32 copies cost twice the memory traffic. One block a row.
+extern "C" __global__ void vit_kv16(const float* k, const float* v, u16* dst, int n, int nh, int hd) {
+#if !STRATA_HIP && __CUDA_ARCH__ >= 750 && !MMA_FMA
+    const int r = blockIdx.x, c4 = hd >> 2;
+    const size_t ld = (size_t)nh * hd, half = (size_t)n * ld;
+    for (int i = threadIdx.x; i < 2 * nh * c4; i += blockDim.x) {
+        const int s = i / (nh * c4), j = i - s * nh * c4, h = j / c4, d = (j - h * c4) * 4;
+        const float4 x = *(const float4*)((s ? v : k) + r * ld + h * hd + d);
+        u32* p = (u32*)(dst + s * half + ((size_t)h * n + r) * hd + d);
+        p[0] = h2pack(x.x, x.y);
+        p[1] = h2pack(x.z, x.w);
+    }
+#endif
+}
+
 // vit_attn on the tensor cores (Turing RTX and sm_80+): flash attention over f16 copies of q, k and v, f32 softmax and output.
+// `kv` is vit_kv16's output.
 // A block takes 64 query rows of head blockIdx.y (16 a warp) and walks the keys 32 at a time, as attn_prefill_t's
 // mma16816 path but without a mask (only the keys past n) and with the head padded to HP (a multiple of 16) by zero
 // columns. hd % 4 == 0 (float4 loads). Other GPUs, and HIP, run the scalar vit_attn (the launcher picks).
 template <int HP>
-__device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
+__device__ __forceinline__ void vit_attn_tc_t(const float* q, const u16* kv, float* out, int n, int nh, int hd, float scale) {
 #if !STRATA_HIP && __CUDA_ARCH__ >= 750 && !MMA_FMA
     constexpr int BQ = 64, BK = 32, PQ = HP + 8;
     __shared__ __align__(16) u16 qs[BQ * PQ], ks[BK * PQ], vs[BK * PQ];
@@ -4725,6 +4742,25 @@ __device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, co
             p[1] = h2pack(x.z * mul, x.w * mul);
         }
     };
+    // A thread's 8-byte pieces of one K and one V tile. All loads go out before the first is needed, and the next tile's
+    // before this one is multiplied: one at a time their latency was most of the kernel.
+    constexpr int NL = BK * (HP / 4) / 128;
+    auto fetch = [&](uint2* dst, const u16* src, int r0) {
+#pragma unroll
+        for (int j = 0; j < NL; j++) {
+            const int i = tid + 128 * j, r = i / c4, d = (i - r * c4) * 4;
+            dst[j] = i < BK * c4 && r0 + r < n ? *(const uint2*)(src + (size_t)(r0 + r) * hd + d) : make_uint2(0u, 0u);
+        }
+    };
+    auto store = [&](u16* dst, const uint2* src) {
+#pragma unroll
+        for (int j = 0; j < NL; j++) {
+            const int i = tid + 128 * j, r = i / c4, d = (i - r * c4) * 4;
+            if (i < BK * c4) *(uint2*)(dst + r * PQ + d) = src[j];
+        }
+    };
+    const u16* kh = kv + (size_t)h * n * hd;
+    const u16* vh = kh + (size_t)n * ld;
     tile(qs, q, q0, BQ, scale);
     __syncthreads();
     u32 a[HP / 16][4];
@@ -4733,11 +4769,16 @@ __device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, co
     float o[HP / 8][4], m[2] = {__int_as_float(0xff800000), __int_as_float(0xff800000)}, l[2] = {0.f, 0.f};
 #pragma unroll
     for (int d = 0; d < HP / 8; d++) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
+    uint2 nk[NL], nv[NL];
+    fetch(nk, kh, 0);
+    fetch(nv, vh, 0);
     for (int k0 = 0; k0 < n; k0 += BK) {
         __syncthreads();
-        tile(ks, k, k0, BK, 1.f);
-        tile(vs, v, k0, BK, 1.f);
+        store(ks, nk);
+        store(vs, nv);
         __syncthreads();
+        fetch(nk, kh, k0 + BK);
+        fetch(nv, vh, k0 + BK);
         float s[BK / 8][4];
 #pragma unroll
         for (int nt = 0; nt < BK / 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
@@ -4804,11 +4845,11 @@ __device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, co
     }
 #endif
 }
-extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_80(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
-    vit_attn_tc_t<80>(q, k, v, out, n, nh, hd, scale);
+extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_80(const float* q, const u16* kv, float* out, int n, int nh, int hd, float scale) {
+    vit_attn_tc_t<80>(q, kv, out, n, nh, hd, scale);
 }
-extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_128(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
-    vit_attn_tc_t<128>(q, k, v, out, n, nh, hd, scale);
+extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_128(const float* q, const u16* kv, float* out, int n, int nh, int hd, float scale) {
+    vit_attn_tc_t<128>(q, kv, out, n, nh, hd, scale);
 }
 
 // Inkling 2 decode, after ink_route: the expert pool lookup of the k routed experts (slots[j] = table[ids[j]], -1 =
