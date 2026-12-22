@@ -1,6 +1,6 @@
 //! Text chat reuse for one fast CPU runner. Attention appends to the live KV vectors,
 //! so a checkpoint only needs their lengths. DeltaNet and PLE overwrite their state.
-use rusting_strata::{model::{LayerState, Model, State}, term};
+use crate::{model::{LayerState, Model, State}, term};
 
 enum Layer {
     Delta { conv: Vec<f32>, s: Vec<f32> },
@@ -60,7 +60,7 @@ impl Checkpoint {
     }
 }
 
-pub(super) struct Cache {
+pub struct Cache {
     budget: usize,
     owner: u64,
     tokens: Vec<u32>,
@@ -69,13 +69,13 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn new(budget: usize) -> Self {
+    pub fn new(budget: usize) -> Self {
         Self { budget, owner: 0, tokens: Vec::new(), system: None, prompt: None }
     }
 
-    pub(super) fn clear(&mut self) { *self = Self { owner: self.owner, ..Self::new(self.budget) }; }
+    pub fn clear(&mut self) { *self = Self { owner: self.owner, ..Self::new(self.budget) }; }
 
-    pub(super) fn set_owner(&mut self, owner: u64) {
+    pub fn set_owner(&mut self, owner: u64) {
         if self.owner != owner {
             self.clear();
             self.owner = owner;
@@ -83,7 +83,7 @@ impl Cache {
     }
 
     /// Record only tokens actually fed to the model, including any forced thinking delimiters.
-    pub(super) fn fed(&mut self, token: u32) {
+    pub fn fed(&mut self, token: u32) {
         if !self.tokens.is_empty() { self.tokens.push(token); }
     }
 
@@ -102,7 +102,7 @@ impl Cache {
         0
     }
 
-    pub(super) fn chat(&mut self, m: &Model, st: &mut State, ids: &[u32], sys: usize, live: &mut term::Live)
+    pub fn chat(&mut self, m: &Model, st: &mut State, ids: &[u32], sys: usize, live: &mut term::Live)
         -> (Vec<f32>, usize)
     {
         let reused = self.resume(st, ids);
@@ -140,7 +140,7 @@ impl Cache {
 impl Cache {
     /// `chat` for a prompt with images: `keys` are its rows as `Prompt::cache_keys` names them, so a row of another
     /// image never matches. Reuses the live sequence or the last prompt's checkpoint, and prefills the rest.
-    pub(super) fn chat_image(&mut self, m: &Model, st: &mut State, p: &rusting_strata::vision::Prompt,
+    pub fn chat_image(&mut self, m: &Model, st: &mut State, p: &crate::vision::Prompt,
                              embs: &[Vec<Vec<f32>>], keys: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)>
     {
         let reused = self.resume(st, keys);
@@ -156,7 +156,7 @@ impl Cache {
         }
         self.prompt = None;
         self.system = self.system.take().filter(|s| s.pos <= reused);
-        let logits = rusting_strata::vision::feed_prompt_from(m, st, p, embs, st.pos)?;
+        let logits = crate::vision::feed_prompt_from(m, st, p, embs, st.pos)?;
         if self.budget > 0 {
             self.tokens.clear();
             self.tokens.extend_from_slice(keys);
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn qwen4_resumed_logits_match_fresh_prefill() {
         let Some(path) = std::env::var_os("STRATA_QWEN4") else { return };
-        let g = rusting_strata::gguf::Gguf::open(path.as_ref()).unwrap();
+        let g = crate::gguf::Gguf::open(path.as_ref()).unwrap();
         let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
         // Exercise QSA in a short conversation, including rewind into a partial pool.
         m.cfg.idx_top_k = 4;
