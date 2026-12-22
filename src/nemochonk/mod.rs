@@ -810,6 +810,7 @@ impl Delta<'_> {
 }
 
 impl Attention<'_> {
+    /// The positions each token from `dense` on attends, ascending: the indexer's `top` best of those before it.
     fn select_sparse(
         &self,
         x: &[f32],
@@ -839,8 +840,11 @@ impl Attention<'_> {
             Some(pw) => pw[dense * 4..].to_vec(),
             None => rows(&self.proj, long),
         };
+        // The layer address is stable across appends. A reset must invalidate the device
+        // prefix even when the first 2048 tokens never called the indexer.
         let key = self as *const _ as usize;
         let start = if base <= top { 0 } else { base };
+        // Bound score scratch at long contexts and return only selected positions.
         let nk = base + nt;
         let tile = (mat::dev::SCRATCH / nk).max(1);
         for lo in (0..nt - dense).step_by(tile) {
@@ -1001,125 +1005,30 @@ impl Attention<'_> {
             }
         }
         let dense = top.saturating_sub(base).min(nt);
-        let mut selections = Vec::new();
-        if dense < nt {
-            let long = &x[dense * D..];
-            let mut norm = long.to_vec();
-            if nt - dense >= 16 {
-                norm.par_chunks_exact_mut(D)
-                    .with_min_len(8)
-                    .for_each(|u| layer_norm(u, &self.qn, &self.qb));
-            } else {
-                for u in norm.chunks_exact_mut(D) {
-                    layer_norm(u, &self.qn, &self.qb);
-                }
-            }
-            let q = rows(&self.iq, &norm);
-            let w = match proj_w {
-                Some(pw) => pw[dense * 4..].to_vec(),
-                None => rows(&self.proj, long),
-            };
-            // The layer address is stable across appends. A reset must invalidate the device
-            // prefix even when the first 2048 tokens never called the indexer.
-            let key = self as *const _ as usize;
-            let start = if base <= top { 0 } else { base };
-            // Bound score scratch at long contexts and return only selected positions.
-            let nk = base + nt;
-            let tile = (mat::dev::SCRATCH / nk).max(1);
-            for lo in (0..nt - dense).step_by(tile) {
-                let hi = (lo + tile).min(nt - dense);
-                let first = base + dense + lo;
-                let new = if lo == 0 { start } else { nk };
-                let qt = &q[lo * 4 * K..hi * 4 * K];
-                let wt = &w[lo * 4..hi * 4];
-                if let Some(ids) = mat::dev::get().and_then(|d| {
-                    d.lock().unwrap().idx_topk_on(
-                        0,
-                        key,
-                        new,
-                        &self.index,
-                        qt,
-                        wt,
-                        4,
-                        K,
-                        first,
-                        1,
-                        top,
-                        1,
-                        0,
-                        &[],
-                    )
-                }) {
-                    if hi - lo >= 16 {
-                        selections.par_extend(ids.par_chunks_exact(top).with_min_len(8).map(|row| {
-                            let mut ids: Vec<_> = row.iter().map(|&i| i as usize).collect();
-                            ids.sort_unstable();
-                            ids
-                        }));
-                    } else {
-                        selections.extend(ids.chunks_exact(top).map(|row| {
-                            let mut ids: Vec<_> = row.iter().map(|&i| i as usize).collect();
-                            ids.sort_unstable();
-                            ids
-                        }));
-                    }
-                    continue;
-                }
-                let scores = mat::dev::get().and_then(|d| {
-                    d.lock()
-                        .unwrap()
-                        .idx_score_on(0, key, new, &self.index, qt, wt, 4, K, first, 1)
-                });
-                let batch: Vec<_> = (lo..hi)
-                    .into_par_iter()
-                    .map(|t| {
-                        let n = base + dense + t + 1;
-                        let mut ids = if let Some(scores) = &scores {
-                            ops::top_indices(&scores[(t - lo) * nk..][..n], top)
-                        } else {
-                            let q = &q[t * 4 * K..][..4 * K];
-                            let w = &w[t * 4..][..4];
-                            let scores: Vec<f32> = self.index[..n * K]
-                                .par_chunks_exact(K)
-                                .map(|k| {
-                                    q.chunks_exact(K)
-                                        .zip(w)
-                                        .map(|(h, a)| dot(h, k).max(0.) * a)
-                                        .sum()
-                                })
-                                .collect();
-                            ops::top_indices(&scores, top)
-                        };
-                        ids.sort_unstable();
-                        ids
-                    })
-                    .collect();
-                selections.extend(batch);
-            }
-            if dense == 0
-                && nt >= 32
-                && let (kv::Cache::Half(k), kv::Cache::Half(v)) = (&self.keys, &self.values)
-                && matches!(mat::dev_info(), Some(("cuda" | "hip", ..)))
-            {
-                use half::slice::HalfFloatSliceExt;
-                let queries: Vec<_> = qkv
-                    .chunks_exact(4608)
-                    .flat_map(|z| z[..4096].iter().copied())
-                    .collect();
-                let ids: Vec<_> = selections.iter().flatten().map(|&i| i as u32).collect();
-                if let Some(y) = mat::attn_sel(
-                    &queries,
-                    k.reinterpret_cast(),
-                    v.reinterpret_cast(),
-                    &ids,
-                    &vec![top as i32; nt],
-                    nt,
-                    16,
-                    1,
-                    256,
-                ) {
-                    return y;
-                }
+        let selections = self.select_sparse(x, base, nt, dense, top, proj_w);
+        if dense == 0
+            && nt >= 32
+            && let (kv::Cache::Half(k), kv::Cache::Half(v)) = (&self.keys, &self.values)
+            && matches!(mat::dev_info(), Some(("cuda" | "hip", ..)))
+        {
+            use half::slice::HalfFloatSliceExt;
+            let queries: Vec<_> = qkv
+                .chunks_exact(4608)
+                .flat_map(|z| z[..4096].iter().copied())
+                .collect();
+            let ids: Vec<_> = selections.iter().flatten().map(|&i| i as u32).collect();
+            if let Some(y) = mat::attn_sel(
+                &queries,
+                k.reinterpret_cast(),
+                v.reinterpret_cast(),
+                &ids,
+                &vec![top as i32; nt],
+                nt,
+                16,
+                1,
+                256,
+            ) {
+                return y;
             }
         }
         if let Some(y) = self.turbo_attention(&qkv, base, top, &selections) {

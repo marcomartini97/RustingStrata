@@ -531,6 +531,155 @@ pub(super) unsafe fn dot_dynamic_r4<const WITH_BIAS: bool>(
     target_feature = "avx512bw",
     target_feature = "avx512vnni"
 ))]
+/// One expert for a batch of tokens in tiles of 16: `up`, the activation and its quantization, `down`. `up4` and `down4`
+/// multiply four rows of their matrix's format with the tiles (`up` with the bias of signed inputs).
+#[inline(always)]
+pub(super) fn run_tiles(
+    (up, up_scale): (&[u8], f32),
+    (down, down_scale): (&[u8], f32),
+    (lat, ff): (usize, usize),
+    inputs: &[&[Q8K]],
+    scratch: &mut ExpertScratch,
+    out: &mut [f32],
+    up4: impl Fn(&[u8], &[&[Group16U]], &mut [[[f32; 16]; 4]]),
+    down4: impl Fn(&[u8], &[&[Group16U]], &mut [[[f32; 16]; 4]]),
+) {
+    let (n_tok, up_stride, down_stride) = (inputs.len(), up.len() / ff, down.len() / lat);
+    let nt = n_tok.div_ceil(16);
+    let lat_g = lat / 256;
+    let ff_g = ff / 256;
+    // Pack up inputs (Q8K signed i8 -> unsigned i8 ^ 0x80) into reusable scratch tiles.
+    for (t, chunk) in inputs.chunks(16).enumerate() {
+        for g in 0..lat_g {
+            let dst = &mut scratch.up_tiles[t][g];
+            if chunk.len() < 16 {
+                dst.scale = [0.; 16];
+                for j in 0..8 {
+                    for k in 0..8 {
+                        dst.q[j][k] = [[0x80; 4]; 16];
+                    }
+                }
+            }
+            for (u, input) in chunk.iter().enumerate() {
+                let x = &input[g];
+                dst.scale[u] = x.d;
+                for j in 0..8 {
+                    for k in 0..8 {
+                        let p = j * 32 + k * 4;
+                        dst.q[j][k][u] = [
+                            (x.qs[p] as u8) ^ 0x80,
+                            (x.qs[p + 1] as u8) ^ 0x80,
+                            (x.qs[p + 2] as u8) ^ 0x80,
+                            (x.qs[p + 3] as u8) ^ 0x80,
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    let mut up_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
+    for t in 0..nt {
+        up_refs_buf[t] = scratch.up_tiles[t].as_slice();
+    }
+    let up_refs = &up_refs_buf[..nt];
+    let mut vals = [[[0f32; 16]; 4]; MAX_FUSED / 16];
+    unsafe {
+        let v_up_scale = _mm512_set1_ps(up_scale);
+        let zero = _mm512_setzero_ps();
+        let inv255 = _mm512_set1_ps(1.0 / 255.0);
+        let c255 = _mm512_set1_ps(255.0);
+        for g in 0..ff_g {
+            let row_base = g * 256;
+            let mut amax = [zero; MAX_FUSED / 16];
+            for r0 in (0..256).step_by(4) {
+                let w = &up[(row_base + r0) * up_stride..(row_base + r0 + 4) * up_stride];
+                up4(w, up_refs, &mut vals[..nt]);
+                for t in 0..nt {
+                    for r in 0..4 {
+                        let v = _mm512_mul_ps(_mm512_loadu_ps(vals[t][r].as_ptr()), v_up_scale);
+                        let a = activate16(v);
+                        amax[t] = _mm512_max_ps(amax[t], a);
+                        _mm512_storeu_ps(scratch.strip[t][r0 + r].as_mut_ptr(), a);
+                    }
+                }
+            }
+            // Quantize non-negative activations directly into down's u8 [0..=255] tiles (zero bias!).
+            for t in 0..nt {
+                let grp = &mut scratch.down_tiles[t][g];
+                let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(amax[t], zero);
+                let scale = _mm512_mul_ps(amax[t], inv255);
+                let inv = _mm512_maskz_div_ps(pos, c255, amax[t]);
+                _mm512_store_ps(grp.scale.as_mut_ptr(), scale);
+                for j in 0..8 {
+                    for k in 0..8 {
+                        let rb = j * 32 + k * 4;
+                        let c255i = _mm512_set1_epi32(255);
+                        let q0 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q1 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 1].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q2 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 2].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let q3 = _mm512_min_epi32(
+                            _mm512_cvtps_epi32(_mm512_mul_ps(
+                                _mm512_loadu_ps(scratch.strip[t][rb + 3].as_ptr()),
+                                inv,
+                            )),
+                            c255i,
+                        );
+                        let packed = _mm512_or_si512(
+                            _mm512_or_si512(q0, _mm512_slli_epi32::<8>(q1)),
+                            _mm512_or_si512(
+                                _mm512_slli_epi32::<16>(q2),
+                                _mm512_slli_epi32::<24>(q3),
+                            ),
+                        );
+                        _mm512_store_si512(grp.q[j][k].as_mut_ptr().cast(), packed);
+                    }
+                }
+            }
+        }
+        let mut down_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
+        for t in 0..nt {
+            down_refs_buf[t] = scratch.down_tiles[t].as_slice();
+        }
+        let down_refs = &down_refs_buf[..nt];
+        for r0 in (0..lat).step_by(4) {
+            let w = &down[r0 * down_stride..(r0 + 4) * down_stride];
+            down4(w, down_refs, &mut vals[..nt]);
+            for t in 0..nt {
+                let base = t * 16;
+                let cnt = n_tok.saturating_sub(base).min(16);
+                for r in 0..4 {
+                    for u in 0..cnt {
+                        out[(base + u) * lat + r0 + r] = vals[t][r][u] * down_scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
 pub(crate) fn run_expert_fused(
     up: &[u8],
     up_scale: f32,
@@ -628,134 +777,9 @@ pub(crate) fn run_expert_fused(
         }
         return;
     }
-    let nt = n_tok.div_ceil(16);
-    let lat_g = lat / 256;
-    let ff_g = ff / 256;
-    // Pack up inputs (Q8K signed i8 -> unsigned i8 ^ 0x80) into reusable scratch tiles.
-    for (t, chunk) in inputs.chunks(16).enumerate() {
-        for g in 0..lat_g {
-            let dst = &mut scratch.up_tiles[t][g];
-            if chunk.len() < 16 {
-                dst.scale = [0.; 16];
-                for j in 0..8 {
-                    for k in 0..8 {
-                        dst.q[j][k] = [[0x80; 4]; 16];
-                    }
-                }
-            }
-            for (u, input) in chunk.iter().enumerate() {
-                let x = &input[g];
-                dst.scale[u] = x.d;
-                for j in 0..8 {
-                    for k in 0..8 {
-                        let p = j * 32 + k * 4;
-                        dst.q[j][k][u] = [
-                            (x.qs[p] as u8) ^ 0x80,
-                            (x.qs[p + 1] as u8) ^ 0x80,
-                            (x.qs[p + 2] as u8) ^ 0x80,
-                            (x.qs[p + 3] as u8) ^ 0x80,
-                        ];
-                    }
-                }
-            }
-        }
-    }
-    let mut up_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
-    for t in 0..nt {
-        up_refs_buf[t] = scratch.up_tiles[t].as_slice();
-    }
-    let up_refs = &up_refs_buf[..nt];
-    let mut vals = [[[0f32; 16]; 4]; MAX_FUSED / 16];
-    unsafe {
-        let v_up_scale = _mm512_set1_ps(up_scale);
-        let zero = _mm512_setzero_ps();
-        let inv255 = _mm512_set1_ps(1.0 / 255.0);
-        let c255 = _mm512_set1_ps(255.0);
-        for g in 0..ff_g {
-            let row_base = g * 256;
-            let mut amax = [zero; MAX_FUSED / 16];
-            for r0 in (0..256).step_by(4) {
-                let w = &up[(row_base + r0) * up_stride..(row_base + r0 + 4) * up_stride];
-                dot_dynamic_r4::<true>(w, up_stride, up_refs, &mut vals[..nt]);
-                for t in 0..nt {
-                    for r in 0..4 {
-                        let v = _mm512_mul_ps(_mm512_loadu_ps(vals[t][r].as_ptr()), v_up_scale);
-                        let a = activate16(v);
-                        amax[t] = _mm512_max_ps(amax[t], a);
-                        _mm512_storeu_ps(scratch.strip[t][r0 + r].as_mut_ptr(), a);
-                    }
-                }
-            }
-            // Quantize non-negative activations directly into down's u8 [0..=255] tiles (zero bias!).
-            for t in 0..nt {
-                let grp = &mut scratch.down_tiles[t][g];
-                let pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(amax[t], zero);
-                let scale = _mm512_mul_ps(amax[t], inv255);
-                let inv = _mm512_maskz_div_ps(pos, c255, amax[t]);
-                _mm512_store_ps(grp.scale.as_mut_ptr(), scale);
-                for j in 0..8 {
-                    for k in 0..8 {
-                        let rb = j * 32 + k * 4;
-                        let c255i = _mm512_set1_epi32(255);
-                        let q0 = _mm512_min_epi32(
-                            _mm512_cvtps_epi32(_mm512_mul_ps(
-                                _mm512_loadu_ps(scratch.strip[t][rb].as_ptr()),
-                                inv,
-                            )),
-                            c255i,
-                        );
-                        let q1 = _mm512_min_epi32(
-                            _mm512_cvtps_epi32(_mm512_mul_ps(
-                                _mm512_loadu_ps(scratch.strip[t][rb + 1].as_ptr()),
-                                inv,
-                            )),
-                            c255i,
-                        );
-                        let q2 = _mm512_min_epi32(
-                            _mm512_cvtps_epi32(_mm512_mul_ps(
-                                _mm512_loadu_ps(scratch.strip[t][rb + 2].as_ptr()),
-                                inv,
-                            )),
-                            c255i,
-                        );
-                        let q3 = _mm512_min_epi32(
-                            _mm512_cvtps_epi32(_mm512_mul_ps(
-                                _mm512_loadu_ps(scratch.strip[t][rb + 3].as_ptr()),
-                                inv,
-                            )),
-                            c255i,
-                        );
-                        let packed = _mm512_or_si512(
-                            _mm512_or_si512(q0, _mm512_slli_epi32::<8>(q1)),
-                            _mm512_or_si512(
-                                _mm512_slli_epi32::<16>(q2),
-                                _mm512_slli_epi32::<24>(q3),
-                            ),
-                        );
-                        _mm512_store_si512(grp.q[j][k].as_mut_ptr().cast(), packed);
-                    }
-                }
-            }
-        }
-        let mut down_refs_buf: [&[Group16U]; MAX_FUSED / 16] = [&[]; MAX_FUSED / 16];
-        for t in 0..nt {
-            down_refs_buf[t] = scratch.down_tiles[t].as_slice();
-        }
-        let down_refs = &down_refs_buf[..nt];
-        for r0 in (0..lat).step_by(4) {
-            let w = &down[r0 * down_stride..(r0 + 4) * down_stride];
-            dot_dynamic_r4::<false>(w, down_stride, down_refs, &mut vals[..nt]);
-            for t in 0..nt {
-                let base = t * 16;
-                let cnt = n_tok.saturating_sub(base).min(16);
-                for r in 0..4 {
-                    for u in 0..cnt {
-                        out[(base + u) * lat + r0 + r] = vals[t][r][u] * down_scale;
-                    }
-                }
-            }
-        }
-    }
+    run_tiles((up, up_scale), (down, down_scale), (lat, ff), inputs, scratch, out,
+        |w, x, y| unsafe { dot_dynamic_r4::<true>(w, up_stride, x, y) },
+        |w, x, y| unsafe { dot_dynamic_r4::<false>(w, down_stride, x, y) });
 }
 
 #[test]

@@ -1147,7 +1147,7 @@ impl Device {
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let (c, pos0, nt) = (&m.cfg, m.toks.len(), seq.len());
         ensure!(nt > 0 && pos0 + nt <= m.max_ctx, "prefill_chunk: invalid range {pos0} + {nt}");
-        let (n, core) = (c.n_embd, c.loop_end - c.loop_start);
+        let n = c.n_embd;
         let t0 = std::time::Instant::now();
         let mut cur_host = vec![0f32; nt * n];
         let mut emb = vec![0f32; n];
@@ -1171,54 +1171,7 @@ impl Device {
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
-        let mut nb = 0usize;
-        let mut visit = 0usize;
-        for il in 0..c.loop_start {
-            if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-            visit += 1;
-            self.prefill_layer(m, il, il, false, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
-        }
-        {
-            let d = dev::get().unwrap().lock().unwrap();
-            let be = &*d.parts[0].be;
-            let pf = self.pf.as_ref().unwrap();
-            let o = pf.buf.addr();
-            be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.prelude - o) as usize, 4 * nt * n)?;
-        }
-        let n_pre = nb;
-        for pass in 0..c.loop_count {
-            let n_bank = nb.saturating_sub(n_pre + 1);
-            if pass > 0 {
-                let d = dev::get().unwrap().lock().unwrap();
-                let be = &*d.parts[0].be;
-                let pf = self.pf.as_ref().unwrap();
-                let o = pf.buf.addr();
-                if n_bank > 0 {
-                    be.dtod(&pf.buf, (pf.p.blocks - o) as usize + 4 * (n_pre + 1) * nt * n,
-                            &pf.buf, (pf.p.bank - o) as usize, 4 * n_bank * nt * n)?;
-                }
-                be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.outb - o) as usize, 4 * nt * n)?;
-                be.dtod(&pf.buf, (pf.p.prelude - o) as usize, &pf.buf, (cur_a - o) as usize, 4 * nt * n)?;
-                nb = n_pre;
-            }
-            for ip in c.loop_start..c.loop_end {
-                let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
-                if pass > 0 {
-                    let d = dev::get().unwrap().lock().unwrap();
-                    let be = &*d.parts[0].be;
-                    let pf = self.pf.as_ref().unwrap();
-                    be.ink_mix_n(pf.p.bank, n_bank, pf.p.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, pf.p.msg, n, nt)?;
-                }
-                if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-                visit += 1;
-                self.prefill_layer(m, il, ip, pass > 0, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
-            }
-        }
-        for il in c.loop_end..c.n_layer {
-            if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-            visit += 1;
-            self.prefill_layer(m, il, il, false, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
-        }
+        let nb = self.all_layers(m, pos0, nt, false, capture_dspark, &mut cur_a, &mut x_a)?;
         let dspark_feats = if capture_dspark {
             let d = dev::get().unwrap().lock().unwrap();
             let be = &*d.parts[0].be;
@@ -1254,6 +1207,63 @@ impl Device {
         Ok((logits, dspark_feats))
     }
 
+    /// The layers and the loop passes on the `nt` rows at `cur_a` (moved, with `x_a`, by the layers' buffer swaps), one device
+    /// lock at a time. Returns how many block outputs the final mix reads.
+    #[allow(clippy::too_many_arguments)]
+    fn all_layers(&mut self, m: &Inkling2Model, pos0: usize, nt: usize, verify: bool, capture_dspark: bool, cur_a: &mut u64, x_a: &mut u64) -> Result<usize> {
+        let (c, n) = (&m.cfg, m.cfg.n_embd);
+        let core = c.loop_end - c.loop_start;
+        let mut nb = 0usize;
+        let mut visit = 0usize;
+        for il in 0..c.loop_start {
+            if capture_dspark { self.record_dspark_visit(visit, *cur_a, nt, n)?; }
+            visit += 1;
+            self.prefill_layer(m, il, il, false, pos0, nt, verify, &mut nb, cur_a, x_a)?;
+        }
+        {
+            let d = dev::get().unwrap().lock().unwrap();
+            let be = &*d.parts[0].be;
+            let pf = self.pf.as_ref().unwrap();
+            let o = pf.buf.addr();
+            be.dtod(&pf.buf, (*cur_a - o) as usize, &pf.buf, (pf.p.prelude - o) as usize, 4 * nt * n)?;
+        }
+        let n_pre = nb;
+        for pass in 0..c.loop_count {
+            let n_bank = nb.saturating_sub(n_pre + 1);
+            if pass > 0 {
+                let d = dev::get().unwrap().lock().unwrap();
+                let be = &*d.parts[0].be;
+                let pf = self.pf.as_ref().unwrap();
+                let o = pf.buf.addr();
+                if n_bank > 0 {
+                    be.dtod(&pf.buf, (pf.p.blocks - o) as usize + 4 * (n_pre + 1) * nt * n,
+                            &pf.buf, (pf.p.bank - o) as usize, 4 * n_bank * nt * n)?;
+                }
+                be.dtod(&pf.buf, (*cur_a - o) as usize, &pf.buf, (pf.p.outb - o) as usize, 4 * nt * n)?;
+                be.dtod(&pf.buf, (pf.p.prelude - o) as usize, &pf.buf, (*cur_a - o) as usize, 4 * nt * n)?;
+                nb = n_pre;
+            }
+            for ip in c.loop_start..c.loop_end {
+                let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+                if pass > 0 {
+                    let d = dev::get().unwrap().lock().unwrap();
+                    let be = &*d.parts[0].be;
+                    let pf = self.pf.as_ref().unwrap();
+                    be.ink_mix_n(pf.p.bank, n_bank, pf.p.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, pf.p.msg, n, nt)?;
+                }
+                if capture_dspark { self.record_dspark_visit(visit, *cur_a, nt, n)?; }
+                visit += 1;
+                self.prefill_layer(m, il, ip, pass > 0, pos0, nt, verify, &mut nb, cur_a, x_a)?;
+            }
+        }
+        for il in c.loop_end..c.n_layer {
+            if capture_dspark { self.record_dspark_visit(visit, *cur_a, nt, n)?; }
+            visit += 1;
+            self.prefill_layer(m, il, il, false, pos0, nt, verify, &mut nb, cur_a, x_a)?;
+        }
+        Ok(nb)
+    }
+
     /// Run `1 <= nt <= VERIFY_MAX` candidate tokens `[anchor, drafts..]` on the GPU in a single batched pass,
     /// returning all `nt` logit vectors (`[nt][c.n_vocab]`) and optional DSpark target features (`[4][nt][n_embd]`).
     /// Call `commit_verify(m, pos0, keep, nt)` afterwards to commit the `keep` (`1..=nt`) accepted tokens.
@@ -1265,7 +1275,7 @@ impl Device {
     ) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>)> {
         let (c, pos0, nt) = (&m.cfg, m.toks.len(), toks.len());
         ensure!(nt > 0 && nt <= VERIFY_MAX && pos0 + nt <= m.max_ctx, "verify_forward: invalid range {pos0} + {nt}");
-        let (n, core) = (c.n_embd, c.loop_end - c.loop_start);
+        let n = c.n_embd;
         let h_total = hists(c).1;
         let t0 = std::time::Instant::now();
         let mut cur_host = vec![0f32; nt * n];
@@ -1288,54 +1298,7 @@ impl Device {
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
-        let mut nb = 0usize;
-        let mut visit = 0usize;
-        for il in 0..c.loop_start {
-            if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-            visit += 1;
-            self.prefill_layer(m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
-        }
-        {
-            let d = dev::get().unwrap().lock().unwrap();
-            let be = &*d.parts[0].be;
-            let pf = self.pf.as_ref().unwrap();
-            let o = pf.buf.addr();
-            be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.prelude - o) as usize, 4 * nt * n)?;
-        }
-        let n_pre = nb;
-        for pass in 0..c.loop_count {
-            let n_bank = nb.saturating_sub(n_pre + 1);
-            if pass > 0 {
-                let d = dev::get().unwrap().lock().unwrap();
-                let be = &*d.parts[0].be;
-                let pf = self.pf.as_ref().unwrap();
-                let o = pf.buf.addr();
-                if n_bank > 0 {
-                    be.dtod(&pf.buf, (pf.p.blocks - o) as usize + 4 * (n_pre + 1) * nt * n,
-                            &pf.buf, (pf.p.bank - o) as usize, 4 * n_bank * nt * n)?;
-                }
-                be.dtod(&pf.buf, (cur_a - o) as usize, &pf.buf, (pf.p.outb - o) as usize, 4 * nt * n)?;
-                be.dtod(&pf.buf, (pf.p.prelude - o) as usize, &pf.buf, (cur_a - o) as usize, 4 * nt * n)?;
-                nb = n_pre;
-            }
-            for ip in c.loop_start..c.loop_end {
-                let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
-                if pass > 0 {
-                    let d = dev::get().unwrap().lock().unwrap();
-                    let be = &*d.parts[0].be;
-                    let pf = self.pf.as_ref().unwrap();
-                    be.ink_mix_n(pf.p.bank, n_bank, pf.p.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, pf.p.msg, n, nt)?;
-                }
-                if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-                visit += 1;
-                self.prefill_layer(m, il, ip, pass > 0, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
-            }
-        }
-        for il in c.loop_end..c.n_layer {
-            if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
-            visit += 1;
-            self.prefill_layer(m, il, il, false, pos0, nt, true, &mut nb, &mut cur_a, &mut x_a)?;
-        }
+        let nb = self.all_layers(m, pos0, nt, true, capture_dspark, &mut cur_a, &mut x_a)?;
         let (logits_all, dspark_feats) = {
             let t = std::time::Instant::now();
             let d = dev::get().unwrap().lock().unwrap();

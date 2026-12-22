@@ -517,6 +517,48 @@ fn format_progress_count(n: usize) -> String {
     }
 }
 
+/// A server's average rates and its last request: (prefill average, decode average, last prefill, last decode).
+fn totals(r: &Run) -> (String, String, String, String) {
+    let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds).map_or_else(
+        || "—".to_string(),
+        |rate| format!("{} tok/s", format_compact_rate(rate)),
+    );
+    let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds).map_or_else(
+        || "—".to_string(),
+        |rate| format!("{} tok/s", format_compact_rate(rate)),
+    );
+    let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
+        .map_or_else(String::new, |rate| {
+            format!(" · {} tok/s", format_compact_rate(rate))
+        });
+    let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
+        .map_or_else(String::new, |rate| {
+            format!(" · {} tok/s", format_compact_rate(rate))
+        });
+    let p_last = if r.requests == 0 {
+        "LAST —".to_string()
+    } else {
+        let cached = if r.last_cached_tokens > 0 {
+            format!(" +{}c", format_progress_count(r.last_cached_tokens))
+        } else {
+            String::new()
+        };
+        format!(
+            "LAST {} new{cached}{p_last_rate}",
+            format_compact_count(r.last_prefill_tokens)
+        )
+    };
+    let d_last = if r.requests == 0 {
+        "LAST —".to_string()
+    } else {
+        format!(
+            "LAST {}{d_last_rate}",
+            format_compact_count(r.last_decode_tokens)
+        )
+    };
+    (p_avg, d_avg, p_last, d_last)
+}
+
 /// Draw the prompt progress bar in the left column and reserve the right column
 /// for the decode graph. Keeping both columns the same width prevents wrapping.
 fn draw_prefill_progress(rows: &Rows, r: &Run, state: &Sample, width: usize) {
@@ -726,43 +768,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             format!("SERVER · idle · {} requests", r.requests)
         });
 
-        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds).map_or_else(
-            || "—".to_string(),
-            |rate| format!("{} tok/s", format_compact_rate(rate)),
-        );
-        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds).map_or_else(
-            || "—".to_string(),
-            |rate| format!("{} tok/s", format_compact_rate(rate)),
-        );
-        let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
-            .map_or_else(String::new, |rate| {
-                format!(" · {} tok/s", format_compact_rate(rate))
-            });
-        let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
-            .map_or_else(String::new, |rate| {
-                format!(" · {} tok/s", format_compact_rate(rate))
-            });
-        let p_last = if r.requests == 0 {
-            "LAST —".to_string()
-        } else {
-            let cached = if r.last_cached_tokens > 0 {
-                format!(" +{}c", format_progress_count(r.last_cached_tokens))
-            } else {
-                String::new()
-            };
-            format!(
-                "LAST {} new{cached}{p_last_rate}",
-                format_compact_count(r.last_prefill_tokens)
-            )
-        };
-        let d_last = if r.requests == 0 {
-            "LAST —".to_string()
-        } else {
-            format!(
-                "LAST {}{d_last_rate}",
-                format_compact_count(r.last_decode_tokens)
-            )
-        };
+        let (p_avg, d_avg, p_last, d_last) = totals(r);
 
         rows.phase.set_message(paired_text(
             &format!("PREFILL AVG {p_avg}"),
@@ -825,43 +831,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     draw_prefill_progress(rows, r, &state, width);
 
     if r.persistent {
-        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds).map_or_else(
-            || "—".to_string(),
-            |rate| format!("{} tok/s", format_compact_rate(rate)),
-        );
-        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds).map_or_else(
-            || "—".to_string(),
-            |rate| format!("{} tok/s", format_compact_rate(rate)),
-        );
-        let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
-            .map_or_else(String::new, |rate| {
-                format!(" · {} tok/s", format_compact_rate(rate))
-            });
-        let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
-            .map_or_else(String::new, |rate| {
-                format!(" · {} tok/s", format_compact_rate(rate))
-            });
-        let p_last = if r.requests == 0 {
-            "LAST —".to_string()
-        } else {
-            let cached = if r.last_cached_tokens > 0 {
-                format!(" +{}c", format_progress_count(r.last_cached_tokens))
-            } else {
-                String::new()
-            };
-            format!(
-                "LAST {} new{cached}{p_last_rate}",
-                format_compact_count(r.last_prefill_tokens)
-            )
-        };
-        let d_last = if r.requests == 0 {
-            "LAST —".to_string()
-        } else {
-            format!(
-                "LAST {}{d_last_rate}",
-                format_compact_count(r.last_decode_tokens)
-            )
-        };
+        let (p_avg, d_avg, p_last, d_last) = totals(r);
         rows.summary
             .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");

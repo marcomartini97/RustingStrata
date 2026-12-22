@@ -946,6 +946,19 @@ struct PipePart {
 }
 
 impl PipePart {
+    /// Adds the mixer's output (`y`) to the streams, then runs the dense FFN on them, whose output is added too when
+    /// `add_ffn` (it stays in `y` otherwise).
+    fn add_mixer(&self, dev: &dev::Dev, be: &dyn crate::backend::Backend, hc: LayerHc, ffn: Option<&Ffn>, add_ffn: bool, n: usize) -> Result<()> {
+        let (s, x, y, at) = (self.s.addr(), self.x.addr(), self.y.addr(), |o| self.hc_addr(o));
+        let (Some(f), Some(fhc)) = (ffn, hc.ffn) else {
+            return be.nemo_hc_add(s, y, 0, at(hc.attn.mix), at(hc.attn.write), n * D);
+        };
+        be.nemo_hc_add_read(s, y, at(hc.attn.mix), at(hc.attn.write), at(fhc.read.w), at(fhc.read.norm), x, n)?;
+        f.gpu_dev(dev, x, y, n)?;
+        if add_ffn { be.nemo_hc_add(s, y, 0, at(fhc.mix), at(fhc.write), n * D)?; }
+        Ok(())
+    }
+
     /// The staging buffer of experts that are not in VRAM.
     fn stage(&mut self, be: &dyn crate::backend::Backend) -> Result<()> {
         if self.exp_stage.len() < 3 * STAGE_SLOT { self.exp_stage = be.alloc(3 * STAGE_SLOT)?; }
@@ -1283,28 +1296,7 @@ impl GpuPipe {
             // `pp.io` transfers to host!
             let ran_main = if let Some((d, qkv_weights, output, ffn)) = overlap_delta {
                 d.gpu_dev(dev, qkv_weights, output, pp.x.addr(), pp.y.addr(), n)?;
-                if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
-                    be.nemo_hc_add_read(
-                        pp.s.addr(),
-                        pp.y.addr(),
-                        pp.hc_addr(hc.attn.mix),
-                        pp.hc_addr(hc.attn.write),
-                        pp.hc_addr(fhc.read.w),
-                        pp.hc_addr(fhc.read.norm),
-                        pp.x.addr(),
-                        n,
-                    )?;
-                    f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
-                } else {
-                    be.nemo_hc_add(
-                        pp.s.addr(),
-                        pp.y.addr(),
-                        0,
-                        pp.hc_addr(hc.attn.mix),
-                        pp.hc_addr(hc.attn.write),
-                        n * D,
-                    )?;
-                }
+                pp.add_mixer(dev, be, hc, ffn, false, n)?;
                 true
             } else {
                 false
@@ -1620,38 +1612,7 @@ impl GpuPipe {
                 true
             }
         };
-        if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
-            be.nemo_hc_add_read(
-                pp.s.addr(),
-                pp.y.addr(),
-                pp.hc_addr(hc.attn.mix),
-                pp.hc_addr(hc.attn.write),
-                pp.hc_addr(fhc.read.w),
-                pp.hc_addr(fhc.read.norm),
-                pp.x.addr(),
-                n,
-            )?;
-            f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
-            if apply_ffn_res {
-                be.nemo_hc_add(
-                    pp.s.addr(),
-                    pp.y.addr(),
-                    0,
-                    pp.hc_addr(fhc.mix),
-                    pp.hc_addr(fhc.write),
-                    n * D,
-                )?;
-            }
-        } else {
-            be.nemo_hc_add(
-                pp.s.addr(),
-                pp.y.addr(),
-                0,
-                pp.hc_addr(hc.attn.mix),
-                pp.hc_addr(hc.attn.write),
-                n * D,
-            )?;
-        }
+        pp.add_mixer(dev, be, hc, ffn, apply_ffn_res, n)?;
         Ok(is_attn)
     }
 
@@ -1895,38 +1856,7 @@ impl GpuPipe {
         };
         let dev = &*guard;
         let be = &*dev.parts[card].be;
-        if let (Some(f), Some(fhc)) = (ffn, hc.ffn) {
-            be.nemo_hc_add_read(
-                pp.s.addr(),
-                pp.y.addr(),
-                pp.hc_addr(hc.attn.mix),
-                pp.hc_addr(hc.attn.write),
-                pp.hc_addr(fhc.read.w),
-                pp.hc_addr(fhc.read.norm),
-                pp.x.addr(),
-                n,
-            )?;
-            f.gpu_dev(dev, pp.x.addr(), pp.y.addr(), n)?;
-            if apply_ffn_res {
-                be.nemo_hc_add(
-                    pp.s.addr(),
-                    pp.y.addr(),
-                    0,
-                    pp.hc_addr(fhc.mix),
-                    pp.hc_addr(fhc.write),
-                    n * D,
-                )?;
-            }
-        } else {
-            be.nemo_hc_add(
-                pp.s.addr(),
-                pp.y.addr(),
-                0,
-                pp.hc_addr(hc.attn.mix),
-                pp.hc_addr(hc.attn.write),
-                n * D,
-            )?;
-        }
+        pp.add_mixer(dev, be, hc, ffn, apply_ffn_res, n)?;
         Ok(())
     }
 
