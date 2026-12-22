@@ -222,6 +222,11 @@ pub(super) struct Device {
     ahead: bool,
 }
 
+impl Device {
+    /// Whether layer `ip`'s experts have a slab or a pool here.
+    pub(super) fn holds(&self, ip: usize) -> bool { self.layers[ip].full_exps.is_some() || self.pool.as_ref().is_some_and(|p| p.layer(ip).is_some()) }
+}
+
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
     let b = be.alloc(size_of_val(v))?;
     be.put(v, &b, 0)?;

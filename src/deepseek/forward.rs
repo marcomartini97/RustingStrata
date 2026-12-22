@@ -3,9 +3,7 @@
 mod index;
 mod kv;
 mod moe;
-mod pages;
-mod placement;
-pub(crate) use placement::HostLookup;
+use crate::experts::pages;
 use kv::Gkv;
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
@@ -145,14 +143,13 @@ pub struct DsModel<'a> {
     pub toks: Vec<u32>,
     pub trace: bool,
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
-    cpu_share: [std::cell::Cell<f32>; 2],
-    fixed_share: Option<f32>,
+    cpu_share: [crate::experts::tune::Share; 2],
     // When the routed cache cannot hold a single decode step, give
     // each layer a share and avoid cycling those slots on every token.
-    small_cache: Option<usize>,
-    lookup: Option<Arc<Mutex<placement::Lookup>>>,
+    /// Which experts are in VRAM and in RAM; shared by the slots.
+    experts: Option<Arc<crate::experts::Cache>>,
     /// Host copies of the routed experts that miss VRAM, when the model exceeds RAM (`host`).
-    host: Option<Arc<crate::host_cache::HostCache>>,
+    host: Option<Arc<crate::experts::host::HostCache>>,
     /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
     snaps: Vec<kv::Snap>,
 }
@@ -244,8 +241,7 @@ impl<'a> DsModel<'a> {
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: crate::settings::get().trace, cfg,
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
-            chunk: None, turbo4, small_cache: None, lookup: None, host: None, cpu_share: [0.5, 0.5].map(std::cell::Cell::new), gkv, card, snaps: vec![],
-            fixed_share: crate::settings::cpu_share(),
+            chunk: None, turbo4, experts: None, host: None, cpu_share: [0.5, 0.5].map(crate::experts::tune::Share::new), gkv, card, snaps: vec![],
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -253,25 +249,28 @@ impl<'a> DsModel<'a> {
         }).collect();
         super::mat::plan_deepseek(&groups);
         let budget = super::mat::budget_left();
-        m.lookup = placement::Lookup::for_model(g, &m.layers, m.cfg.n_expert, budget, remember);
-        m.prime_lookup();
-        m.host = m.host_cache(g);
-        m.warm_host();
+        let cards = super::mat::dev::spread(&groups.iter().map(|g| g.2).collect::<Vec<_>>());
+        let stacks = m.layers.iter().zip(cards).enumerate().map(|(layer, (l, card))|
+            crate::experts::Stack { layer, card, mats: vec![l.gexps, l.uexps, l.dexps], table: crate::experts::Table::new(m.cfg.n_expert) }).collect();
+        // The fused CPU kernels read whole layers, so VRAM experts keep their RAM.
+        let plan = crate::experts::Plan { name: "DeepSeek", vram: true, host: true, free_ram: false, state: super::mat::dev::reserve(), remember };
+        m.experts = crate::experts::Cache::new(g, plan, n, m.cfg.n_expert, stacks, m.expert_guard.clone());
+        m.host = m.experts.as_ref().and_then(|c| c.host.clone());
+        if let Some(c) = &m.experts { c.open(); }
         let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
         if budget < active && super::mat::dev_info().is_some() {
-            m.small_cache = Some(budget);
-            for share in &m.cpu_share { share.set(0.8); }
-            crate::say!("DeepSeek routed experts: {} MiB cache for {} MiB per step, reserving slots across layers", budget >> 20, active >> 20);
+            m.cpu_share = [0.8, 0.8].map(crate::experts::tune::Share::new);
+            crate::say!("DeepSeek routed experts: {} MiB of VRAM for {} MiB per step", budget >> 20, active >> 20);
             // With a fast host and one undersized card, streaming a cold
             // expert over PCIe competes with the CPU for the same pages.
             // Leave VRAM hits and shared experts on that card. Keep the
             // adaptive split on multiple cards and slower host paths.
             #[cfg(target_arch = "x86_64")]
-            if m.fixed_share.is_none() && !crate::weights::fits_ram()
+            if crate::settings::cpu_share().is_none() && !crate::weights::fits_ram()
                 && m.layers.iter().all(|l| l.banks.is_some())
                 && std::arch::is_x86_feature_detected!("avx512vnni")
                 && rayon::current_num_threads() >= 16 && super::mat::device_ids().len() == 1 {
-                m.fixed_share = Some(1.0);
+                m.cpu_share = [1.0, 1.0].map(crate::experts::tune::Share::pinned);
                 crate::say!("DeepSeek routed experts: using the fused CPU kernels for VRAM misses (--cpu-frac to override)");
             }
         }
@@ -281,13 +280,9 @@ impl<'a> DsModel<'a> {
         Ok(m)
     }
 
-    /// The host expert cache (`HostCache::for_model`).
-    fn host_cache(&self, g: &Gguf) -> Option<Arc<crate::host_cache::HostCache>> {
-        let n = self.cfg.n_expert;
-        let lens = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps].map(|m| m.data.len() / n))
-            .flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
-        crate::host_cache::HostCache::for_model(g, &lens, "DeepSeek").map(Arc::new)
-    }
+
+    /// Save the routing statistics for the next start.
+    pub fn save_lookup(&self) { if let Some(c) = &self.experts { c.save(); } }
 
     /// Share the mmap and uploaded matrices, never the KV rows or their device
     /// cache keys (the stable address of each boxed Gkv).
@@ -300,7 +295,7 @@ impl<'a> DsModel<'a> {
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
             cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, small_cache: self.small_cache, lookup: self.lookup.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), fixed_share: self.fixed_share, card: self.card.clone(), snaps: vec![],
+            trace: self.trace, experts: self.experts.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), card: self.card.clone(), snaps: vec![],
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -733,6 +728,10 @@ impl<'a> DsModel<'a> {
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
+        if let Some(c) = &self.experts {
+            let _idle = self.expert_guard.lock().unwrap();
+            if let Err(e) = c.before(nt) { crate::say!("warning: {e:#}"); }
+        }
         self.prepare_kv(p0, nt);
         let mut xs = Vec::with_capacity(nt);
         for block in toks.chunks(chunk) {
@@ -804,7 +803,7 @@ impl<'a> DsModel<'a> {
             let lock = shared.then(|| self.expert_guard.lock().unwrap());
             let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) }
                 else { self.ffn_batch(il, toks, &nrms, &lg, host.as_deref(), &mut ahead, order.get_mut(start / chunk * self.cfg.n_layer + il)) };
-            if il + 1 == self.cfg.n_layer { self.place_experts(nt); }
+            if il + 1 == self.cfg.n_layer && let Some(c) = &self.experts && let Err(e) = c.after(nt) { crate::say!("warning: {e:#}"); }
             drop(lock);
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();

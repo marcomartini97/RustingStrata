@@ -8,13 +8,10 @@ pub mod forward {
 mod kv;
 mod mtp;
 mod mtp_cuda;
-mod tune;
-mod vram;
 use crate::{
-    deepseek::forward::HostLookup,
     deepseek::mat::{self, Mat},
     gguf::Gguf,
-    host_cache::HostCache,
+    experts::{Cache, Plan, Stack, Table, host::HostCache, tune},
     ops,
 };
 use anyhow::{Context, Result, ensure};
@@ -87,10 +84,6 @@ enum Mixer<'a> {
     Delta(Delta<'a>),
     Attention(Attention<'a>),
 }
-struct GpuExpTable {
-    exps: Vec<Option<(u32, u32)>>,
-    loaded: usize,
-}
 struct Moe<'a> {
     mapped: bool,
     read: Read,
@@ -101,7 +94,7 @@ struct Moe<'a> {
     norm: Vec<f32>,
     up: Mat<'a>,
     down: Mat<'a>,
-    gpu_exps: std::sync::Arc<std::sync::Mutex<GpuExpTable>>,
+    gpu_exps: std::sync::Arc<std::sync::Mutex<Table>>,
 }
 struct Ffn<'a> {
     res: Residual,
@@ -118,6 +111,8 @@ struct Layer<'a> {
 }
 pub struct Model<'a> {
     mtp: Option<mtp::Drafter<'a>>,
+    /// Drafts from the text itself, for a lone sequence without the MTP head.
+    pub(super) ngrams: Option<crate::engine::draft::Ngrams>,
     pub cfg: Config,
     pub toks: Vec<u32>,
     emb: Mat<'a>,
@@ -126,9 +121,8 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     layer_card: Vec<usize>,
     host: Option<std::sync::Arc<HostCache>>,
-    /// Routing statistics behind both expert tiers, VRAM and the host cache; shared by the slots.
-    lookup: Option<std::sync::Arc<std::sync::Mutex<HostLookup>>>,
-    vram: Option<std::sync::Arc<std::sync::Mutex<vram::Vram>>>,
+    /// Which experts are in VRAM and in RAM; shared by the slots.
+    experts: Option<std::sync::Arc<Cache>>,
     overlap: bool,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     pipe: Option<std::sync::Arc<std::sync::Mutex<device::GpuPipe>>>,
@@ -170,12 +164,6 @@ pub(crate) fn plan_layer_cards(
         cards.push(budgets.len() - 1);
     }
     Ok(cards)
-}
-
-impl Drop for Model<'_> {
-    fn drop(&mut self) {
-        self.save_lookup();
-    }
 }
 
 fn shape(g: &Gguf, name: &str, dims: &[usize]) -> Result<()> {
@@ -428,10 +416,7 @@ impl<'a> Model<'a> {
                         norm: v("ffn_routed_norm", LAT)?,
                         up: expert("ffn_up_exps", LAT, FF)?,
                         down: expert("ffn_down_exps", FF, LAT)?,
-                        gpu_exps: std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
-                            exps: vec![None; cfg.n_expert],
-                            loaded: 0,
-                        })),
+                        gpu_exps: Table::new(cfg.n_expert),
                     };
                     Some(Ffn {
                         res: res("ffn")?,
@@ -488,18 +473,13 @@ impl<'a> Model<'a> {
             }
             None => None,
         };
-        // Routed experts take the VRAM that is left (CUDA only), see `vram`.
-        let per_layer = None;
-        let vram = (pipe.is_some() && per_layer != Some(0))
-            .then(|| vram::Vram::new(&layers, &layer_card, cfg.n_expert, per_layer, pipe.as_ref().is_some_and(|p| p.lock().unwrap().runs_exl3()), mtp.is_none()))
-            .flatten()
-            .map(|v| std::sync::Arc::new(std::sync::Mutex::new(v)));
         let cpu_frac = g
             .moe
             .cpu_frac
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or(crate::settings::get().cpu_frac);
         Ok(Self {
+            ngrams: None,
             mtp,
             pool,
             pipe,
@@ -508,8 +488,7 @@ impl<'a> Model<'a> {
             cpu_frac,
             tune: Default::default(),
             host,
-            lookup: None,
-            vram,
+            experts: None,
             overlap: crate::overlap::nemo_enabled(),
             cfg,
             toks: Vec::new(),
@@ -1618,11 +1597,15 @@ impl<'a> Moe<'a> {
         crate::cpu_moe::iq_moe::decode_experts_any(self.up.ty, self.down.ty, x, FF, &weights)
     }
 
+    fn stack(&self, layer: usize, card: usize) -> Stack<'a> {
+        Stack { layer, card, mats: vec![self.up, self.down], table: std::sync::Arc::clone(&self.gpu_exps) }
+    }
+
     /// The CPU is about to read these experts. One whose RAM was freed for its VRAM copy is read from the file again.
     fn need_ram(&self, experts: impl Iterator<Item = usize>, cfg: &Config) {
         if !crate::weights::gave_back() { return; }
         let mut seen = [false; 512];
-        vram::in_ram(self, experts.filter(|&e| !std::mem::replace(&mut seen[e], true)), cfg.n_expert)
+        self.stack(0, 0).in_ram(experts.filter(|&e| !std::mem::replace(&mut seen[e], true)), cfg.n_expert)
             .expect("NemoChonk experts freed from RAM");
     }
 
@@ -1633,7 +1616,7 @@ impl<'a> Moe<'a> {
         cfg: &Config,
         host: Option<&HostCache>,
         il: usize,
-        lookup: Option<&std::sync::Mutex<HostLookup>>,
+        lookup: Option<&Cache>,
         out_buf: &mut Vec<f32>,
     ) -> Vec<f32> {
         let n_tok = latent.len() / LAT;
@@ -1655,7 +1638,7 @@ impl<'a> Moe<'a> {
             }
         }
         if let Some(table) = lookup {
-            table.lock().unwrap().observe(il, n_tok, &routes);
+            table.routed(il, n_tok, routes.iter().map(|r| r.0));
         }
         self.need_ram(routes.iter().map(|r| r.0), cfg);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1712,7 +1695,7 @@ impl<'a> Moe<'a> {
                     keep.push(
                         n_tok <= 8
                             || count_slice[e] > 1
-                            || lookup.is_some_and(|t| t.lock().unwrap().hot(il, e)),
+                            || lookup.is_some_and(|t| t.hot(il, e)),
                     );
                 }
             }
@@ -1734,7 +1717,7 @@ impl<'a> Moe<'a> {
                     if let Some((copies, _)) = &cached {
                         let (data, pending) = copies[offset + slot[e]];
                         if let Some(p) = pending {
-                            crate::host_cache::wait(p);
+                            crate::experts::host::wait(p);
                         }
                         a.data = data;
                     }
@@ -1805,7 +1788,7 @@ impl<'a> Moe<'a> {
         order: &[usize],
         cfg: &Config,
         host: Option<&HostCache>,
-        lookup: Option<&std::sync::Mutex<HostLookup>>,
+        lookup: Option<&Cache>,
         il: usize,
         out: &'b mut Vec<f32>,
     ) -> &'b [f32] {
@@ -1830,9 +1813,8 @@ impl<'a> Moe<'a> {
             experts.len() - 1
         }).collect();
         let cached = host.map(|cache| {
-            let table = lookup.map(|t| t.lock().unwrap());
             let few = latent.len() <= 8 * LAT;
-            let keep: Vec<bool> = experts.iter().map(|&e| few || table.as_ref().is_some_and(|t| t.hot(il, e))).collect();
+            let keep: Vec<bool> = experts.iter().map(|&e| few || lookup.is_some_and(|t| t.hot(il, e))).collect();
             let data: Vec<_> = [self.up, self.down].iter()
                 .flat_map(|m| experts.iter().map(|&e| m.expert_host(e, cfg.n_expert).data)).collect();
             cache.fetch(&data, &keep.repeat(2))
@@ -1842,7 +1824,7 @@ impl<'a> Moe<'a> {
                 let mut a = m.expert_host(routes[i].0, cfg.n_expert);
                 if let Some((copies, _)) = &cached {
                     let (data, pending) = copies[side * experts.len() + k];
-                    if let Some(p) = pending { crate::host_cache::wait(p); }
+                    if let Some(p) = pending { crate::experts::host::wait(p); }
                     // SAFETY: `cached` pins the copy until this function returns, and no matrix outlives it.
                     a.data = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
                 }
@@ -1864,7 +1846,7 @@ impl<'a> Model<'a> {
     pub fn for_inference(g: &'a Gguf) -> Result<Model<'a>> {
         let mut m = Model::new(g)?;
         m.warn_off_card();
-        m.warm_host(g);
+        m.cache_experts(g);
         Ok(m)
     }
 
@@ -1939,14 +1921,14 @@ impl<'a> Model<'a> {
             layers,
             layer_card: self.layer_card.clone(),
             host: self.host.clone(),
-            lookup: self.lookup.clone(),
-            vram: self.vram.clone(),
+            experts: self.experts.clone(),
             overlap: self.overlap,
             pool: self.pool.clone(),
             pipe: self.pipe.clone(),
             gpu_guard: std::sync::Arc::clone(&self.gpu_guard),
             expert_out: Vec::new(),
             mtp: None,
+            ngrams: None,
             cpu_frac: self.cpu_frac,
             tune: self.tune.clone(),
         }
@@ -1968,7 +1950,7 @@ impl<'a> Model<'a> {
             let deltas = on_card().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count();
             let Ok((free, _)) = part.be.mem_info() else { continue };
             // Slots may take up to half of the VRAM that experts fill.
-            let experts = self.vram.as_ref().map_or(0, |v| v.lock().unwrap().bytes_on(card));
+            let experts = self.experts.as_ref().and_then(|c| c.vram.as_ref()).map_or(0, |v| v.lock().unwrap().bytes_on(card));
             fit = fit.min(slots_in(free + experts / 2, ROOM, deltas * device::SLOT_LAYER_BYTES));
         }
         fit.max(1)
@@ -2015,91 +1997,33 @@ impl<'a> Model<'a> {
         &self.layer_card
     }
 
-    fn warm_host(&mut self, g: &Gguf) {
-        if self.host.is_none() && self.vram.is_none() { return; }
-        let n = self.cfg.n_expert;
-        let moe = |l: &Layer<'_>| {
-            l.ffn.as_ref().and_then(|f| f.moe.as_ref()).map_or(0, |m| {
-                if m.up.ty == crate::quant::GgmlType::EXL3 {
-                    m.up.data.len() / n
-                } else {
-                    m.up.expert_host(0, n).data.len() + m.down.expert_host(0, n).data.len()
-                }
-            })
-        };
-        let ram = self.host.as_ref().map_or(0, |h| h.capacity());
-        self.lookup = HostLookup::new(g, self.layers.iter().map(moe).collect(), n, ram, self.vram.is_some())
-            .map(|t| std::sync::Arc::new(std::sync::Mutex::new(t)));
-        if let Err(e) = self.fill_vram() { crate::say!("NemoChonk: experts in VRAM: {e:#}"); }
-        if let (Some(table), Some(host)) = (&self.lookup, &self.host)
-        {
-            let table = table.lock().unwrap();
-            host.warm(
-                table
-                    .warm()
-                    .filter_map(|(i, e)| {
-                        let m = self.layers[i].ffn.as_ref()?.moe.as_ref()?;
-                        Some([m.up, m.down].map(|w| {
-                            let data = w.expert_host(e, n).data;
-                            (data.as_ptr() as usize, data.len())
-                        }))
-                    })
-                    .flatten(),
-            );
-        }
-    }
-
-    /// Give the free VRAM to experts, the most used ones of earlier runs first. Without any the slots fill as experts
-    /// are used.
-    fn fill_vram(&self) -> Result<()> {
-        let (Some(vram), Some(table), Some(dev), Some(pipe)) = (&self.vram, &self.lookup, mat::dev::get(), &self.pipe) else { return Ok(()) };
-        let t = std::time::Instant::now();
-        let chunk = self.chunk_size(); // takes the device lock itself
-        let mut dev = dev.lock().unwrap();
+    /// Routed experts take the VRAM that is left (CUDA only) and, in a model larger than RAM, the host cache.
+    fn cache_experts(&mut self, g: &Gguf) {
+        let fits = |m: &Moe| gpu_expert_ty(m.up.ty) && gpu_expert_ty(m.down.ty) && m.up.scale == 1.0 && m.down.scale == 1.0
+            && (m.up.ty == crate::quant::GgmlType::EXL3) == (m.down.ty == crate::quant::GgmlType::EXL3);
+        let moes: Vec<_> = self.layers.iter().enumerate().filter_map(|(il, l)| Some((il, l.ffn.as_ref()?.moe.as_ref()?))).collect();
+        let exl3 = moes.iter().any(|(_, m)| m.up.ty == crate::quant::GgmlType::EXL3);
+        let vram = moes.iter().all(|(_, m)| fits(m)) && self.pipe.as_ref().is_some_and(|p| !exl3 || p.lock().unwrap().runs_exl3());
+        let stacks = moes.iter().map(|(il, m)| m.stack(*il, self.layer_card[*il])).collect();
+        // The drafter reads the target's experts on the CPU.
+        let plan = Plan { name: "NemoChonk", vram, host: true, free_ram: self.mtp.is_none(), state: 0, remember: true };
+        self.experts = Cache::with_host(Some(g), plan, self.layers.len(), self.cfg.n_expert, stacks, self.gpu_guard.clone(), self.host.clone());
+        let Some(cache) = &self.experts else { return };
         // The scratch of a full prompt chunk comes first.
-        {
-            let mut pipe = pipe.lock().unwrap();
-            let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
-            let _ = pipe.reserve_experts(&dev, chunk, self.cfg.n_used);
+        if let (true, Some(pipe)) = (vram, &self.pipe) {
+            let chunk = self.chunk_size(); // takes the device lock itself
+            if let Some(dev) = mat::dev::get() {
+                let (dev, mut pipe) = (dev.lock().unwrap(), pipe.lock().unwrap());
+                let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
+                let _ = pipe.reserve_experts(&dev, chunk, self.cfg.n_used);
+            }
         }
-        let (mut vram, mut table) = (vram.lock().unwrap(), table.lock().unwrap());
-        vram.place(&mut dev, &self.layers, &table, self.host.as_deref(), usize::MAX, usize::MAX)?;
-        let (count, bytes) = vram.usage();
-        table.set_vram(bytes);
-        crate::say!("NemoChonk: {} MiB of VRAM for routed experts, {count} of the most used loaded in {:.1} s", bytes >> 20, t.elapsed().as_secs_f64());
-        vram::serve(self.vram.as_ref().unwrap(), &self.gpu_guard);
-        Ok(())
+        cache.open();
     }
 
-    /// Before a chunk of `n` tokens: give VRAM back when K/V and scratch may need it.
-    fn make_expert_room(&self, n: usize) -> Result<()> {
-        let (Some(vram), Some(table), Some(dev)) = (&self.vram, &self.lookup, mat::dev::get()) else { return Ok(()) };
-        // Asking the driver for free memory every token would be waste: decoding only grows slowly.
-        if n < 32 && !table.lock().unwrap().soon() { return Ok(()); }
-        vram.lock().unwrap().make_room(&mut dev.lock().unwrap(), &table.lock().unwrap(), n)
-            .context("NemoChonk expert slots")
-    }
+    fn make_expert_room(&self, n: usize) -> Result<()> { self.experts.as_ref().map_or(Ok(()), |c| c.before(n)) }
+    fn place_experts(&self, n: usize) -> Result<()> { self.experts.as_ref().map_or(Ok(()), |c| c.after(n)) }
 
-    /// After a chunk of `n` tokens, with no GPU work left: let the experts in VRAM and RAM follow the routing.
-    fn place_experts(&self, n: usize) -> Result<()> {
-        let Some(table) = &self.lookup else { return Ok(()) };
-        if !table.lock().unwrap().advance(n) { return Ok(()); }
-        if let (Some(vram), Some(dev)) = (&self.vram, mat::dev::get()) {
-            let mut vram = vram.lock().unwrap();
-            let mut dev = dev.lock().unwrap();
-            let mut table = table.lock().unwrap();
-            vram.place(&mut dev, &self.layers, &table, self.host.as_deref(), vram::swaps_after(n), 1)
-                .context("NemoChonk expert slots")?;
-            table.set_vram(vram.usage().1);
-        }
-        table.lock().unwrap().age();
-        Ok(())
-    }
-
-    /// Save the routing statistics for the next start.
-    pub fn save_lookup(&self) {
-        if let Some(table) = &self.lookup { table.lock().unwrap_or_else(|e| e.into_inner()).save(); }
-    }
 
     pub fn reset(&mut self) {
         if let Some(d) = &mut self.mtp { d.reset(); }
@@ -2199,7 +2123,7 @@ impl<'a> Model<'a> {
         let output = slots[0].output;
         let overlap = slots[0].overlap;
         let host = slots[0].host.clone();
-        let lookup = slots[0].lookup.clone();
+        let lookup = slots[0].experts.clone();
         let (Some(pipe_mtx), Some(dev_mtx)) = (slots[0].pipe.clone(), crate::deepseek::mat::dev::get()) else {
             return Ok(None);
         };
@@ -2372,7 +2296,7 @@ impl<'a> Model<'a> {
                         route_into(row, &m_ref.bias, &cfg, dst);
                     }
                     // Tokens of different sequences: each counts like a decoded one.
-                    if let Some(t) = &lookup { t.lock().unwrap().observe(il, 1, routes); }
+                    if let Some(t) = &lookup { t.routed(il, 1, routes.iter().map(|r| r.0)); }
                     let mut count = [0usize; 512];
                     let count_slice = &mut count[..cfg.n_expert];
                     for &(e, _) in routes.iter() {
@@ -2426,7 +2350,7 @@ impl<'a> Model<'a> {
                             let down = m_ref.down.expert_host(e, cfg.n_expert);
                             gpu_jobs.push(device::GpuExpertJob {
                                 pairs: Vec::with_capacity(c),
-                                resident: res_ids[e],
+                                resident: res_ids[e].map(|i| (i[0], i[1])),
                                 up_data: up.data,
                                 down_data: down.data,
                             });
@@ -2675,7 +2599,7 @@ impl<'a> Model<'a> {
             let first = self.toks.len() <= ids.len() && t_chunks == 0;
             t_chunks += 1;
             let t = std::time::Instant::now();
-            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, first)? {
+            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, first, self.mtp.is_some())? {
                 self.tune_split(n, first, t);
                 self.place_experts(n)?;
                 if report_prefill {
@@ -2747,7 +2671,7 @@ impl<'a> Model<'a> {
                             &self.cfg,
                             self.host.as_deref(),
                             il,
-                            self.lookup.as_deref(),
+                            self.experts.as_deref(),
                             &mut self.expert_out,
                         ))
                     };
@@ -2799,7 +2723,8 @@ impl<'a> Model<'a> {
         Ok(out)
     }
 
-    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize, first: bool) -> Result<Option<Vec<f32>>> {
+    /// `all`: the hidden rows of all `n` tokens, not just the last.
+    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize, first: bool, all: bool) -> Result<Option<Vec<f32>>> {
         let prof = nemo_prof_enabled();
         let t_all = prof.then(std::time::Instant::now);
         let mut p_prep = 0.0f64;
@@ -2954,8 +2879,8 @@ impl<'a> Model<'a> {
                     for &(e, _) in routes.iter() {
                         count_slice[e] += 1;
                     }
-                    let (host, lookup) = (self.host.as_deref(), self.lookup.as_deref());
-                    if let Some(t) = lookup { t.lock().unwrap().observe(il, n, routes); }
+                    let (host, lookup) = (self.host.as_deref(), self.experts.as_deref());
+                    if let Some(t) = lookup { t.routed(il, n, routes.iter().map(|r| r.0)); }
                     // Partition active experts: resident VRAM experts + selected streamed experts -> GPU.
                     // On deferred attention layers, GPU is already running staged attention + zero-copy
                     // resident experts, so skip PCIe-streamed experts to keep CPU and GPU balanced, unless the CPU is
@@ -3000,7 +2925,7 @@ impl<'a> Model<'a> {
                             let down = m.down.expert_host(e, self.cfg.n_expert);
                             gpu_jobs.push(device::GpuExpertJob {
                                 pairs: Vec::with_capacity(c),
-                                resident: res_ids[e],
+                                resident: res_ids[e].map(|i| (i[0], i[1])),
                                 up_data: up.data,
                                 down_data: down.data,
                             });
@@ -3126,15 +3051,15 @@ impl<'a> Model<'a> {
                     let cfg_ref = &self.cfg;
                     let mut routes = vec![(0usize, 0f32); cfg_ref.n_used];
                     route_into(&logits, &m_ref.bias, cfg_ref, &mut routes);
-                    let (host, lookup) = (self.host.as_deref(), self.lookup.as_deref());
-                    if let Some(t) = lookup { t.lock().unwrap().observe(il, 1, &routes); }
+                    let (host, lookup) = (self.host.as_deref(), self.experts.as_deref());
+                    if let Some(t) = lookup { t.routed(il, 1, routes.iter().map(|r| r.0)); }
                     let mut gpu_ids = Vec::new();
                     let mut cpu_slots = Vec::new();
                     {
                         let tbl = m_ref.gpu_exps.lock().unwrap();
                         for (j, &(e, w)) in routes.iter().enumerate() {
                             match tbl.exps[e] {
-                                Some((up, down)) => gpu_ids.push((device::DecodeExpert::Slot(up, down), w)),
+                                Some([up, down, _]) => gpu_ids.push((device::DecodeExpert::Slot(up, down), w)),
                                 None => cpu_slots.push(j),
                             }
                         }
@@ -3211,7 +3136,7 @@ impl<'a> Model<'a> {
                         &self.cfg,
                         self.host.as_deref(),
                         il,
-                        self.lookup.as_deref(),
+                        self.experts.as_deref(),
                         &mut self.expert_out,
                     );
                     &routed_owned
@@ -3259,7 +3184,7 @@ impl<'a> Model<'a> {
             }
         }
         let dev = dev_mtx.lock().unwrap();
-        let last = if self.mtp.is_some() {
+        let last = if all {
             pipe.finish_all(&dev, n)
         } else {
             pipe.finish_last(&dev, n)
@@ -3534,8 +3459,9 @@ mod tests {
     /// Batched decode on the real weights: a sequence must not depend on what it shares the batch with, and must stay
     /// as close to its own steps as the same tokens read as one prompt do (other kernels, other rounding).
     #[test]
-    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_BACKEND=cuda and STRATA_NEMO_GPU_EXPS=0"]
+    #[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
     fn checkpoint_step_batch_matches_solo() -> Result<()> {
+        crate::engine::use_gpu();
         let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
         let mut a = Model::new(&g)?;
@@ -3587,14 +3513,16 @@ mod tests {
     /// Experts that move in and out of VRAM between tokens leave the results alone: every slot holds what the tables
     /// say after each step, and the logits are as close to a run without any as rounding allows.
     #[test]
-    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_BACKEND=cuda, STRATA_DS_LUT_PROFILE=0 and STRATA_NEMO_GPU_EXPS=8"]
+    #[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
     fn checkpoint_experts_follow_the_routing() -> Result<()> {
+        crate::engine::use_gpu();
         let path = std::env::var("STRATA_NEMO_GGUF")?;
         let g = Gguf::open_with_moe_options(path.as_ref(), crate::gguf::MoeOptions { arena: true, exl3_dense: true, ..Default::default() })?;
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
         let mut m = Model::for_inference(&g)?;
-        let vram = m.vram.clone().context("no VRAM for experts")?;
-        let check = |m: &Model| vram.lock().unwrap().check(&mat::dev::get().unwrap().lock().unwrap(), &m.layers);
+        let cache = m.experts.clone().context("no expert cache")?;
+        let vram = cache.vram.as_ref().context("no VRAM for experts")?;
+        let check = |m: &Model| { let _ = m; vram.lock().unwrap().check(&mat::dev::get().unwrap().lock().unwrap()) };
         let ids = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships \
             came home. fn main() { let mut map = HashMap::new(); map.insert(1, 2); } Il gatto dorme sul tetto mentre \
             piove, e nessuno lo sveglia prima che la cena sia pronta in tavola.")?;
@@ -3621,11 +3549,11 @@ mod tests {
             let mut worst = [0f32; 2];
             for (il, l) in m.layers.iter().enumerate() {
                 let Some(x) = l.ffn.as_ref().and_then(|f| f.moe.as_ref()) else { continue };
-                let held: Vec<_> = x.gpu_exps.lock().unwrap().exps.iter().enumerate().filter_map(|(e, i)| Some((e, (*i)?))).take(10).collect();
+                let held: Vec<_> = x.gpu_exps.lock().unwrap().exps.iter().enumerate().filter_map(|(e, i)| Some((e, (*i)?)).map(|(e, i)| (e, (i[0], i[1])))).take(10).collect();
                 if held.is_empty() { continue; }
                 let latent: Vec<f32> = (0..LAT).map(|i| ((i * 37 + il * 11) % 101) as f32 / 50. - 1.).collect();
                 let routes: Vec<(usize, f32)> = held.iter().enumerate().map(|(j, h)| (h.0, 0.05 + 0.02 * j as f32)).collect();
-                vram::in_ram(x, held.iter().map(|h| h.0), m.cfg.n_expert)?;
+                x.stack(il, 0).in_ram(held.iter().map(|h| h.0), m.cfg.n_expert)?;
                 let mut want = vec![0f32; LAT];
                 for &(e, w) in &routes {
                     let mut a = exact(&x.up.expert_host(e, m.cfg.n_expert), &latent);
@@ -3651,7 +3579,7 @@ mod tests {
                 let latent: Vec<f32> = (0..n * LAT).map(|i| ((i * 37 + il * 11 + i / 97) % 101) as f32 / 50. - 1.).collect();
                 let route = |t: usize, j: usize| (match j { 0 => held[t % held.len()].0, 1 => 7, _ => (t / 3 * k * 5 + j * 29) % m.cfg.n_expert }, 0.02 + 0.01 * j as f32);
                 let routes: Vec<_> = (0..n * k).map(|i| route(i / k, i % k)).collect();
-                vram::in_ram(x, routes.iter().map(|r| r.0), m.cfg.n_expert)?;
+                x.stack(il, 0).in_ram(routes.iter().map(|r| r.0), m.cfg.n_expert)?;
                 let mut jobs: Vec<device::GpuExpertJob> = vec![];
                 let mut want = vec![0f32; n * LAT];
                 let mut seen = vec![usize::MAX; m.cfg.n_expert];
@@ -3659,7 +3587,7 @@ mod tests {
                     let (up, down) = (x.up.expert_host(e, m.cfg.n_expert), x.down.expert_host(e, m.cfg.n_expert));
                     if seen[e] == usize::MAX {
                         seen[e] = jobs.len();
-                        jobs.push(device::GpuExpertJob { pairs: vec![], resident: x.gpu_exps.lock().unwrap().exps[e], up_data: up.data, down_data: down.data });
+                        jobs.push(device::GpuExpertJob { pairs: vec![], resident: x.gpu_exps.lock().unwrap().exps[e].map(|i| (i[0], i[1])), up_data: up.data, down_data: down.data });
                     }
                     jobs[seen[e]].pairs.push((i / k, i % k, w));
                 }
@@ -3694,7 +3622,7 @@ mod tests {
         vram.lock().unwrap().empty(&mut mat::dev::get().unwrap().lock().unwrap())?;
         check(&m)?;
         assert_eq!(vram.lock().unwrap().usage(), (0, 0));
-        for &(il, e) in &held { vram::in_ram(m.layers[il].ffn.as_ref().unwrap().moe.as_ref().unwrap(), [e], m.cfg.n_expert)?; }
+        for &(il, e) in &held { cache.in_ram(il, [e])?; }
         for (start, len) in g.anon_spans() {
             use std::os::unix::fs::FileExt;
             let file = std::fs::File::open(&path)?;
@@ -3789,10 +3717,7 @@ mod tests {
             expert_stride: 0,
             nvfp4_scale_off: None,
         };
-        let exp_tbl = std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
-            exps: vec![None; 4],
-            loaded: 0,
-        }));
+        let exp_tbl = Table::new(256);
         let m0 = Model {
             cfg: Config {
                 n_layer: 2,
@@ -3866,14 +3791,14 @@ mod tests {
             ],
             layer_card: vec![0, 1],
             host: None,
-            lookup: None,
-            vram: None,
+            experts: None,
             overlap: true,
             pool: None,
             pipe: None,
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: vec![5.; 16],
             mtp: None,
+            ngrams: None,
             tune: Default::default(),
             cpu_frac: Some(0.6),
         };

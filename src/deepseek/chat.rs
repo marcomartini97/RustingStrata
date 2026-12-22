@@ -25,7 +25,6 @@ impl engine::Model for DsModel<'_> {
         Ok(())
     }
     fn slots(&mut self, n: usize) -> Vec<Self> { (0..n).map(|_| self.new_slot()).collect() }
-    fn finished(&mut self, _: usize, _: bool) { self.save_lookup() }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
     fn describe(&self) -> String { describe(&self.cfg) }
 }

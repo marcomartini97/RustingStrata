@@ -3,10 +3,10 @@
 //! expert is; the rest (cache lookups, staging, the CPU/GPU balance, summing) is here.
 use crate::deepseek::mat::{self, Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::swiglu_clamp;
-use crate::ops::{sigmoid, silu, situ_glu};
+use crate::{experts::{tune::Share, Cache, Fetched, Plan, Stack, Table}, gguf::Gguf, ops::{sigmoid, silu, situ_glu}};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::{cell::Cell, collections::BTreeMap, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}, time::Instant};
 
 /// How a gate row and an up row combine.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -42,7 +42,7 @@ pub struct Ffn<'a> { pub gate: Mat<'a>, pub up: Mat<'a>, pub down: Mat<'a> }
 
 impl<'a> Ffn<'a> {
     /// The matrices `{names[0]}.weight`, ... of layer `il`.
-    pub fn load(g: &'a crate::gguf::Gguf, il: usize, names: [&str; 3]) -> Result<Self> {
+    pub fn load(g: &'a Gguf, il: usize, names: [&str; 3]) -> Result<Self> {
         let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}.weight"));
         Ok(Ffn { gate: m(names[0])?, up: m(names[1])?, down: m(names[2])? })
     }
@@ -80,29 +80,82 @@ pub fn route_sigmoid(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, sc
 /// The CPU's share of the experts missing from VRAM: one for the decode steps, one a layer for the prompt chunks. Each
 /// follows the times of the two sides, so a machine with many cores leans on the CPU and one with a fast card on the
 /// GPU. `--cpu-frac` fixes it; 0 (also `--fixed-experts`) runs every expert on the GPU, the same numerics on every run.
-pub struct Balance { step: Cell<f32>, chunk: Vec<Cell<f32>> }
+pub struct Balance {
+    step: Share,
+    chunk: Vec<Share>,
+    /// Which experts are in VRAM and RAM.
+    cache: Option<Arc<Cache>>,
+    /// The layer that ran last and the tokens of its chunk.
+    last: Cell<Option<(usize, usize)>>,
+}
 
 impl Balance {
-    pub fn new(n_layer: usize) -> Self { Balance { step: Cell::new(0.5), chunk: vec![Cell::new(0.5); n_layer] } }
-    /// The share, and whether it is fixed (no GPU, or set by the user).
-    fn share(c: &Cell<f32>) -> (f32, bool) {
-        if mat::dev_info().is_none() { return (1.0, true); }
-        let fixed = crate::settings::cpu_share();
-        (fixed.unwrap_or(c.get()).clamp(0.0, 1.0), fixed.is_some())
+    /// `host`: the model reads its missing experts with `fetch`, so a RAM tier can hold them. `experts`: by layer, the matrices that stack its experts and the GPU the rest of the layer is on.
+    pub(crate) fn new<'a>(g: &Gguf, name: &'static str, host: bool, n_layer: usize, n_expert: usize, experts: impl Iterator<Item = (usize, Option<usize>, Vec<Mat<'a>>)>) -> Self {
+        let experts: Vec<_> = experts.collect();
+        let cards = mat::dev::spread(&experts.iter().map(|e| e.1).collect::<Vec<_>>());
+        // The kernels for whole EXL3 experts are NemoChonk's.
+        let vram = experts.iter().all(|e| e.2.iter().all(|m| m.ty != crate::quant::GgmlType::EXL3));
+        let stacks = experts.into_iter().zip(cards).map(|((layer, _, mats), card)| Stack { layer, card, mats, table: Table::new(n_expert) }).collect();
+        let plan = Plan { name, vram, host, free_ram: true, state: mat::dev::reserve(), remember: true };
+        let cache = Cache::new(g, plan, n_layer, n_expert, stacks, Arc::new(Mutex::new(())));
+        if let Some(c) = &cache { c.open(); }
+        Balance { cache, ..Self::uncached(n_layer) }
     }
-    /// Move the share toward the side that finished first (`tg`, `tc`: seconds of the GPU and of the CPU side).
-    fn follow(c: &Cell<f32>, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { c.set((c.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+
+    /// For experts that stay where they are.
+    pub fn uncached(n_layer: usize) -> Self { Balance { step: Share::new(0.5), chunk: vec![Share::new(0.5); n_layer], cache: None, last: Cell::new(None) } }
+
+    /// Before layer `il` looks for the experts that `nt` tokens picked: counts them and, when a new chunk begins, lets
+    /// the cache follow the last one. No slot changes while the result lives.
+    pub(crate) fn begin(&self, il: usize, nt: usize, picks: impl IntoIterator<Item = usize>) -> Option<MutexGuard<'_, ()>> {
+        let c = self.cache.as_ref()?;
+        let working = c.working();
+        let last = self.last.replace(Some((il, nt)));
+        if last.is_none_or(|(l, _)| il <= l) {
+            // Without room the cache stays as it is, and what needed the room says so.
+            let r = last.map_or(Ok(()), |(_, n)| c.after(n)).and_then(|_| c.before(nt));
+            if let Err(e) = r { crate::say!("warning: {e:#}"); }
+        }
+        c.routed(il, nt, picks);
+        Some(working)
     }
+
+    /// How many of `missing` experts the CPU takes in this layer, and whether that is fixed.
+    pub(crate) fn on_cpu(&self, il: usize, nt: usize, missing: usize) -> (usize, bool) {
+        let (share, fixed) = self.share(il, nt).get();
+        ((share * missing as f32).round() as usize, fixed)
+    }
+    /// The seconds each side of a layer with missing experts took.
+    pub(crate) fn took(&self, il: usize, nt: usize, gpu: f32, cpu: f32) { self.share(il, nt).follow(gpu, cpu) }
+    fn share(&self, il: usize, nt: usize) -> &Share { if nt <= STEP { &self.step } else { &self.chunk[il] } }
+
+    /// The bytes of experts outside VRAM. `uses`: tokens that picked each.
+    pub(crate) fn fetch(&self, il: usize, nt: usize, experts: &[(usize, usize)]) -> Fetched<'_> {
+        let Some(c) = &self.cache else { return Fetched::default() };
+        let ids: Vec<usize> = experts.iter().map(|e| e.0).collect();
+        // One long prompt must not push out what decoding keeps using.
+        let keep: Vec<bool> = experts.iter().map(|&(e, uses)| nt <= 8 || uses > 1 || c.hot(il, e)).collect();
+        c.fetch(il, &ids, &keep).expect("experts freed from RAM")
+    }
+    /// Without a RAM tier: experts whose RAM was freed are read from the file again.
+    pub(crate) fn in_ram(&self, il: usize, experts: impl IntoIterator<Item = usize>) {
+        if let Some(c) = &self.cache { c.in_ram(il, experts).expect("experts freed from RAM"); }
+    }
+    /// The page cache is all the RAM tier there is.
+    fn mapped(&self) -> bool { self.cache.as_ref().is_none_or(|c| c.host.is_none()) }
 }
+
+/// Up to this many tokens take the path of a decode step.
+const STEP: usize = 4;
 
 /// The end of a `--profile` line: the VRAM cache's hits since the last one and the shares.
 impl std::fmt::Display for Balance {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         use std::sync::atomic::Ordering::Relaxed;
         let ex = &mat::EX_LOOKUPS;
-        let mean = self.chunk.iter().map(Cell::get).sum::<f32>() / self.chunk.len().max(1) as f32;
-        write!(f, "expert cache hit {} miss {}, cpu share {:.2} (prompt chunks {mean:.2})", ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.step.get())
+        let mean = self.chunk.iter().map(Share::now).sum::<f32>() / self.chunk.len().max(1) as f32;
+        write!(f, "expert cache hit {} miss {}, cpu share {:.2} (prompt chunks {mean:.2})", ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.step.now())
     }
 }
 
@@ -114,13 +167,13 @@ pub struct Experts<'a> { pub all: Ffn<'a>, pub n: usize }
 type Job<'a> = (Option<usize>, Ffn<'a>);
 
 impl<'a> Experts<'a> {
-    pub fn load(g: &'a crate::gguf::Gguf, il: usize, n: usize) -> Result<Self> {
+    pub fn load(g: &'a Gguf, il: usize, n: usize) -> Result<Self> {
         Ok(Experts { all: Ffn::load(g, il, ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"])?, n })
     }
     fn mats(&self) -> [&Mat<'a>; 3] { [&self.all.gate, &self.all.up, &self.all.down] }
     fn each(&self, f: impl Fn(&Mat<'a>) -> Mat<'a>) -> Ffn<'a> { Ffn { gate: f(&self.all.gate), up: f(&self.all.up), down: f(&self.all.down) } }
-    /// Expert `e`, given a VRAM slot when there is room, or in place of a less used one when `evict`.
-    pub fn get(&self, e: usize, evict: bool) -> Ffn<'a> { self.each(|m| m.expert_opt(e, self.n, evict)) }
+    /// Expert `e`, in VRAM when it has a slot there.
+    pub fn get(&self, e: usize) -> Ffn<'a> { self.each(|m| m.expert_opt(e, self.n, false)) }
     /// Ask for the pages of expert `e` now, so that all of a layer queue on the drive together.
     pub fn prefetch(&self, e: usize) { for m in self.mats() { m.prefetch_expert(e, self.n); } }
     /// Bytes of one expert.
@@ -130,40 +183,37 @@ impl<'a> Experts<'a> {
     /// the GPU when there is one. 1 to 4 tokens take the decode path, more the one of a prompt chunk.
     pub fn run(&self, il: usize, bal: &Balance, picks: &[Picks], xs: &[&[f32]], act: Act, shared: Option<&Ffn<'a>>) -> (Vec<f32>, bool) {
         let (nt, nl) = (xs.len(), self.all.down.rows / self.n);
-        let step = nt <= 4;
+        let step = nt <= STEP;
         // Per expert, the (token, rank in the token's selection, weight) of its uses.
         let mut uses: BTreeMap<usize, Vec<(usize, usize, f32)>> = BTreeMap::new();
         for (t, p) in picks.iter().enumerate() { for (k, &(e, w)) in p.iter().enumerate() { uses.entry(e).or_default().push((t, k, w)); } }
         let ids: Vec<usize> = uses.keys().copied().collect();
-        if step { for &e in &ids { self.prefetch(e); } }
-        // In parallel: a read-ahead call waits for the drive's queue.
-        else { ids.par_iter().for_each(|&e| for m in self.mats() { m.prefetch_expert_whole(e, self.n); }); }
+        let _working = bal.begin(il, nt, picks.iter().flatten().map(|p| p.0));
+        if bal.mapped() {
+            if step { for &e in &ids { self.prefetch(e); } }
+            // In parallel: a read-ahead call waits for the drive's queue.
+            else { ids.par_iter().for_each(|&e| for m in self.mats() { m.prefetch_expert_whole(e, self.n); }); }
+        }
 
-        let cell = if step { &bal.step } else { &bal.chunk[il] };
-        let (share, fixed) = Balance::share(cell);
-        // A chunk never evicts: it would replace the slots the decode needs with experts it uses once.
-        let evict = step && share == 0.0;
-        let found: Vec<(usize, Ffn)> = ids.iter().map(|&e| (e, self.get(e, evict))).collect();
+        let found: Vec<(usize, Ffn)> = ids.iter().map(|&e| (e, self.get(e))).collect();
         // A hit has its three matrices in VRAM (each has its own slot).
         let hit = |f: &Ffn| [&f.gate, &f.up, &f.down].iter().all(|m| m.gpu.is_some());
         // The CPU takes the misses with the fewest tokens: its time grows with them, the GPU's is mostly the copy.
         let mut miss: Vec<usize> = found.iter().filter(|f| !hit(&f.1)).map(|f| f.0).collect();
         let n_miss = miss.len();
         miss.sort_by_key(|e| uses[e].len());
-        miss.truncate((share * n_miss as f32).round() as usize);
+        let fetched = bal.fetch(il, nt, &miss.iter().map(|&e| (e, uses[&e].len())).collect::<Vec<_>>());
+        let (n_cpu, fixed) = bal.on_cpu(il, nt, n_miss);
+        miss.truncate(n_cpu);
         let (cpu, gpu): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| miss.contains(&f.0));
-        let cpu: Vec<Job> = cpu.into_iter().map(|(e, _)| (Some(e), self.each(|m| m.expert_host(e, self.n)))).collect();
+        let cpu: Vec<Job> = cpu.into_iter().map(|(e, _)| (Some(e), self.each(|m| fetched.of(m.expert_host(e, self.n))))).collect();
         let ride = shared.filter(|_| mat::dev_info().is_some());
 
         let on_gpu = || {
             let t = Instant::now();
-            // The upload of a miss is part of the GPU's time; in a decode step it takes the least used slot, so the
-            // expert is there the next time.
-            let there = |m: Mat<'a>, all: &Mat<'a>, e: usize| {
-                let m = if m.gpu.is_none() && step { all.expert_opt(e, self.n, true) } else { m };
-                if m.gpu.is_some() { m } else { m.staged() }
-            };
-            let jobs: Vec<Job> = gpu.iter().map(|&(e, f)| (Some(e), Ffn { gate: there(f.gate, &self.all.gate, e), up: there(f.up, &self.all.up, e), down: there(f.down, &self.all.down, e) }))
+            // The upload of a miss is part of the GPU's time.
+            let there = |m: Mat<'a>| if m.gpu.is_some() { m } else { fetched.of(m).staged() };
+            let jobs: Vec<Job> = gpu.iter().map(|&(e, f)| (Some(e), Ffn { gate: there(f.gate), up: there(f.up), down: there(f.down) }))
                 .chain(ride.map(|s| (None, *s))).collect();
             (if step { sum_step(&jobs, &uses, xs, act, nl) } else { sum_chunk(&jobs, &uses, picks, xs, act, nl) }, t.elapsed().as_secs_f32())
         };
@@ -173,8 +223,7 @@ impl<'a> Experts<'a> {
         };
         let ((mut mix, tg), (b, tc)) = crate::overlap::join(on_gpu, on_cpu);
         for (a, b) in mix.iter_mut().zip(&b) { *a += b; }
-        if !fixed && n_miss > 0 { Balance::follow(cell, tg, tc); }
-        if !fixed && step { mat::follow_routing(&cpu.iter().map(|(_, f)| vec![f.gate, f.up, f.down]).collect::<Vec<_>>()); }
+        if !fixed && n_miss > 0 { bal.took(il, nt, tg, tc); }
         (mix, ride.is_some())
     }
 }
@@ -274,13 +323,18 @@ fn sum_chunk(jobs: &[Job], uses: &Uses, picks: &[Picks], xs: &[&[f32]], act: Act
 pub struct Moe<'a> { pub router: Mat<'a>, pub bias: Vec<f32>, pub experts: Experts<'a>, pub shared: Option<Ffn<'a>> }
 
 impl<'a> Moe<'a> {
-    pub fn load(g: &'a crate::gguf::Gguf, il: usize, n: usize) -> Result<Self> {
+    pub fn load(g: &'a Gguf, il: usize, n: usize) -> Result<Self> {
         Ok(Moe {
             router: Mat::load(g, &format!("blk.{il}.ffn_gate_inp.weight"))?,
             bias: mat::vec_f32(g, &format!("blk.{il}.exp_probs_b.bias"))?,
             experts: Experts::load(g, il, n)?,
             shared: g.tensors.contains_key(&format!("blk.{il}.ffn_gate_shexp.weight")).then(|| Ffn::load(g, il, ["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"])).transpose()?,
         })
+    }
+
+    pub(crate) fn stack(&self, il: usize) -> (usize, Option<usize>, Vec<Mat<'a>>) {
+        let card = self.router.gpu.filter(|&i| i != mat::dev::STAGED).map(mat::dev::gpu_of);
+        (il, card, self.experts.mats().map(|m| *m).to_vec())
     }
 
     /// The layer on each row of `xs`. `route` picks a token's experts from its logits and the bias, and `seen` gets the
@@ -318,9 +372,11 @@ impl<'a> Moe<'a> {
 pub enum Block<'a> { Dense(Ffn<'a>), Moe(Moe<'a>) }
 
 impl<'a> Block<'a> {
-    pub fn load(g: &'a crate::gguf::Gguf, il: usize, dense: bool, n_expert: usize) -> Result<Self> {
+    pub fn load(g: &'a Gguf, il: usize, dense: bool, n_expert: usize) -> Result<Self> {
         Ok(if dense { Block::Dense(Ffn::load(g, il, ["ffn_gate", "ffn_up", "ffn_down"])?) } else { Block::Moe(Moe::load(g, il, n_expert)?) })
     }
+    /// The layer's experts for `Balance::new`.
+    pub(crate) fn stack(&self, il: usize) -> Option<(usize, Option<usize>, Vec<Mat<'a>>)> { self.moe().map(|m| m.stack(il)) }
     pub fn moe(&self) -> Option<&Moe<'a>> { match self { Block::Moe(m) => Some(m), Block::Dense(_) => None } }
     /// The block on each row of `xs`; `acts`: the activation of the routed experts, and of the shared or dense FFN.
     pub fn run(&self, il: usize, bal: &Balance, xs: &[Vec<f32>], acts: (Act, Act), route: impl Fn(&[f32], &[f32]) -> Picks + Sync, seen: impl FnOnce(&[Picks])) -> Vec<f32> {

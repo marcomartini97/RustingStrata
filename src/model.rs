@@ -60,7 +60,7 @@ pub struct Model<'a> {
     /// Precomputed 1-D RoPE inverse frequencies `base^(-2i / n_rot)` for `i in 0..n_rot/2`.
     rope_inv_freq: Vec<f64>,
     /// Host copies of the routed experts the fused CPU kernels read, when the model exceeds RAM (`host_cache`).
-    host: std::sync::OnceLock<Option<crate::host_cache::HostCache>>,
+    host: std::sync::OnceLock<Option<crate::experts::host::HostCache>>,
     /// File cache of a file-backed PLE n-gram table (`ngram_cache`).
     ngram: std::sync::OnceLock<Option<crate::ngram_cache::NgramCache>>,
 }
@@ -87,14 +87,14 @@ fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -
 impl Model<'_> {
     /// The host expert cache of a MoE model larger than RAM (`HostCache::for_model`), made on first use. It holds
     /// the routed experts of the layers the fused CPU kernels run (`cpu_moe::fused_experts_supported`).
-    pub(crate) fn host_cache(&self) -> Option<&crate::host_cache::HostCache> {
+    pub(crate) fn host_cache(&self) -> Option<&crate::experts::host::HostCache> {
         self.host.get_or_init(|| {
             let (c, n) = (&self.cfg, self.cfg.n_expert);
             if n == 0 { return None; }
             let lens = (0..=c.n_layer).filter(|&il| c.is_moe_layer(il) && cpu_moe::fused_experts_supported(self, il))
                 .flat_map(|il| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| self.w.layer(il, s).map_or(0, |t| t.data.len() / n)))
                 .filter(|&len| len > 0).flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
-            crate::host_cache::HostCache::for_model(self.w.g, &lens, "MoE")
+            crate::experts::host::HostCache::for_model(self.w.g, &lens, "MoE")
         }).as_ref()
     }
 
@@ -118,7 +118,7 @@ impl Model<'_> {
 
     /// Use `cache` as the host expert cache (tests: a model that fits in RAM never makes one).
     #[cfg(test)]
-    pub(crate) fn set_host_cache(&self, cache: crate::host_cache::HostCache) {
+    pub(crate) fn set_host_cache(&self, cache: crate::experts::host::HostCache) {
         assert!(self.host.set(Some(cache)).is_ok(), "host cache already set");
     }
 

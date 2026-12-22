@@ -1,13 +1,12 @@
 //! NemoChonk Nano on the shared engine: its template and effort levels, `[TOOL_CALLS]name[ARGS]{..}` calls and Pixtral images.
 use super::forward::{IMAGE, NemoModel};
-use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafts, ImageTokens, Marks, Opts, Part, Reply, Rows, Sink, Turn}, gguf::Gguf, tokenizer::Tokenizer};
+use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Reply, Rows, Sink, Turn}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Default)]
 pub struct NemoChonk;
 
 impl engine::Model for NemoModel<'_> {
-    fn encoder_room<'m>(&self) -> engine::Room<'m> where Self: 'm { Box::new(|_, f| { let _room = super::vram::image_room(); f() }) }
     fn toks(&self) -> &[u32] { &self.toks }
     fn ctx(&self) -> usize { self.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, super::forward::N_EMBD) }
@@ -19,6 +18,13 @@ impl engine::Model for NemoModel<'_> {
     }
     /// With `--mtp`, drafts and checks inside: most steps return what an earlier one computed.
     fn step(&mut self, id: u32) -> Result<Vec<f32>> { self.try_step(id) }
+    fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
+        let Some(mut n) = self.ngrams.take() else { return Ok(None) };
+        let r = n.draft(self, id, room, eos, smp);
+        self.ngrams = Some(n);
+        if r.is_err() { Self::reset(self); }
+        r
+    }
     fn drafts(&self) -> Drafts { self.draft_stats() }
     fn chunk(&self) -> usize { self.chunk_size() }
     fn slots(&mut self, n: usize) -> Vec<Self> {
@@ -29,7 +35,6 @@ impl engine::Model for NemoModel<'_> {
         let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
         Ok(Self::step_batch(slots, &ids)?.into_iter().map(engine::Next::Logits).collect())
     }
-    fn finished(&mut self, _: usize, _: bool) { self.save_lookup() }
     fn describe(&self) -> String { format!("nemochonk: {} layers, {} experts ({} used)", self.cfg.n_layer, self.cfg.n_expert, self.cfg.n_used) }
 }
 
@@ -39,7 +44,12 @@ impl Arch for NemoChonk {
     const NAMES: &'static [&'static str] = &[super::ARCH];
     const CHUNK: usize = super::CHUNK;
     const RAW_BOS: bool = true;
-    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> Result<NemoModel<'a>> { engine::use_gpu(); NemoModel::for_inference(g) }
+    fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> Result<NemoModel<'a>> {
+        engine::use_gpu();
+        let mut m = NemoModel::for_inference(g)?;
+        if g.moe.nemo_drafts == 0 { m.ngrams = engine::draft::Ngrams::new(&o.ngram, m.cfg.n_vocab, tok)?; }
+        Ok(m)
+    }
     fn render(&self, t: &Turn) -> Result<String> { render(t.msgs, t.tools, effort(Some(t.think), t.effort)) }
     fn body_calls(&self, bodies: &[String], tools: &[Json]) -> Option<Calls> { parse_calls(bodies, tools) }
     fn reply(&self, tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(Parts::new(tok, open)) }

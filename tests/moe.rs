@@ -33,7 +33,7 @@ fn matches_plain_math() {
     for wide in [NF, 160] {
         let ffn = |n: usize, nf: usize, s: &mut u32| Ffn { gate: mat(n * nf, NL, s), up: mat(n * nf, NL, s), down: mat(n * NL, nf, s) };
         let moe = Moe { router: mat(NE, NL, &mut seed), bias: rnd(NE, &mut seed), experts: Experts { all: ffn(NE, NF, &mut seed), n: NE }, shared: Some(ffn(1, wide, &mut seed)) };
-        let bal = Balance::new(1);
+        let bal = Balance::uncached(1);
         for acts in [(Act::SwiGlu(0.0), Act::SwiGlu(0.0)), (Act::SwiGlu(2.0), Act::SwiGlu(2.0)), (Act::SwiGlu(2.0), Act::SwiGlu(0.0)), (Act::Situ(4.0, 25.0), Act::Situ(4.0, 25.0))] {
             // Twice: the second round finds experts in VRAM.
             for nt in [1, 3, 40, 1, 3, 40] {

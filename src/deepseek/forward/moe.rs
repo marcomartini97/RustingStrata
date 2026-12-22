@@ -9,7 +9,7 @@ type Pending<'c> = [Option<&'c std::sync::atomic::AtomicU32>; 3];
 
 /// The host cache copies a dispatch handed out: held until dropped, and each
 /// routed expert's counts to wait on while its matrices are still arriving.
-pub(super) struct Copies<'c> { pins: crate::host_cache::Pins<'c>, pending: Vec<Pending<'c>> }
+pub(super) struct Copies<'c> { pins: crate::experts::host::Pins<'c>, pending: Vec<Pending<'c>> }
 
 /// Each routed expert's matrices, its GPU (None: the host), the VRAM misses, the dispatch end, the host copies.
 type Dispatched<'s> = (Vec<[Mat<'s>; 3]>, Vec<Option<usize>>, usize, std::time::Instant, Option<Copies<'s>>);
@@ -145,15 +145,13 @@ impl<'a> DsModel<'a> {
             }).reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
         } else { (0, 0) };
         let start = std::time::Instant::now();
-        let mut lookup = self.lookup.as_ref().map(|table| table.lock().unwrap());
-        let target = lookup.as_mut().and_then(|table| table.observe(il, nt, &routed));
+        if let Some(c) = &self.experts { c.routed(il, nt, routed.iter().flat_map(|&(e, count)| std::iter::repeat_n(e, count))); }
         let Some(gpu) = dev::get() else {
-            drop(lookup);
             let n = mats.len();
             let pins = self.host_copies(&mut mats, &keep);
             return (mats, vec![None; n], 0, start, pins);
         };
-        let share = self.fixed_share.unwrap_or(self.cpu_share[prompt as usize].get());
+        let share = self.cpu_share[prompt as usize].get().0;
         // Host copies of every VRAM miss first: a matrix the placement uploads then comes from RAM (the cache's
         // parallel reads) instead of page faults on the mapped file, one at a time under the device lock.
         let early = host.map(|_| {
@@ -165,17 +163,15 @@ impl<'a> DsModel<'a> {
             .map(|(&(i, j), &c)| (mats[i][j].data.as_ptr() as usize, c)).collect::<std::collections::HashMap<_, _>>());
         let src = |key: usize| -> Option<&[u8]> {
             let (d, p) = *src_of.as_ref()?.get(&key)?;
-            if let Some(p) = p { crate::host_cache::wait(p); }
+            if let Some(p) = p { crate::experts::host::wait(p); }
             Some(d)
         };
         let mut gpu = gpu.lock().unwrap();
         gpu.traffic.ram_hits += resident;
         gpu.traffic.cold += cold;
         let card = gpu.preferred(l.gexps.data.as_ptr() as usize, self.card[il]);
-        let reserve = self.small_cache.filter(|_| target.is_none()).map(|bytes| bytes / self.cfg.n_layer * (self.cfg.n_layer - il - 1));
-        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, reserve, target.as_deref(), &src);
-        if let Some(table) = &mut lookup { table.note_slots(il, &routed, &mats); }
-        drop((gpu, lookup));
+        let (cards, missed) = gpu.ds_experts(&mut mats, card, share, prompt, &src);
+        drop(gpu);
         let Some((at, local, pins)) = early else {
             let pins = self.host_copies(&mut mats, &keep);
             return (mats, cards, missed, start, pins);
@@ -197,7 +193,7 @@ impl<'a> DsModel<'a> {
     /// Host cache copies of the matrices `want(i, j)` picks (expert `i` of `mats`, projection `j`), gates and ups
     /// before downs: their positions, the copies, and the pins that keep them. Counts the cache's hits and misses.
     fn fetch_copies<'s>(&'s self, mats: &[[Mat<'s>; 3]], keep: &[bool], want: impl Fn(usize, usize) -> bool)
-        -> Option<(Vec<(usize, usize)>, Vec<crate::host_cache::Copy<'s>>, crate::host_cache::Pins<'s>)> {
+        -> Option<(Vec<(usize, usize)>, Vec<crate::experts::host::Copy<'s>>, crate::experts::host::Pins<'s>)> {
         use std::sync::atomic::Ordering::Relaxed;
         let host = self.host.as_deref()?;
         let mut at = (0..mats.len()).flat_map(|i| (0..3).map(move |j| (i, j))).filter(|&(i, j)| want(i, j)).collect::<Vec<_>>();
@@ -228,7 +224,7 @@ impl<'a> DsModel<'a> {
 
     /// Start reading every expert of layer `il` that VRAM does not hold into the host cache, as the next to evict
     /// (the layer's own dispatch keeps the popular ones): the pins that hold them until that dispatch.
-    fn read_ahead<'h>(&self, host: &'h crate::host_cache::HostCache, il: usize) -> Option<crate::host_cache::Pins<'h>> where 'a: 'h {
+    fn read_ahead<'h>(&self, host: &'h crate::experts::host::HostCache, il: usize) -> Option<crate::experts::host::Pins<'h>> where 'a: 'h {
         let l = &self.layers[il];
         let ne = self.cfg.n_expert;
         let mats = (0..ne).flat_map(|e| [l.gexps, l.uexps, l.dexps].map(|m| m.expert_host(e, ne)));
@@ -250,19 +246,14 @@ impl<'a> DsModel<'a> {
 
     // Prefill and decode have different CPU/GPU break-even points. A large
     // prompt must not determine how the first few decode tokens are split.
-    fn balance(&self, prompt: bool, tg: f32, tc: f32) {
-        if self.fixed_share.is_none() && tg + tc > 0.0 {
-            let share = &self.cpu_share[prompt as usize];
-            share.set((share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0));
-        }
-    }
+    fn balance(&self, prompt: bool, tg: f32, tc: f32) { self.cpu_share[prompt as usize].follow(tg, tc); }
 
     /// Group prompt activations by expert and resident experts by card.
     /// Each card returns a weighted partial sum for the whole prompt.
     /// With the host cache, a prompt that touches nearly every expert also starts reading the next layer's: `ahead`
     /// holds those reads (pinned) until the next call, and gets the new ones.
     pub(super) fn ffn_batch<'h>(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32],
-                                host: Option<&'h crate::host_cache::HostCache>, ahead: &mut Option<crate::host_cache::Pins<'h>>,
+                                host: Option<&'h crate::experts::host::HostCache>, ahead: &mut Option<crate::experts::host::Pins<'h>>,
                                 record: Option<&mut Vec<usize>>) -> Vec<f32>
         where 'a: 'h {
         use rayon::prelude::*;
@@ -278,11 +269,8 @@ impl<'a> DsModel<'a> {
             let sel = route(lg, self.router_bias(il, tokens[t]), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
             for (slot, (e, w)) in sel.into_iter().enumerate() { by_e[e].push((t, slot, w)); }
         }
-        let mut ids = (0..ne).filter(|&e| !by_e[e].is_empty()).collect::<Vec<_>>();
+        let ids = (0..ne).filter(|&e| !by_e[e].is_empty()).collect::<Vec<_>>();
         if let Some(out) = record { out.extend(&ids); }
-        if self.small_cache.is_some() {
-            ids.sort_unstable_by_key(|&e| (std::cmp::Reverse(by_e[e].len()), e));
-        }
         let (mats, cards, n_miss, t1, copies) = self.dispatch(il, ids.iter().map(|&e| (e, by_e[e].len())), nt);
         // This layer's reads are queued: the next layer's go behind them. The previous ones are pinned again by now.
         let before = ahead.take();
@@ -318,7 +306,7 @@ impl<'a> DsModel<'a> {
         };
         let gpu = || {
             let tw = std::time::Instant::now();
-            for p in &staged_pending { crate::host_cache::wait(p); }
+            for p in &staged_pending { crate::experts::host::wait(p); }
             prof(12, tw);
             let t = std::time::Instant::now();
             let mut out = Vec::new();

@@ -95,10 +95,7 @@ impl<'a> Drafter<'a> {
                 norm: v("moe_lat_norm", LAT)?,
                 up: expert("up", LAT, FF)?,
                 down: expert("down", FF, LAT)?,
-                gpu_exps: std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
-                    exps: vec![],
-                    loaded: 0,
-                })),
+                gpu_exps: super::Table::new(cfg.n_expert),
             },
             ffn_norm: v("ffn_norm", D)?,
             up: m("shexp_up", D, FF)?,
@@ -206,13 +203,14 @@ impl Model<'_> {
             .as_ref()
             .filter(|d| d.proposed > 0)
             .map(|d| ("MTP", d.proposed, d.accepted))
+            .or_else(|| self.ngrams.as_ref().map(|n| ("n-gram", n.drafts.0, n.drafts.1)))
     }
 
     // A speculative forward uses exactly one GPU window. Each recurrent
     // layer still owns the previous state in its other buffer. Restore it
     // and replay only committed tokens before extending a rejected prefix.
-    fn undo(&mut self, w: &Window) {
-        let base = self.toks.len() - w.used;
+    fn undo(&mut self, used: usize) {
+        let base = self.toks.len() - used;
         self.toks.truncate(base);
         for l in &mut self.layers {
             match &mut l.mixer {
@@ -224,7 +222,7 @@ impl Model<'_> {
 
     pub(super) fn settle(&mut self) -> Result<()> {
         if let Some(w) = self.mtp.as_mut().and_then(|d| d.pending.take()) {
-            self.undo(&w);
+            self.undo(w.used);
             self.toks.extend_from_slice(&w.ids[..w.used]);
             self.forward(&w.ids[..w.used], &[], false)?;
         }
@@ -250,7 +248,7 @@ impl Model<'_> {
                 }
                 return Ok(logits);
             }
-            self.undo(&w);
+            self.undo(w.used);
             w.ids.truncate(w.used);
             w.ids.push(id);
             self.toks.extend_from_slice(&w.ids);
@@ -276,7 +274,7 @@ impl Model<'_> {
             // Draft states are never committed. History uses target rows only.
             d.attn.truncate(base);
             self.make_expert_room(ids.len())?;
-            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), false)? {
+            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), false, true)? {
                 self.place_experts(ids.len())?;
                 let d = self.mtp.as_mut().unwrap();
                 d.proposed += count;
@@ -295,9 +293,33 @@ impl Model<'_> {
     }
 }
 
+impl crate::engine::draft::Verify for Model<'_> {
+    fn toks(&self) -> &[u32] { &self.toks }
+    fn most(&self) -> usize { 8 }
+    fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut emb = vec![0.; toks.len() * D];
+        for (&t, row) in toks.iter().zip(emb.chunks_exact_mut(D)) { self.emb.row_into(t as usize, row) }
+        self.make_expert_room(toks.len())?;
+        let run = |m: &mut Self| m.forward_gpu_pipe(&emb, toks.len(), false, true);
+        let hidden = match self.pool.clone() { Some(p) => p.install(|| run(self)), None => run(self) }?;
+        // Off the GPU there is nothing to go back to: one token at a time.
+        let Some(hidden) = hidden else { return Ok(vec![self.step_inner(toks[0])?]) };
+        self.toks.extend_from_slice(toks);
+        self.place_experts(toks.len())?;
+        Ok(rows(&self.output, &hidden).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect())
+    }
+    fn keep(&mut self, read: &[u32], n: usize) -> Result<()> {
+        if n == read.len() { return Ok(()); }
+        self.undo(read.len());
+        self.toks.extend_from_slice(&read[..n]);
+        match self.pool.clone() { Some(p) => p.install(|| self.forward(&read[..n], &[], false)), None => self.forward(&read[..n], &[], false) }.map(drop)
+    }
+}
+
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack and STRATA_DS_BACKEND=cuda"]
+#[ignore = "set STRATA_NEMO_MODEL and run alone with a GPU"]
 fn checkpoint_reject_and_resume() -> Result<()> {
+    crate::engine::use_gpu();
     // With `STRATA_NEMO_GGUF`, that file is the target and the pack only gives its head.
     let pack = std::env::var("STRATA_NEMO_MODEL")?;
     let gguf = std::env::var("STRATA_NEMO_GGUF").ok();
@@ -396,5 +418,39 @@ fn companion_head_fits() -> Result<()> {
     }
     shape(h, "blk.40.ffn_up_exps.weight", &[LAT, FF, 512])?;
     assert!(mat::vec_f32(h, "mtp.norm")?.iter().all(|v| v.is_finite() && *v != 0.));
+    Ok(())
+}
+
+/// Drafts that are read and taken back leave the sequence as if they had never been there.
+#[test]
+#[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
+fn checkpoint_drafts_go_back() -> Result<()> {
+    crate::engine::use_gpu();
+    use crate::engine::draft::Verify;
+    let g = Gguf::open_with_moe_options(std::env::var("STRATA_NEMO_GGUF")?.as_ref(), crate::gguf::MoeOptions { arena: true, exl3_dense: true, ..Default::default() })?;
+    let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let mut m = Model::for_inference(&g)?;
+    let ids = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships came home. \
+        Then the keeper wrote the hour in the book and went to sleep until the morning bell.")?;
+    let (start, end) = (20, 30);
+    let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
+    let plain = |m: &mut Model| -> Result<Vec<Vec<f32>>> { m.reset(); m.prefill(&ids[..start]); ids[start..end].iter().map(|&t| m.try_step(t)).collect() };
+    let want = plain(&mut m)?;
+    // How far apart two plain runs are, whose experts are not in the same places.
+    let noise = plain(&mut m)?.iter().zip(&want).map(|(a, b)| err(a, b)).fold(0., f32::max);
+    for right in 0..=4 {
+        m.reset();
+        m.prefill(&ids[..start]);
+        let mut toks = ids[start..start + 5].to_vec();
+        for t in &mut toks[right + 1..] { *t = 1000 + *t % 1000; }
+        let got = m.verify(&toks)?;
+        assert_eq!(got.len(), 5, "not read in one pass");
+        m.keep(&toks, right + 1)?;
+        assert_eq!(m.toks, ids[..start + right + 1]);
+        let after: Vec<Vec<f32>> = ids[start + right + 1..end].iter().map(|&t| m.try_step(t)).collect::<Result<_>>()?;
+        let e: Vec<f32> = got[..=right].iter().chain(&after).zip(&want).map(|(a, b)| err(a, b)).collect();
+        eprintln!("{right} of 4 drafts right: errors {e:.4?}, between plain runs {noise:.4}");
+        assert!(e.iter().all(|&e| e < 0.1), "the state did not come back");
+    }
     Ok(())
 }

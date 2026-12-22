@@ -58,6 +58,7 @@ pub struct Gemma4Model<'a> {
     ple: Option<Ple<'a>>,
     layers: Vec<Layer<'a>>,
     cache: Vec<Cache>,
+    balance: crate::engine::moe::Balance,
     pub toks: Vec<u32>,
     pub trace: bool,
 }
@@ -133,8 +134,11 @@ impl<'a> Gemma4Model<'a> {
             });
         }
         let n = cfg.n_layer;
+        let tok_embd = Mat::load(g, "token_embd.weight")?;
+        let balance = crate::engine::moe::Balance::new(g, "Gemma 4", true, n, cfg.n_expert, layers.iter().enumerate()
+            .filter_map(|(il, l)| Some((il, l.gate.gpu.filter(|&i| i != crate::deepseek::mat::dev::STAGED).map(crate::deepseek::mat::dev::gpu_of), vec![l.gate_up?, l.down_exps?]))));
         Ok(Gemma4Model {
-            tok_embd: Mat::load(g, "token_embd.weight")?,
+            tok_embd, balance,
             out_norm: vec_f32(g, "output_norm.weight")?,
             rope_freqs: vec_f32(g, "rope_freqs.weight")?,
             // the token table is only read a row at a time: it stays in the mmap
@@ -311,15 +315,23 @@ impl<'a> Gemma4Model<'a> {
         rms_norm_w(x, l.pre_ffw_norm_2.as_ref().expect("expert FFN has no pre_ffw_norm_2"), eps, &mut moe_in);
         let mut cpu_sel = vec![];
         let mut gpu_sel = vec![];
-        for (e, w) in sel {
-            let (gu_m, dn_m) = (l.gate_up.as_ref().expect("expert FFN has no gate_up").expert(e, cfg.n_expert), l.down_exps.as_ref().expect("expert FFN has no down_exps").expert(e, cfg.n_expert));
+        let _working = self.balance.begin(il, 1, sel.iter().map(|s| s.0));
+        let found: Vec<_> = sel.iter().map(|&(e, _)| [&l.gate_up, &l.down_exps].map(|m| m.as_ref().expect("expert FFN without experts").expert_opt(e, cfg.n_expert, false))).collect();
+        let hit = |m: &[Mat; 2]| m.iter().all(|m| m.gpu.is_some());
+        let miss: Vec<(usize, usize)> = sel.iter().zip(&found).filter(|(_, m)| !hit(m)).map(|(s, _)| (s.0, 1)).collect();
+        let fetched = self.balance.fetch(il, 1, &miss);
+        let (mut left, fixed) = self.balance.on_cpu(il, 1, miss.len());
+        for ((e, w), m) in sel.into_iter().zip(found) {
             let sc = w * l.down_scale.as_ref().expect("expert FFN has no down_scale")[e];
-            if gu_m.gpu.is_some() || dn_m.gpu.is_some() { gpu_sel.push((gu_m, dn_m, sc)); } else { cpu_sel.push((gu_m, dn_m, sc)); }
+            if hit(&m) { gpu_sel.push((m[0], m[1], sc)); continue; }
+            let [gu, dn] = m.map(|m| fetched.of(Mat { gpu: None, ..m }));
+            if left > 0 { left -= 1; cpu_sel.push((gu, dn, sc)); } else { gpu_sel.push((gu.staged(), dn.staged(), sc)); }
         }
         // The dense matrices and the experts on the card share two round trips (gate and up, then down), and the
         // experts that have no room on the card run on the CPU in the same time.
         let on_card = || {
             let mut tp = std::time::Instant::now();
+            let tp0 = tp;
             let (k, w) = (gpu_sel.len(), nff.max(nf));
             let ms: Vec<Mat> = [l.gate, l.up].into_iter().chain(gpu_sel.iter().map(|g| g.0)).collect();
             let gu = matvec_many(&ms, &[nrm.repeat(2), moe_in.repeat(k)].concat(), n);
@@ -329,7 +341,7 @@ impl<'a> Gemma4Model<'a> {
             let ms: Vec<Mat> = std::iter::once(l.down).chain(gpu_sel.iter().map(|g| g.1)).collect();
             let d = matvec_many(&ms, &a, w);
             lap(4, &mut tp);
-            d
+            (d, tp0.elapsed().as_secs_f32())
         };
         let on_cpu = || {
             let mut tp = std::time::Instant::now();
@@ -373,8 +385,9 @@ impl<'a> Gemma4Model<'a> {
             lap(5, &mut tp);
             dv
         };
-        let (d, dv) = crate::overlap::join(on_card, on_cpu);
-        crate::deepseek::mat::follow_routing(&cpu_sel.iter().map(|e| vec![e.0, e.1]).collect::<Vec<_>>());
+        let on_cpu = || { let t = std::time::Instant::now(); (on_cpu(), t.elapsed().as_secs_f32()) };
+        let ((d, tg), (dv, tc)) = crate::overlap::join(on_card, on_cpu);
+        if !fixed && !miss.is_empty() { self.balance.took(il, 1, tg, tc); }
         let mut mlp_n = vec![0f32; n];
         rms_norm_w(&d[..n], l.post_ffw_norm_1.as_ref().expect("expert FFN has no post_ffw_norm_1"), eps, &mut mlp_n);
         self.tr("ffn_mlp", il as i32, &mlp_n);
@@ -425,9 +438,19 @@ impl<'a> Gemma4Model<'a> {
         let (gate_up, down_exps) = (l.gate_up.as_ref().expect("expert FFN has no gate_up"), l.down_exps.as_ref().expect("expert FFN has no down_exps"));
         let mut d = vec![0f32; nt * k * n];
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
+        let _working = self.balance.begin(il, nt, sels.iter().flatten().map(|s| s.0));
+        let mut miss = vec![];
         for (e, uses) in by_e {
-            let (gm, dm) = (gate_up.expert(e, cfg.n_expert), down_exps.expert(e, cfg.n_expert));
-            if gm.gpu.is_some() && dm.gpu.is_some() { on_gpu.push((gm, dm, uses)); } else { on_cpu.push((gm, dm, uses)); }
+            let (gm, dm) = (gate_up.expert_opt(e, cfg.n_expert, false), down_exps.expert_opt(e, cfg.n_expert, false));
+            if gm.gpu.is_some() && dm.gpu.is_some() { on_gpu.push((gm, dm, uses)); } else { miss.push((e, uses)); }
+        }
+        let fetched = self.balance.fetch(il, nt, &miss.iter().map(|m| (m.0, m.1.len())).collect::<Vec<_>>());
+        // The CPU takes the experts of the fewest tokens: its time grows with them, the GPU's is mostly the copy.
+        miss.sort_by_key(|m| m.1.len());
+        let (left, _) = self.balance.on_cpu(il, nt, miss.len());
+        for (i, (e, uses)) in miss.into_iter().enumerate() {
+            let (gm, dm) = (fetched.of(gate_up.expert_host(e, cfg.n_expert)), fetched.of(down_exps.expert_host(e, cfg.n_expert)));
+            if i < left { on_cpu.push((gm, dm, uses)); } else { on_gpu.push((gm.staged(), dm.staged(), uses)); }
         }
         let xin = |uses: &[(usize, usize)]| -> Vec<f32> { uses.iter().flat_map(|&(t, _)| moe_in[t * n..(t + 1) * n].iter().copied()).collect() };
         let acts = |y: &[f32]| -> Vec<f32> { y.par_chunks_exact(2 * nf).flat_map_iter(|g| (0..nf).map(move |j| gelu(g[j]) * g[nf + j])).collect() };

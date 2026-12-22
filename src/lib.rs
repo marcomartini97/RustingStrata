@@ -30,7 +30,7 @@ mod gpu_ops;
 pub mod gpu_model;
 pub mod cpu_moe;
 pub mod expert_cache;
-pub mod host_cache;
+pub(crate) mod experts;
 pub mod ngram_cache;
 pub mod cpu_worker;
 pub mod overlap;

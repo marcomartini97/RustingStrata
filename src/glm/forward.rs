@@ -94,8 +94,6 @@ pub struct GlmModel<'a> {
     balance: Balance,
     /// Experts routed in the previous token, per layer, to read the next layer's likely pages while this one computes.
     last_routes: std::cell::RefCell<Vec<Vec<usize>>>,
-    /// Routed-expert counts [layer * n_expert + expert], from the prompt, used to preload the decode hot set.
-    route_counts: std::cell::RefCell<Vec<u32>>,
 }
 
 /// Context limit. Beyond `idx_top_k` the k-pool indexer selects rows; that path is checked against llama.cpp up to
@@ -131,10 +129,12 @@ impl<'a> GlmModel<'a> {
             layers.push(Layer { attn_norm: v("attn_norm.weight")?, ffn_norm: v("ffn_norm.weight")?, hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, mixer, ffn });
         }
         let n = cfg.n_layer;
+        let (tok_embd, out_w) = (Mat::load(g, "token_embd.weight")?, Mat::load(g, "output.weight")?);
+        let balance = Balance::new(g, "GLM", true, n, cfg.n_expert, layers.iter().enumerate().filter_map(|(il, l)| l.ffn.stack(il)));
         Ok(GlmModel {
-            tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
+            tok_embd, out_norm: vec_f32(g, "output_norm.weight")?, out_w,
             layers, state: (0..n).map(|_| State::default()).collect(), toks: vec![], trace: crate::settings::get().trace,
-            balance: Balance::new(n), last_routes: std::cell::RefCell::new(vec![vec![]; n]), route_counts: std::cell::RefCell::new(vec![0; n * cfg.n_expert]), cfg,
+            balance, last_routes: std::cell::RefCell::new(vec![vec![]; n]), cfg,
         })
     }
 
@@ -143,31 +143,6 @@ impl<'a> GlmModel<'a> {
         self.state.iter_mut().for_each(|s| *s = State::default());
         self.toks.clear();
         self.last_routes.borrow_mut().iter_mut().for_each(Vec::clear);
-        self.route_counts.borrow_mut().fill(0);
-    }
-
-    /// Put the prompt's hottest experts in VRAM before decoding. The prompt's routing predicts the reply's; filling
-    /// the cache coldest-first leaves the hottest experts resident when decoding starts.
-    fn preload_hot(&self) {
-        let Some(m) = self.layers.iter().find_map(|l| l.ffn.moe()) else { return };
-        let n = self.cfg.n_expert;
-        let slot = m.experts.bytes();
-        let resident = crate::deepseek::mat::dev_info().map_or(0, |i| i.1) / 3;
-        let cap = (crate::deepseek::mat::budget_left() / slot.max(1)).max(resident).min(4096);
-        if cap == 0 { return; }
-        let host_cap: usize = 1500;
-        if crate::settings::profile() { eprintln!("PRELOAD cap {cap} host {host_cap}"); }
-        let counts = self.route_counts.borrow();
-        let mut hot: Vec<(u32, usize)> = counts.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, c)| (*c, i)).collect();
-        hot.sort_unstable();
-        let vram_from = hot.len().saturating_sub(cap);
-        let host_from = vram_from.saturating_sub(host_cap);
-        for (idx, (_, i)) in hot.into_iter().enumerate() {
-            if idx < host_from { continue; }
-            let (il, e) = (i / n, i % n);
-            let Some(m) = self.layers[il].ffn.moe() else { continue };
-            if idx >= vram_from { m.experts.get(e, true); } else { m.experts.prefetch(e); }
-        }
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
@@ -372,8 +347,6 @@ impl<'a> GlmModel<'a> {
         self.layers[il].ffn.run(il, &self.balance, xs, (Act::SwiGlu(cfg.clamp_exp[il]), Act::SwiGlu(0.0)),
             |l, bias| route_sigmoid(l, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale),
             |picks| {
-                let mut counts = self.route_counts.borrow_mut();
-                for &(e, _) in picks.iter().flatten() { counts[il * cfg.n_expert + e] += 1; }
                 if step { self.last_routes.borrow_mut()[il] = picks[0].iter().map(|s| s.0).collect(); }
             })
     }
@@ -438,7 +411,6 @@ impl<'a> GlmModel<'a> {
             [t] => m.step_opt(*t, last),
             _ => { m.prefill_chunk(c); vec![] }
         });
-        self.preload_hot();
         out
     }
 

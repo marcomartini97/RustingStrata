@@ -83,7 +83,7 @@ impl NgramCache {
     /// For the mapped table `data`, which starts at byte `at` of `path`. None with too little RAM left over to be of
     /// use (under 1 GiB).
     pub fn new(data: &[u8], path: &std::path::Path, at: u64, lut: Option<PathBuf>) -> Option<Self> {
-        let room = (crate::memory::available_ram()? as usize).saturating_sub(RESERVE + crate::host_cache::live());
+        let room = (crate::memory::available_ram()? as usize).saturating_sub(RESERVE + crate::experts::host::live());
         if data.is_empty() || room < 1 << 30 { return None; }
         Self::with_reserve(data, path, at, lut, RESERVE)
     }
@@ -147,7 +147,7 @@ impl Inner {
 
     /// Bytes to read before the reserve is touched.
     fn headroom(&self) -> usize {
-        crate::memory::available_ram().map_or(0, |a| a as usize).saturating_sub(self.reserve + crate::host_cache::live())
+        crate::memory::available_ram().map_or(0, |a| a as usize).saturating_sub(self.reserve + crate::experts::host::live())
     }
 
     fn run(&self) {

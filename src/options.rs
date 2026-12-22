@@ -728,6 +728,11 @@ impl Engine {
             }
             return;
         }
+        // NemoChonk drafts with its MTP head or else with n-grams (`--spec-type`).
+        if arch == crate::nemochonk::ARCH && self.spec_type != "none" && !mtp {
+            if self.draft_model.is_some() { say!("warning: '{arch}' models take no --draft-model: ignored"); }
+            return;
+        }
         if arch == crate::nemochonk::ARCH && mtp {
             let why = if self.parallel > 1 { "MTP needs a single slot (--parallel 1)" }
                 else if !self.gpu() { "MTP needs a GPU" }

@@ -8,7 +8,7 @@ const MAX_HOLD: usize = 512;
 /// A way has to take this share of the time to be chosen: less is noise.
 const GAIN: f32 = 0.95;
 
-pub(super) struct Tuner {
+pub(crate) struct Tuner {
     ways: usize,
     /// Costs that make up a trial.
     trial: usize,
@@ -25,14 +25,14 @@ pub(super) struct Tuner {
 
 impl Tuner {
     /// Starts with way 0 of `ways`, which are in order: each lies between its neighbours.
-    pub(super) fn new(ways: usize, trial: usize) -> Self {
+    pub(crate) fn new(ways: usize, trial: usize) -> Self {
         Self { ways, trial, best: 0, sum: 0., n: 0, round: vec![], costs: vec![], hold: HOLD, wait: 1 }
     }
 
-    pub(super) fn way(&self) -> usize { self.round.get(self.costs.len()).copied().unwrap_or(self.best) }
+    pub(crate) fn way(&self) -> usize { self.round.get(self.costs.len()).copied().unwrap_or(self.best) }
 
     /// The current way cost this much time. True when another way than before turned out to be the best.
-    pub(super) fn record(&mut self, cost: f32) -> bool {
+    pub(crate) fn record(&mut self, cost: f32) -> bool {
         self.sum += cost;
         self.n += 1;
         if self.n < self.trial { return false; }
@@ -65,11 +65,33 @@ impl Tuner {
     }
 }
 
+/// The CPU's share of the experts a layer misses in VRAM, where both sides work at once: it follows their times, so a
+/// machine with many cores leans on the CPU and one with a fast card on the GPU. `--cpu-frac` fixes it.
+#[derive(Clone, Debug)]
+pub(crate) struct Share { now: std::cell::Cell<f32>, pinned: bool }
+
+impl Share {
+    pub(crate) fn new(start: f32) -> Self { Self { now: std::cell::Cell::new(start), pinned: false } }
+    /// Always this one, unless the user says otherwise.
+    pub(crate) fn pinned(at: f32) -> Self { Self { pinned: true, ..Self::new(at) } }
+    /// The share, and whether it is fixed (no GPU, or set by the user).
+    pub(crate) fn get(&self) -> (f32, bool) {
+        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        let fixed = crate::settings::cpu_share();
+        (fixed.unwrap_or(self.now()).clamp(0.0, 1.0), self.pinned || fixed.is_some())
+    }
+    /// Move toward the side that finished first (the seconds of each).
+    pub(crate) fn follow(&self, gpu: f32, cpu: f32) {
+        if !self.pinned && gpu + cpu > 0.0 { self.now.set((self.now() + 0.1 * (gpu - cpu) / (gpu + cpu)).clamp(0.0, 1.0)); }
+    }
+    pub(crate) fn now(&self) -> f32 { self.now.get() }
+}
+
 /// CPU shares of the experts a prompt chunk misses in VRAM.
 const SHARES: [f64; 3] = [0.62, 0.3, 0.0];
 
 /// The choices of one model on one machine, shared by its sequences.
-pub(super) struct Tuning {
+pub(crate) struct Tuning {
     decode: Tuner,
     batch: Tuner,
     /// The first chunk of a text and later ones, which cost more.
@@ -84,7 +106,7 @@ impl Default for Tuning {
 
 impl Tuning {
     /// Whether decoding copies the experts it misses to the GPU. A fixed CPU share of 0 or 1 decides it.
-    pub(super) fn streams(&self, share: Option<f64>, batch: bool) -> bool {
+    pub(crate) fn streams(&self, share: Option<f64>, batch: bool) -> bool {
         match share {
             Some(f) if f <= 0. => true,
             Some(f) if f >= 1. => false,
@@ -92,21 +114,21 @@ impl Tuning {
         }
     }
 
-    pub(super) fn share(&self, fixed: Option<f64>, first: bool) -> f64 {
+    pub(crate) fn share(&self, fixed: Option<f64>, first: bool) -> f64 {
         fixed.unwrap_or_else(|| SHARES[self.prompt[!first as usize].way()])
     }
 
-    pub(super) fn decoded(&mut self, n: usize, ms: f32) {
+    pub(crate) fn decoded(&mut self, n: usize, ms: f32) {
         let t = if n > 1 { &mut self.batch } else { &mut self.decode };
         if t.record(ms / n as f32) {
-            crate::say!("NemoChonk: experts missing from VRAM run on the {} while decoding{}: faster here",
+            crate::say!("Experts missing from VRAM run on the {} while decoding{}: faster here",
                 ["CPU", "GPU"][t.best], if n > 1 { " several replies" } else { "" });
         }
     }
 
-    pub(super) fn read(&mut self, first: bool, n: usize, ms: f32) {
+    pub(crate) fn read(&mut self, first: bool, n: usize, ms: f32) {
         let t = &mut self.prompt[!first as usize];
-        if t.record(ms / n as f32) { crate::say!("NemoChonk: --cpu-frac {} is fastest here for prompts", SHARES[t.best]); }
+        if t.record(ms / n as f32) { crate::say!("--cpu-frac {} is fastest here for prompts", SHARES[t.best]); }
     }
 }
 
@@ -129,4 +151,18 @@ fn tuner_finds_and_follows_the_fastest_way() {
     let mut t = Tuner::new(3, 1);
     let used = run(&mut t, [10., 10.5, 20.], 100, 0.02);
     assert!(t.best == 0 && used[2] == 0 && used[1] <= 4, "{used:?}");
+}
+
+#[test]
+fn share_follows_the_faster_side() {
+    let s = Share::new(0.5);
+    for _ in 0..100 { s.follow(3.0, 1.0); }
+    assert_eq!(s.now(), 1.0, "a slow GPU leaves the work to the CPU");
+    for _ in 0..4 { s.follow(1.0, 3.0); }
+    assert!((s.now() - 0.8).abs() < 1e-5);
+    s.follow(0.0, 0.0);
+    let p = Share::pinned(1.0);
+    p.follow(1.0, 9.0);
+    assert_eq!(p.now(), 1.0);
+    assert!((s.now() - 0.8).abs() < 1e-5);
 }

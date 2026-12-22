@@ -226,13 +226,15 @@ impl<'a> GigaChat4Model<'a> {
                 hs: vec![], m: 0,
             })
         }).transpose()?;
+        let out_w = Mat::load(g, "output.weight")?;
+        let balance = Balance::new(g, "GigaChat 4", true, layers.len(), cfg.n_expert, layers.iter().enumerate().filter_map(|(il, l)| l.ffn.stack(il)));
         let mut m = GigaChat4Model {
             tok_embd: Mat::host(g, "token_embd.weight")?,
             out_norm: GNorm::load(g, "output_norm")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             state: vec![State::default(); layers.len()],
             rope,
-            balance: Balance::new(layers.len()),
+            balance,
             mtp,
             drafts: (0, 0),
             layers,

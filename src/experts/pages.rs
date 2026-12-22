@@ -79,10 +79,10 @@ mod linux {
 }
 
 /// Bytes of expert pages found missing when their reads were requested (--profile).
-pub(super) static MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Return whether the entire matrix was already cached, when known.
-pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
+pub(crate) fn prefetch(data: &[u8]) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         linux::prefetch(data)
@@ -94,14 +94,14 @@ pub(super) fn prefetch(data: &[u8]) -> Option<bool> {
     }
 }
 
-pub(super) fn cool(data: &[u8]) {
+pub(crate) fn cool(data: &[u8]) {
     #[cfg(target_os = "linux")]
     linux::cool(data);
     #[cfg(not(target_os = "linux"))]
     let _ = data;
 }
 
-pub(super) fn random_access(data: &[u8]) {
+pub(crate) fn random_access(data: &[u8]) {
     #[cfg(target_os = "linux")]
     linux::random_access(data);
     #[cfg(not(target_os = "linux"))]

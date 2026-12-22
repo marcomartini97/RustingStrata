@@ -217,16 +217,18 @@ impl<'a> Hy4Model<'a> {
                 swa: cfg.swa[il],
             });
         }
+        let out_w = Mat::load(g, "output.weight")?;
+        let balance = Balance::new(g, "Hy4", true, cfg.n_layer, cfg.n_expert, layers.iter().enumerate().filter_map(|(il, l)| match &l.ffn { FfnBlock::Moe { moe, .. } => Some(moe.stack(il)), _ => None }));
         Ok(Hy4Model {
             tok_embd: Mat::host(g, "token_embd.weight")?,
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             engram_tab: if cfg.engram.is_some() { Some(Mat::host(g, "per_layer_token_embd.weight")?) } else { None },
             keys: vec![vec![]; cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
-            balance: Balance::new(cfg.n_layer),
+            balance,
             layers,
             cfg,
             toks: vec![],

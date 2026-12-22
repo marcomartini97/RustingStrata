@@ -1038,6 +1038,16 @@ impl NgramDrafter {
         }
     }
 
+    /// The sequence holds `toks` now: what it held before and what it read since, or another text.
+    pub fn follow(&mut self, toks: &[u32]) {
+        match toks.strip_prefix(&self.history[..]) {
+            Some([]) if !toks.is_empty() => {}
+            // A step or a checked draft; more than that is a prompt.
+            Some(new) if !self.history.is_empty() && new.len() <= 64 => self.accept(new),
+            _ => self.begin(toks),
+        }
+    }
+
     /// Like `draft`, also returning the matched prefix order (`0` for non-suffix drafters).
     pub fn draft_with_order(&mut self, sampled: u32, max_draft: usize) -> (Vec<u32>, usize) {
         let d = self.draft(sampled, max_draft);

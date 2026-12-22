@@ -3,6 +3,7 @@
 //! its text looks) and gets sampling, grammars, tools, images, prefix reuse, drafts and `--parallel` from this module.
 //! Everything with a default body is optional: override it only where the architecture needs or gains something.
 pub mod dflash;
+pub mod draft;
 pub mod moe;
 mod prompt;
 mod reply;
@@ -162,18 +163,18 @@ pub trait Model: Send + Sized {
     /// Returns the logits of those it read, none if it reads none: `toks` tells what a sequence still holds then.
     fn read_batch(_slots: &mut [&mut Self], _wants: &[Want]) -> Result<Vec<Vec<f32>>> { Ok(vec![]) }
     /// A reply of `n` tokens ended, `by_model` with its end token: the moment to keep its state and save statistics.
-    fn finished(&mut self, _n: usize, _by_model: bool) {}
+    fn finished(&mut self, _n: usize, _by_model: bool) { if let Some(c) = crate::experts::served() { c.save(); } }
     /// The request's effort, for models that take it outside the prompt.
     fn set_effort(&mut self, _effort: Option<&str>, _think: bool) {}
     /// Layers with experts, experts a layer and experts in slabs that the expert cache does not count, for `bench`.
     fn experts(&self) -> Option<(usize, usize, usize)> { None }
-    fn expert_stats(&self) -> Option<ExpertStats> { None }
+    fn expert_stats(&self) -> Option<ExpertStats> { crate::experts::served().map(|c| c.stats()) }
     /// The backend, the name of the card or cards and their VRAM in use and in total.
     fn device(&self) -> (String, String, Option<(u64, u64)>) {
         crate::deepseek::mat::dev_stats().map_or(("cpu".into(), String::new(), None), |(b, d, v)| (b.into(), d, v))
     }
     /// What image encodes run in.
-    fn encoder_room<'m>(&self) -> Room<'m> where Self: 'm { Box::new(|_, f| f()) }
+    fn encoder_room<'m>(&self) -> Room<'m> where Self: 'm { Box::new(|_, f| { let _room = crate::experts::image_room(); f() }) }
     /// Saves, restores or erases the sequence's state for `owner`. `None`: it cannot.
     fn slot_file(&mut self, _op: &SlotOp, _owner: u64) -> Option<Result<serde_json::Value>> { None }
     /// Leaves this many bytes of VRAM to other programs (`None`: takes them back). `None`: it cannot.

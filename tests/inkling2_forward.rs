@@ -79,7 +79,7 @@ fn same_up_to_tie(what: &str, got: &[u32], want: &[u32], logits: &[Vec<f32>]) {
     assert!(gap < 1.0, "{what}: token {i} differs from the baseline at a logit gap of {gap}");
 }
 
-/// Greedy decode of `n_gen` tokens through `spec_step_argmax`.
+/// Greedy decode of `n_gen` tokens through `spec_step`.
 fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Vec<u32> {
     let mut next = rusting_strata::ops::argmax(&m.prefill(ids)) as u32;
     let (mut got, mut pending) = (vec![], std::collections::VecDeque::<u32>::new());
@@ -87,7 +87,7 @@ fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Ve
         if eos.contains(&next) { break; }
         got.push(next);
         if i + 1 < n_gen {
-            if pending.is_empty() { pending.extend(m.spec_step_argmax(next, n_gen - (i + 1), eos)); }
+            if pending.is_empty() { pending.extend(m.spec_step(next, n_gen - (i + 1), eos, &mut rusting_strata::ops::Sampler::greedy())); }
             next = pending.pop_front().unwrap();
         }
     }

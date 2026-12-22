@@ -766,31 +766,6 @@ fn spec_prof(parts: [Duration; 3], accepted: usize) {
     }
 }
 
-/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
-/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
-/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct DraftGate { len: usize, pause: usize }
-
-impl DraftGate {
-    pub(crate) const PAUSE: usize = 16;
-
-    /// Tokens to draft this step, at most `max` (0: step without a draft).
-    pub(crate) fn take(&mut self, max: usize) -> usize {
-        if self.pause > 0 { self.pause -= 1; return 0; }
-        if self.len == 0 { self.len = max; }
-        self.len.min(max)
-    }
-
-    /// `accepted` of `drafted` draft tokens were taken.
-    pub(crate) fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
-        if drafted == 0 { return; }
-        if accepted == drafted { self.len = (drafted + 1).min(max); }
-        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
-        else if accepted == 0 { self.len = drafted - 1; }
-    }
-}
-
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
 /// its acceptance has collapsed, with experts partly on the CPU too: a head that drafts 3 tokens in 4 right often has 8
 /// or fewer hits in a 12-step window, and pausing on that undrafted steps whose drafts paid. EAGLE3 keeps its threshold.
@@ -5896,7 +5871,7 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, graded_draft_len, DraftGate, GpuModel,
+        adaptive_draft_len, adaptive_pause_after_miss, graded_draft_len, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
     use crate::backend::GpuTensor;
@@ -6237,33 +6212,6 @@ mod tests {
         assert_eq!(graded_draft_len(3, 6, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 5, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 4, 7, 5), 1);
-    }
-
-    #[test]
-    fn draft_gate_ramps_down_to_a_pause_and_back() {
-        let mut g = DraftGate::default();
-        assert_eq!(g.take(6), 6); // cold start drafts the full cap
-        g.feedback(6, 6, 6); // taken whole: holds the cap
-        assert_eq!(g.take(6), 6);
-        g.feedback(6, 0, 6); // nothing taken: one shorter
-        assert_eq!(g.take(6), 5);
-        g.feedback(5, 3, 6); // partial accept: unchanged
-        assert_eq!(g.take(6), 5);
-        g.feedback(5, 0, 6);
-        assert_eq!(g.take(6), 4);
-        g.feedback(4, 0, 6);
-        assert_eq!(g.take(6), 3);
-        g.feedback(3, 0, 6);
-        assert_eq!(g.take(6), 2);
-        g.feedback(2, 0, 6);
-        assert_eq!(g.take(6), 1);
-        g.feedback(1, 0, 6); // a single rejected draft pauses drafting
-        for _ in 0..DraftGate::PAUSE {
-            assert_eq!(g.take(6), 0);
-        }
-        assert_eq!(g.take(6), 1); // then it tries one again
-        g.feedback(1, 1, 6); // accepted: ramps back
-        assert_eq!(g.take(6), 2);
     }
 
     #[test]

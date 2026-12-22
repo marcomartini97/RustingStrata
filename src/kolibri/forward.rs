@@ -166,15 +166,17 @@ impl<'a> KolibriModel<'a> {
             });
         }
         let per_head = vec![vec![vec![]; cfg.n_head_kv]; cfg.n_layer];
+        let out_w = Mat::load(g, "output.weight")?;
+        let balance = Balance::new(g, "Kolibri", true, cfg.n_layer, cfg.n_expert, layers.iter().enumerate().filter_map(|(il, l)| l.ffn.stack(il)));
         Ok(KolibriModel {
             tok_embd: Mat::host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             k: per_head.clone(),
             v: per_head,
             first: vec![0; cfg.n_layer],
             blocks: vec![vec![]; cfg.n_layer],
-            balance: Balance::new(cfg.n_layer),
+            balance,
             layers,
             cfg,
             toks: vec![],

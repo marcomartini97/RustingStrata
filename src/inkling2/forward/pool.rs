@@ -6,17 +6,13 @@ use super::*;
 use super::worker::{HostExperts, InkWorker};
 use crate::backend::{Buf, GpuTensor};
 use crate::deepseek::mat::dev::{self, SlabBuf};
-use crate::quant::GgmlType;
+use crate::{experts::usage::Usage, quant::GgmlType};
 use std::sync::Arc;
 
-/// Share of a usage count kept per token: a count forgets in a few hundred tokens.
-const KEEP: f32 = 0.995;
 /// Experts copied into free slots per token while a pool fills, and into a less used expert's slot once it is full.
 /// A copy of an 8.5 MB expert takes about 0.7 ms over PCIe 3.0.
 const FILLS: usize = 4;
 const SWAPS: usize = 2;
-/// Share of a long count kept per token: the saved profile, which places the next run's experts at load.
-const LONG_KEEP: f32 = 0.9999;
 /// Slots past each pool's own for a prompt chunk's experts that are not in it (`stage`).
 pub(super) const STAGE: usize = 32;
 
@@ -82,11 +78,7 @@ struct Slots { buf: Option<Arc<SlabBuf>>, bytes: usize, owner: Vec<Option<(usize
 pub(super) struct Pool {
     slots: Vec<Slots>,
     pub layers: Vec<Option<PoolLayer>>,
-    /// Decayed uses, [layer * n_expert + expert].
-    counts: Vec<f32>,
-    /// The same with a memory of some ten thousand tokens: saved when the pool goes, read at the next load.
-    long: Vec<f32>,
-    profile: std::path::PathBuf,
+    usage: Usage,
     ne: usize,
     pub worker: InkWorker,
     /// (mailbox, layer) of the runs with a pool layer, in token order.
@@ -94,9 +86,6 @@ pub(super) struct Pool {
     /// Since the last PROF line: expert uses found in a slot, uses on the CPU, experts copied in.
     pub stats: [usize; 3],
     pub tokens: usize,
-    /// No saved profile was found: this pool adapts its slots as it runs and saves the profile when it goes. A pool
-    /// that loaded one keeps the placement it made at load, so a hit and a miss compute the same way on every run.
-    learn: bool,
 }
 
 impl Pool {
@@ -171,11 +160,9 @@ impl Pool {
         }
         if slots.iter().all(|s| s.buf.is_none()) { return None; }
         let worker = InkWorker::new(&*d.parts[0].be, c, runs.clone(), host).inspect_err(|e| eprintln!("inkling2: no CPU expert worker ({e:#})")).ok()?;
-        let profile = crate::expert_cache::cache_dir().join(format!("inkling2-profile-{}x{}-{}-{:?}.f32", c.n_layer, ne, c.n_embd, m.layers[0].gate_up.ty));
-        let long: Vec<f32> = std::fs::read(&profile).ok().filter(|b| b.len() == 4 * c.n_layer * ne)
-            .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).unwrap_or_default();
-        let learn = long.is_empty();
-        let mut pool = Pool { slots, layers, counts: vec![0.0; c.n_layer * ne], long, profile, ne, worker, runs, stats: [0; 3], tokens: 0, learn };
+        let mut bytes = vec![0; c.n_layer];
+        for k in &kinds { for &ip in &k.2 { bytes[ip] = k.1; } }
+        let mut pool = Pool { slots, layers, usage: Usage::new(Some(m.g), bytes, ne, 0, true), ne, worker, runs, stats: [0; 3], tokens: 0 };
         pool.fill(d).inspect_err(|e| eprintln!("inkling2: expert pool fill: {e:#}")).ok()?;
         Some(pool)
     }
@@ -188,21 +175,13 @@ impl Pool {
         let ne = self.ne;
         let per: Vec<f32> = (0..self.layers.len()).map(|ip| self.runs.iter().filter(|r| r.1 == ip).count() as f32).collect();
         let runs = |ip: usize| per[ip];
-        let have = !self.long.is_empty();
-        if !have { self.long = vec![0.0; self.counts.len()]; }
         for g in 0..self.slots.len() {
             let mut cand: Vec<(f32, usize, usize)> = self.layers.iter().enumerate()
                 .filter(|(_, l)| l.as_ref().is_some_and(|l| l.pool == g))
                 .flat_map(|(ip, _)| (0..ne).map(move |e| (ip, e)))
-                .map(|(ip, e)| (if have { self.long[ip * ne + e] } else { runs(ip) / (e + 1) as f32 }, ip, e)).collect();
+                .map(|(ip, e)| (match self.usage.score(ip, e) { s if s > 0.0 => 1e6 + s, _ => runs(ip) / (e + 1) as f32 }, ip, e)).collect();
             cand.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (slot, &(_, ip, e)) in cand.iter().take(self.slots[g].owner.len()).enumerate() { self.place(d, g, slot, ip, e)?; }
-        }
-        // Counts start from the profile at their steady size, so the first tokens move no more than later ones.
-        let steady = 1.0 / (1.0 - KEEP);
-        for (ip, l) in self.long.chunks(ne).enumerate() {
-            let s: f32 = l.iter().sum();
-            if s > 0.0 { for e in 0..ne { self.counts[ip * ne + e] = l[e] / s * steady * 8.0; } }
         }
         for pl in self.layers.iter().flatten() { d.parts[0].be.put(&pl.table, &pl.table_dev, 0)?; }
         Ok(())
@@ -249,30 +228,22 @@ impl Pool {
     pub fn base(&self, pl: &PoolLayer) -> (u64, usize) { let s = &self.slots[pl.pool]; (s.buf.as_ref().map_or(0, |b| b.addr()), s.bytes) }
 
     /// After a token, with the queue idle: count its routing, copy the most used missed experts into free slots, and
-    /// give a full pool's least used slot to a missed expert used more often (by more than one). Only while learning
-    /// (no saved profile): a pool placed from the profile only counts, because a slot that changes during a run
-    /// changes which experts the CPU computes, and with it the output of the next run on the same text.
+    /// give a full pool's least used slot to a missed expert clearly used more. A slot that changes during a run changes which
+    /// experts the CPU computes, and so the rounding of the next run on the same text: `--fixed-experts` avoids that.
     pub fn adapt(&mut self, d: &mut dev::Dev) -> Result<()> {
         let ne = self.ne;
         self.tokens += 1;
-        if !self.learn {
-            for &(il, _) in &self.runs {
-                for (_, s) in self.worker.routing(il) { self.stats[if s < 0 { 1 } else { 0 }] += 1; }
-            }
-            return Ok(());
-        }
-        for v in &mut self.counts { *v *= KEEP; }
-        for v in &mut self.long { *v *= LONG_KEEP; }
         let mut missed = vec![];
         for &(il, ip) in &self.runs {
             for (e, s) in self.worker.routing(il) {
                 if e >= ne { continue; }
-                self.counts[ip * ne + e] += 1.0;
-                self.long[ip * ne + e] += 1.0;
+                self.usage.observe(ip, 1, [e]);
                 if s < 0 { missed.push((ip, e)); self.stats[1] += 1; } else { self.stats[0] += 1; }
             }
         }
-        missed.sort_by(|a, b| self.counts[b.0 * ne + b.1].total_cmp(&self.counts[a.0 * ne + a.1]));
+        if self.usage.advance(1) { self.usage.age(); }
+        let score = |u: &Usage, x: (usize, usize)| u.score(x.0, x.1);
+        missed.sort_by(|a, b| score(&self.usage, *b).total_cmp(&score(&self.usage, *a)).then(a.cmp(b)));
         missed.dedup();
         let (mut fills, mut swaps, mut changed) = (0, 0, vec![]);
         for (ip, e) in missed {
@@ -283,8 +254,8 @@ impl Pool {
                 Some(_) => continue,
                 None if swaps < SWAPS => {
                     let Some((s, (vip, ve))) = self.slots[g].owner.iter().enumerate().filter_map(|(s, o)| o.map(|o| (s, o)))
-                        .min_by(|a, b| self.counts[a.1.0 * ne + a.1.1].total_cmp(&self.counts[b.1.0 * ne + b.1.1])) else { continue };
-                    if self.counts[ip * ne + e] <= self.counts[vip * ne + ve] + 1.0 { continue; }
+                        .min_by(|a, b| score(&self.usage, a.1).total_cmp(&score(&self.usage, b.1))) else { continue };
+                    if score(&self.usage, (ip, e)) <= crate::experts::vram::MARGIN * score(&self.usage, (vip, ve)) { continue; }
                     let vl = self.layers[vip].as_mut().unwrap();
                     vl.table[ve] = -1;
                     d.unpin(vl.host.gate_up.expert_host(ve, ne).data);
@@ -329,7 +300,7 @@ impl Pool {
 }
 
 impl Drop for Pool {
-    /// Unpin the slots (unless `unpin_all` ran) and, when it learned one, save the profile: the next load places from it.
+    /// Unpin the slots (unless `unpin_all` ran).
     ///
     /// Every path that drops a pool while the device is held calls `unpin_all` first. This is for the paths where the
     /// device is open but free to take: `Pool` is owned by `Device`, so its `Drop` runs as the `Device` field is
@@ -346,11 +317,5 @@ impl Drop for Pool {
                 None => {}
             }
         }
-        // ponytail: the profile is written once, by the first run long enough to learn one; a later change of
-        // workload keeps the old placement. Delete the file (`inkling2-profile-*.f32` in the cache dir) to learn again.
-        if !self.learn || self.tokens < 16 { return; }
-        let bytes: Vec<u8> = self.long.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if let Some(dir) = self.profile.parent() { let _ = std::fs::create_dir_all(dir); }
-        if let Err(e) = std::fs::write(&self.profile, bytes) { eprintln!("inkling2: expert profile {}: {e}", self.profile.display()); }
     }
 }

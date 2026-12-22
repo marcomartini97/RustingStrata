@@ -8,12 +8,6 @@ impl Dev {
         self.aff.get(&group).copied().unwrap_or(fallback)
     }
 
-    /// KV growth can reduce the available budget between ranking passes.
-    pub(in crate::deepseek) fn expert_capacity(&self) -> usize {
-        self.budget_left() + self.exs.iter().filter(|e| !self.pinned.contains(&e.1))
-            .map(|e| self.tensor(e.0).bytes()).sum::<usize>()
-    }
-
     /// Return a complete cold expert to the pool at a safe batch boundary.
     /// No replacement bytes are written into an in-flight allocation.
     pub(in crate::deepseek) fn retire_expert(&mut self, data: [&[u8]; 3]) {
@@ -54,22 +48,11 @@ impl Dev {
         d
     }
 
-    /// Restore a prior target without fabricating any router lookups.
-    pub(in crate::deepseek) fn prime_expert(&mut self, mut mats: [Mat; 3], preferred: usize) -> bool {
-        if mats.iter().any(|m| self.resident(m.data)) {
-            return mats.iter().all(|m| self.resident(m.data));
-        }
-        self.now += 1;
-        let need = mats.iter().map(|m| m.data.len()).sum();
-        self.ds_fill(&mut mats, None, preferred, need, true, &|_| None);
-        mats.iter().all(|m| !m.host_only())
-    }
-
     /// Resolve hits first. Every touched slot is protected until this layer
     /// finishes, regardless of how many more experts the prompt selects.
     /// Each triplet stays on one card. None in the result means CPU work.
     /// `src(key)`: a host copy of the mapped matrix at `key` to upload from, waited for (`HostCache`).
-    pub(crate) fn ds_experts<'s>(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool, reserve: Option<usize>, target: Option<&[bool]>,
+    pub(crate) fn ds_experts<'s>(&mut self, weights: &mut [[Mat; 3]], preferred: usize, share: f32, prompt: bool,
                                  src: &dyn Fn(usize) -> Option<&'s [u8]>) -> (Vec<Option<usize>>, usize) {
         self.reclaim();
         let start = self.now;
@@ -77,7 +60,7 @@ impl Dev {
         let mut cards = Vec::with_capacity(weights.len());
         let mut misses = 0;
         let old = self.lookups;
-        for (index, mats) in weights.iter_mut().enumerate() {
+        for mats in weights.iter_mut() {
             let mut card = None;
             let mut need = 0;
             self.now += 1; // one eviction timestamp for all three projections
@@ -98,8 +81,7 @@ impl Dev {
                 }
             }
             if need > 0 {
-                let admit = target.is_none_or(|hot| hot[index])
-                    && reserve.is_none_or(|left| self.budget_left() >= need + left);
+                let admit = !self.cached();
                 card = Some(self.ds_fill(mats, card, preferred, need, admit, src));
                 if mats.iter().any(|m| m.gpu.is_none()) { misses += 1; }
             }
@@ -115,7 +97,7 @@ impl Dev {
 
         // A broad prefill touches most of a layer. Stream its excess through
         // reusable slots instead of cycling the entire cache on every chunk.
-        let evict = target.is_none() && reserve.is_none() && !prompt && !crate::settings::get().place.fixed;
+        let evict = !self.cached() && !prompt && !crate::settings::get().place.fixed;
         let mut cpu = (misses as f32 * share).round() as usize;
         let mut next_stage = preferred;
         for (index, (mats, card)) in weights.iter_mut().zip(&mut cards).enumerate() {
@@ -175,31 +157,24 @@ pub(crate) fn run_cards<T: Sync>(
     if groups.is_empty() { return vec![]; }
     let Some(dev) = get() else { return vec![None; groups.len()] };
     let mut dev = dev.lock().unwrap();
-    let Dev { parts, gpu_pool, .. } = &mut *dev;
-    on_parts(parts, gpu_pool, groups, run)
+    on_parts(&mut dev.parts, groups, run)
 }
 
+/// Threads of their own, not Rayon's: the caller holds the device lock, and a Rayon thread that waits takes other work
+/// meanwhile, such as the host's half of the same layer, which wants that lock.
 fn on_parts<P: Send, T: Sync, R: Send>(
     parts: &mut [P],
-    gpu_pool: &mut Option<rayon::ThreadPool>,
     groups: &std::collections::BTreeMap<usize, T>,
     run: impl Fn(&P, &T) -> R + Sync,
 ) -> Vec<R> {
-    if let Some((&d, batch)) = groups.first_key_value() && groups.len() == 1 {
-        return vec![run(&parts[d], batch)];
-    }
-    if gpu_pool.is_none() {
-        *gpu_pool = rayon::ThreadPoolBuilder::new().num_threads(parts.len())
-            .thread_name(|i| format!("ds-gpu-{i}")).build().ok();
-    }
-    let jobs = parts.iter_mut().enumerate().filter_map(|(i, part)| groups.get(&i).map(|g| (part, g))).collect::<Vec<_>>();
-    debug_assert_eq!(jobs.len(), groups.len());
-    if let Some(pool) = gpu_pool {
-        let run = &run;
-        pool.install(|| jobs.into_par_iter().map(|(p, g)| run(p, g)).collect())
-    } else {
-        jobs.into_iter().map(|(p, g)| run(p, g)).collect()
-    }
+    let run = &run;
+    std::thread::scope(|s| {
+        let mut jobs = parts.iter_mut().enumerate().filter_map(|(i, part)| Some((part, groups.get(&i)?)));
+        let first = jobs.next();
+        let rest: Vec<_> = jobs.map(|(p, g)| s.spawn(move || run(p, g))).collect();
+        first.map(|(p, g)| run(p, g)).into_iter()
+            .chain(rest.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+    })
 }
 
 #[test]
@@ -208,11 +183,10 @@ fn split_devices_overlap_and_return_in_device_order() {
     // A worker cannot return until the other has entered. Avoid depending on
     // wall-clock speed or the number of threads in the CPU matmul pool.
     let mut parts = [10, 20, 30];
-    let mut pool = None;
     let jobs = BTreeMap::from([(2, 1), (0, 7)]);
     let entered = Mutex::new(0);
     let cv = Condvar::new();
-    let out = on_parts(&mut parts, &mut pool, &jobs, |p, j| {
+    let out = on_parts(&mut parts, &jobs, |p, j| {
         let mut n = entered.lock().unwrap();
         *n += 1;
         cv.notify_all();
@@ -222,5 +196,5 @@ fn split_devices_overlap_and_return_in_device_order() {
     });
     assert_eq!(out, [17, 31]);
     let one = BTreeMap::from([(1, 2)]);
-    assert_eq!(on_parts(&mut parts, &mut pool, &one, |p, j| p * j), [40]);
+    assert_eq!(on_parts(&mut parts, &one, |p, j| p * j), [40]);
 }

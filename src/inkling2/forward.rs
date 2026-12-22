@@ -8,7 +8,7 @@ use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
-use crate::gpu_model::DraftGate;
+use crate::{engine::draft::Gate, experts::tune::Share};
 use crate::weights::dot;
 use anyhow::{Context, Result, ensure};
 use half::{f16, slice::HalfFloatSliceExt};
@@ -87,6 +87,9 @@ pub struct Checkpoint {
 }
 
 pub struct Inkling2Model<'a> {
+    g: &'a Gguf,
+    /// The experts the device's slabs and pool do not hold, once those have their room.
+    experts: std::cell::OnceCell<crate::engine::moe::Balance>,
     pub cfg: Inkling2Config,
     /// Active context cap for this instance (`1..=cfg.ctx`).
     pub max_ctx: usize,
@@ -99,9 +102,9 @@ pub struct Inkling2Model<'a> {
     output: Mat<'a>,
     slots: Vec<Slot>,
     /// Share of a verify chunk's VRAM-cache misses the CPU computes; it follows the two sides' times.
-    cpu_share: std::cell::Cell<f32>,
+    cpu_share: Share,
     /// The same share for a chunk of tokens, where an expert runs once for all its tokens.
-    chunk_share: std::cell::Cell<f32>,
+    chunk_share: Share,
     /// CPU experts of the last `plan` of one token, and the seconds one takes.
     split: std::cell::Cell<(usize, f32)>,
     pub toks: Vec<u32>,
@@ -120,14 +123,13 @@ pub struct Inkling2Model<'a> {
     /// Speculative decoding stats: `(drafts_proposed, drafts_accepted)`.
     pub drafts: (usize, usize),
     /// DSpark's draft length, following its acceptance.
-    ds_gate: DraftGate,
+    ds_gate: Gate,
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
 /// for the router's input.
 /// Per-token expert counters of `plan` for --profile: CPU bytes, CPU experts, GPU experts copied up for one
-/// use, GPU experts; and the experts `Dev::admit` moved into VRAM.
-static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// use, GPU experts.
 static HYB: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 const PROF: [&str; 11] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits", "attn", "ffn", "step"];
 
@@ -539,6 +541,8 @@ impl<'a> Inkling2Model<'a> {
         }
         let ctx_cap = if max_ctx == 0 { cfg.n_ctx } else { max_ctx.clamp(1, cfg.n_ctx) };
         let mut m = Self {
+            g,
+            experts: Default::default(),
             max_ctx: ctx_cap,
             tok_embd: Mat::host(g, "token_embd.weight")?,
             tok_norm: f32s(g, "token_embd_norm.weight")?,
@@ -548,8 +552,8 @@ impl<'a> Inkling2Model<'a> {
             out_norm: f32s(g, "output_norm.weight")?,
             output: Mat::load(g, "output.weight")?,
             slots: (0..cfg.n_slot()).map(|_| Slot::default()).collect(),
-            cpu_share: std::cell::Cell::new(0.5),
-            chunk_share: std::cell::Cell::new(0.3),
+            cpu_share: Share::new(0.5),
+            chunk_share: Share::new(0.3),
             split: Default::default(),
             toks: vec![],
             trace: crate::settings::get().trace,
@@ -560,7 +564,7 @@ impl<'a> Inkling2Model<'a> {
             dspark: None,
             spec_draft_max: 3,
             drafts: (0, 0),
-            ds_gate: DraftGate::default(),
+            ds_gate: Gate::default(),
             cfg,
         };
         if !m.trace && !crate::settings::get().dump.is_some() {
@@ -576,7 +580,7 @@ impl<'a> Inkling2Model<'a> {
         if let Some(d) = &mut self.device { d.forget(); }
         if let Some(ng) = &mut self.ngram { ng.reset(); }
         if let Some(ds) = &mut self.dspark { ds.reset(); }
-        self.ds_gate = DraftGate::default();
+        self.ds_gate = Gate::default();
     }
 
     /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
@@ -780,18 +784,21 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self, share: &std::cell::Cell<f32>) -> (f32, bool) {
-        static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let fixed = *FIXED.get_or_init(|| {
-            crate::settings::cpu_share()
-        });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+    fn share(&self, share: &Share) -> (f32, bool) {
+        let (now, fixed) = share.get();
         // A single token (and a draft check) gives every miss to the CPU by default: staging an expert costs an
-        // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. That is also the
-        // placement that made the output repeatable on main: the share never moves, so a hit and a miss compute the
-        // same way on every run.
-        let fixed = fixed.or(std::ptr::eq(share, &self.cpu_share).then_some(1.0));
-        (fixed.unwrap_or(share.get()).clamp(0.0, 1.0), fixed.is_some())
+        // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. It also makes the
+        // output repeatable: a hit and a miss compute the same way on every run.
+        if !fixed && std::ptr::eq(share, &self.cpu_share) { (1.0, true) } else { (now, fixed) }
+    }
+
+    /// The shared expert cache, in the VRAM the device leaves. None before the device is there.
+    fn cached(&self) -> Option<&crate::engine::moe::Balance> {
+        // `step` takes the device out of the model while it runs.
+        if self.device.is_none() && !self.no_device { return self.experts.get(); }
+        Some(self.experts.get_or_init(|| crate::engine::moe::Balance::new(self.g, "Inkling 2", false, self.cfg.n_layer, self.cfg.n_expert,
+            self.layers.iter().enumerate().filter(|(ip, _)| !self.device.as_ref().is_some_and(|d| d.holds(*ip)))
+                .map(|(ip, l)| (ip, Some(0), vec![l.gate_up, l.down])))))
     }
 
     /// The routed experts of one token in layer `ip`: those of the GPU as `(gate_up, expert, weight)`, those of the
@@ -810,29 +817,11 @@ impl<'a> Inkling2Model<'a> {
         // share; 0 (also `--fixed-experts`) runs every expert on the GPU: the same numerics on every run.
         self.lap(4, t);
         let (share, fixed) = self.share(&self.cpu_share);
-        let mut gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
-        if !fixed && let Some(d) = crate::deepseek::mat::dev::get() {
-            // An expert runs on the GPU when both its matrices are in VRAM. The most used of the others may take the
-            // slots of a less used one (`Dev::admit`): the cache follows what this text routes to.
-            let mut d = d.lock().unwrap();
-            let mat = |m: &Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
-            let mut miss = vec![];
-            for (gu, &(e, _)) in gus.iter_mut().zip(&sel) {
-                let dn = l.down.expert_host(e, ne);
-                if gu.gpu.is_some() && d.resident(dn.data) { continue; }
-                gu.gpu = None;
-                miss.push((e, [mat(&l.gate_up.expert_host(e, ne)), mat(&dn)]));
-            }
-            let cands: Vec<_> = miss.iter().map(|m| m.1).collect();
-            if let Some(i) = d.admit(&cands) {
-                let e = miss[i].0;
-                let j = sel.iter().position(|s| s.0 == e).unwrap();
-                gus[j] = l.gate_up.expert_host(e, ne);
-                gus[j].gpu = d.ex.get(&(gus[j].data.as_ptr() as usize)).map(|&p| d.exs[p].0);
-                ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        let bal = self.cached();
+        let _working = bal.and_then(|b| b.begin(ip, 1, sel.iter().map(|s| s.0)));
+        let gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
         let n_miss = gus.iter().filter(|m| m.gpu.is_none()).count();
+        if let Some(b) = bal { b.in_ram(ip, sel.iter().zip(&gus).filter(|(_, m)| m.host_only()).map(|(s, _)| s.0)); }
         // No staged copies unless `share()` said so (`--fixed-experts`' 0.0): with the share fixed at 1.0 every miss goes to the CPU, as on main, and the output repeats run to run.
         let n_stage = if fixed { n_miss - (share * n_miss as f32).round() as usize } else { 0 };
         let mut left = n_miss - n_stage;
@@ -920,8 +909,11 @@ impl<'a> Inkling2Model<'a> {
         let cell = if xs.len() <= device::VERIFY_MAX { &self.cpu_share } else { &self.chunk_share };
         let (share, fixed) = self.share(cell);
         let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
+        let bal = self.cached();
+        let _working = bal.and_then(|b| b.begin(ip, xs.len(), sels.iter().flatten().map(|s| s.0)));
         let gus: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, l.gate_up.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()))).collect();
         let n_miss = gus.iter().filter(|g| g.1.gpu.is_none()).count();
+        if let Some(b) = bal { b.in_ram(ip, gus.iter().filter(|g| g.1.host_only()).map(|g| g.0)); }
         let mut left = (share * n_miss as f32).round() as usize;
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
         for (e, gu) in gus {
@@ -984,10 +976,10 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Count the two sides' times and move the CPU share toward the side that finished first.
-    fn balance(&self, share: &std::cell::Cell<f32>, adapt: bool, tg: f32, tc: f32) {
+    fn balance(&self, share: &Share, adapt: bool, tg: f32, tc: f32) {
         self.prof[5].set(self.prof[5].get() + tg as f64);
         self.prof[6].set(self.prof[6].get() + tc as f64);
-        if adapt && tg + tc > 0.0 { share.set((share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+        if adapt { share.follow(tg, tc); }
     }
 
     /// One layer run of a chunk of tokens (the first at `pos`): slot `il` (state) with the weights of layer `ip`.
@@ -1176,128 +1168,28 @@ impl<'a> Inkling2Model<'a> {
         (draft, ds)
     }
 
-    /// Greedy speculative step from `anchor_tok`: proposes up to `max_draft` draft tokens, verifies `[anchor_tok, drafts..]`
-    /// in one batched pass, commits `[anchor_tok, accepted_drafts..]` into `self.toks`, and returns the newly verified
-    /// tokens `[accepted_drafts.., bonus]` (where `bonus` is the next anchor token, not yet in `self.toks`, unless an
-    /// accepted draft was EOS).
-    pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
+    /// A step from `anchor_tok` with up to `max_draft` drafts, checked in one pass. Returns the tokens after it: the drafts
+    /// that were taken and one more, which is not in `toks` yet.
+    pub fn spec_step(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32], smp: &mut crate::ops::Sampler) -> Vec<u32> {
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
+        let pick = |smp: &mut crate::ops::Sampler, l: &[f32]| smp.pick(l).unwrap_or_else(|_| crate::ops::argmax(l)) as u32;
         if draft.is_empty() {
-            return vec![self.step_argmax(anchor_tok)];
-        }
-        let pos0 = self.toks.len();
-        let mut cand = Vec::with_capacity(1 + draft.len());
-        cand.push(anchor_tok);
-        cand.extend_from_slice(&draft);
-        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
-        // The host fallback verifies the anchor only.
-        cand.truncate(logits.len());
-        let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
-        let mut out = Vec::with_capacity(nt);
-        let mut accepted = 0usize;
-        let mut hit_eos = false;
-        let mut bonus = None;
-        for (j, &d_tok) in draft.iter().enumerate() {
-            let want = crate::ops::argmax(&logits[j]) as u32;
-            if want == d_tok {
-                accepted += 1;
-                out.push(d_tok);
-                if eos.contains(&d_tok) {
-                    hit_eos = true;
-                    break;
-                }
-            } else {
-                bonus = Some(want);
-                break;
-            }
-        }
-        if !hit_eos {
-            let b = bonus.unwrap_or_else(|| crate::ops::argmax(&logits[accepted]) as u32);
-            out.push(b);
-        }
-        let keep = 1 + accepted;
-        self.drafts.0 += draft.len();
-        self.drafts.1 += accepted;
-        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
-        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
-        out
-    }
-
-    /// Speculative step with `Sampler` (supports both greedy/penalized and probabilistic `temp > 0` rejection sampling).
-    pub fn spec_step(
-        &mut self,
-        anchor_tok: u32,
-        max_draft: usize,
-        eos: &[u32],
-        smp: &mut crate::ops::Sampler,
-    ) -> Vec<u32> {
-        let pure_greedy = smp.is_greedy();
-        if pure_greedy {
-            return self.spec_step_argmax(anchor_tok, max_draft, eos);
-        }
-        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
-        if draft.is_empty() {
+            if smp.is_greedy() { return vec![self.step_argmax(anchor_tok)]; }
             let l = self.step(anchor_tok);
-            let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
-            return vec![next];
+            return vec![pick(smp, &l)];
         }
         let pos0 = self.toks.len();
-        let mut cand = Vec::with_capacity(1 + draft.len());
-        cand.push(anchor_tok);
-        cand.extend_from_slice(&draft);
+        let cand: Vec<u32> = std::iter::once(anchor_tok).chain(draft).collect();
         let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
         // The host fallback verifies the anchor only.
-        cand.truncate(logits.len());
-        let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
-        let mut out = Vec::with_capacity(nt);
-        let mut accepted = 0usize;
-        let mut hit_eos = false;
-        let mut bonus = None;
-        for (j, &d_tok) in draft.iter().enumerate() {
-            if smp.temp <= 0.0 {
-                let want = smp.pick(&logits[j]).unwrap_or_else(|_| crate::ops::argmax(&logits[j])) as u32;
-                if want == d_tok {
-                    accepted += 1;
-                    out.push(d_tok);
-                    if eos.contains(&d_tok) {
-                        hit_eos = true;
-                        break;
-                    }
-                } else {
-                    bonus = Some(want);
-                    break;
-                }
-            } else {
-                match smp.accept(&logits[j], d_tok as usize) {
-                    Ok(None) => {
-                        accepted += 1;
-                        out.push(d_tok);
-                        if eos.contains(&d_tok) {
-                            hit_eos = true;
-                            break;
-                        }
-                    }
-                    Ok(Some(rep)) => {
-                        bonus = Some(rep as u32);
-                        break;
-                    }
-                    Err(_) => {
-                        bonus = Some(crate::ops::argmax(&logits[j]) as u32);
-                        break;
-                    }
-                }
-            }
-        }
-        if !hit_eos {
-            let b = bonus.unwrap_or_else(|| smp.pick(&logits[accepted]).unwrap_or_else(|_| crate::ops::argmax(&logits[accepted])) as u32);
-            out.push(b);
-        }
-        let keep = 1 + accepted;
-        self.drafts.0 += draft.len();
-        self.drafts.1 += accepted;
-        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
-        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
-        out
+        let nt = logits.len();
+        let (n, next) = crate::engine::draft::check(&cand[1..nt], &logits, eos, smp);
+        self.drafts.0 += nt - 1;
+        self.drafts.1 += n;
+        if from_ds { self.ds_gate.feedback(nt - 1, n, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
+        self.commit_batch(pos0, n + 1, nt, &cand[..nt], feats.as_deref());
+        let next = next.unwrap_or_else(|| pick(smp, &logits[n]));
+        cand[1..=n].iter().copied().chain([next]).collect()
     }
 
     /// Snapshot the current prefix state so a later turn can roll back generated tokens in milliseconds.
@@ -1484,34 +1376,15 @@ impl<'a> Inkling2Model<'a> {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
             let parts: Vec<String> = PROF.iter().zip(&self.prof).map(|(n, c)| format!("{n} {:.1}", c.replace(0.0) * 1e3)).collect();
-            eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, expert ms cpu {:.2}, chunk share {:.2}, CPU experts {} MB in {}, copied up {} of the GPU's {}, admitted {}",
-                t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.split.get().1 * 1e3, self.chunk_share.get(),
-                HYB[0].swap(0, Relaxed) >> 20, HYB[1].swap(0, Relaxed), HYB[2].swap(0, Relaxed), HYB[3].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
+            eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, expert ms cpu {:.2}, chunk share {:.2}, CPU experts {} MB in {}, copied up {} of the GPU's {}",
+                t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.split.get().1 * 1e3, self.chunk_share.now(),
+                HYB[0].swap(0, Relaxed) >> 20, HYB[1].swap(0, Relaxed), HYB[2].swap(0, Relaxed), HYB[3].swap(0, Relaxed));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
-    #[test]
-    fn draft_gate_follows_acceptance() {
-        let mut g = DraftGate::default();
-        assert_eq!(g.take(3), 3, "starts at the cap");
-        g.feedback(3, 0, 3);
-        assert_eq!(g.take(3), 2);
-        g.feedback(2, 1, 3);
-        assert_eq!(g.take(3), 2, "a partly taken draft keeps its length");
-        g.feedback(2, 0, 3);
-        assert_eq!(g.take(3), 1);
-        g.feedback(1, 0, 3);
-        for _ in 0..DraftGate::PAUSE { assert_eq!(g.take(3), 0, "paused"); }
-        assert_eq!(g.take(3), 1, "tries one again after the pause");
-        g.feedback(1, 1, 3);
-        g.feedback(2, 2, 3);
-        g.feedback(3, 3, 3);
-        assert_eq!(g.take(3), 3, "full acceptance grows back to the cap, not past it");
-    }
     use super::*;
 
     #[test]

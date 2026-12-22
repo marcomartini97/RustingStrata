@@ -743,7 +743,9 @@ impl<'a> MuseModel<'a> {
         seq.push((anchor, None));
         for &d in draft { seq.push((d, None)); }
         let mut logits = self.forward_seq(&seq, Want::All);
-        let (accepted, next_idx) = greedy_accepted_prefix(draft, &mut logits, eos);
+        // The same tie break as ordinary Muse decoding (last maximum).
+        let next_idx = crate::engine::draft::agreed(draft, eos, |j, d| crate::grammar::greedy(&mut None, &mut logits[j]) == d);
+        let accepted = draft[..next_idx].to_vec();
         if next_idx < draft.len() {
             let keep_len = p0 + next_idx + 1;
             self.toks.truncate(keep_len);
@@ -765,21 +767,6 @@ impl<'a> MuseModel<'a> {
         self.trim_cache();
         (accepted, logits.swap_remove(next_idx))
     }
-}
-
-/// Matches `draft` against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the first mismatch or EOS.
-fn greedy_accepted_prefix(draft: &[u32], logits: &mut [Vec<f32>], eos: &[u32]) -> (Vec<u32>, usize) {
-    let mut accepted = Vec::with_capacity(draft.len());
-    for (j, &d) in draft.iter().enumerate() {
-        // Use the same tie break as ordinary Muse decoding (last maximum).
-        let pred = crate::grammar::greedy(&mut None, &mut logits[j]);
-        if pred == d && !eos.contains(&pred) {
-            accepted.push(d);
-        } else {
-            return (accepted, j);
-        }
-    }
-    (accepted, draft.len())
 }
 
 #[cfg(test)]
@@ -858,16 +845,6 @@ mod tests {
                 assert!(h.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }
-    }
-
-    #[test]
-    fn greedy_prefix_stops_at_first_mismatch() {
-        let one_hot = |t: u32| { let mut v = vec![0f32; 8]; v[t as usize] = 1.0; v };
-        let draft = [1, 2, 3];
-        let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(4), one_hot(3), one_hot(5)], &[7]);
-        assert_eq!((acc, idx), (vec![1], 1));
-        let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
-        assert_eq!((acc, idx), (vec![1, 2, 3], 3));
     }
 
     #[test]

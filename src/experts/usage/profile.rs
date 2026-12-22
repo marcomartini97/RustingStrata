@@ -1,7 +1,7 @@
 //! Persist routing statistics, never tokens, logits, pointers or KV data.
 //! Entries follow layer / expert order. A restore re-plans against the
 //! current budget and only actually used groups are uploaded.
-use super::{Lookup, Tier, Usage};
+use super::{Entry, Tier, Usage};
 use crate::gguf::{Gguf, fnv1a64};
 use std::{fs, io::{self, Read, Write}, path::PathBuf};
 
@@ -46,7 +46,7 @@ impl Profile {
         Some(Self::new(state_dir()?, fnv1a64(&id)))
     }
 
-    fn load(&self, layers: usize, n: usize) -> Option<Vec<Usage>> {
+    fn load(&self, layers: usize, n: usize) -> Option<Vec<Entry>> {
         let mut f = fs::File::open(&self.file).ok()?;
         let size = HEADER.checked_add(ROW.checked_mul(layers.checked_mul(n)?)?)?;
         if f.metadata().ok()?.len() != size as u64 { return None; }
@@ -60,12 +60,12 @@ impl Profile {
             let history = f32::from_le_bytes(v[4..8].try_into().ok()?);
             if [recent, history].iter().any(|x| !(0.0..=1.0e9).contains(x)) { return None; }
             let tier = match v[8] { 0 => Tier::Disk, 1 => Tier::Ram, 2 => Tier::Gpu, _ => return None };
-            Some(Usage { recent, history, tier, ..Usage::default() })
+            Some(Entry { recent, history, tier, ..Entry::default() })
         }).collect()
     }
 
     /// Keep a valid previous checkpoint until the replacement is complete.
-    fn save(&mut self, entries: &[Usage], n: usize) -> io::Result<()> {
+    fn save(&mut self, entries: &[Entry], n: usize) -> io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = self.file.parent() { fs::create_dir_all(dir)?; }
@@ -107,14 +107,14 @@ impl Profile {
     }
 }
 
-impl Lookup {
+impl Usage {
     pub(super) fn attach(&mut self, profile: Profile) {
         let saved = profile.load(self.bytes.len(), self.per_layer).filter(|v| v.iter().any(|x| x.history > 0.0));
         crate::say!("Expert routing profile: {} ({})", profile.file.display(), if saved.is_some() { "loaded" } else { "learning" });
         if let Some(entries) = saved {
             self.entries = entries;
             // Do not age the profile each time a server restarts.
-            self.plan(false);
+            self.rank(false);
         }
         self.profile = Some(profile);
     }
@@ -135,7 +135,7 @@ impl Lookup {
     }
 }
 
-impl Drop for Lookup {
+impl Drop for Usage {
     fn drop(&mut self) { self.checkpoint(true); }
 }
 
@@ -147,27 +147,27 @@ mod tests {
     fn restore_keeps_counts_and_replans_for_a_smaller_device() {
         let dir = std::env::temp_dir().join(format!("strata-{}-deepseek-lookup", std::process::id()));
         let mut profile = Profile::new(dir.clone(), 42);
-        let mut table = Lookup::new(vec![8, 8], 2, 16, 8);
-        table.observe(1, 4, &[(0, 3), (1, 1)]);
-        table.rank();
-        table.entries[2].loaded = true;
+        let mut table = Usage::new(None, vec![8, 8], 2, 8, false);
+        table.set_vram(16);
+        table.observe(1, 4, [0, 0, 0, 1]);
+        table.rank(true);
         profile.save(&table.entries, 2).unwrap();
         let restored = profile.load(2, 2).unwrap();
         assert_eq!(restored[2].history, table.entries[2].history);
         assert_eq!(restored[3].recent, table.entries[3].recent);
         assert_eq!(restored[3].tier, Tier::Gpu);
-        assert!(!restored[2].loaded);
         assert!(profile.load(1, 4).is_none());
         assert!(profile.load(1, 2).is_none());
         profile.key += 1;
         assert!(profile.load(2, 2).is_none());
         profile.key -= 1;
 
-        let mut next = Lookup::new(vec![8, 8], 2, 8, 16);
+        let mut next = Usage::new(None, vec![8, 8], 2, 16, false);
+        next.set_vram(8);
         next.attach(profile);
         assert_eq!(next.entries[2].recent, table.entries[2].recent);
         assert_eq!(next.entries[3].tier, Tier::Ram);
-        assert_eq!(next.observe(1, 1, &[(0, 1), (1, 1)]), Some(vec![true, false]));
+        next.observe(1, 1, [0, 1]);
         next.changed(1);
         next.checkpoint(true);
         let mut profile = next.profile.take().unwrap();

@@ -4592,7 +4592,7 @@ impl<'a> ExpertBanks<'a> {
 /// first, then the downs. Of a prompt (`nt` over 16 tokens) only the experts at least twice as popular as average
 /// among its tokens are kept as recent, so one prompt cannot flush the experts decode keeps using. None without a cache.
 fn host_copies<'m>(m: &'m Model, il: usize, experts: impl Iterator<Item = (usize, usize)>, nt: usize)
-    -> Option<(Vec<Option<Local<'m>>>, crate::host_cache::Pins<'m>)> {
+    -> Option<(Vec<Option<Local<'m>>>, crate::experts::host::Pins<'m>)> {
     let host = m.host_cache()?;
     let (n, used) = (m.cfg.n_expert, m.cfg.n_expert_used.max(1));
     let banks = ExpertBanks::model(m, il);
@@ -6448,7 +6448,7 @@ mod tests {
             .flat_map(|s| std::iter::repeat_n(m.w.layer(0, s).unwrap().data.len() / n, n)).collect::<Vec<_>>();
         // A third of the matrices fit.
         let bytes = lens.iter().map(|&l| (l + 4095).next_multiple_of(4096)).sum::<usize>() / 3;
-        m.set_host_cache(crate::host_cache::HostCache::new(&g, &lens, bytes).unwrap());
+        m.set_host_cache(crate::experts::host::HostCache::new(&g, &lens, bytes).unwrap());
         let ne = m.cfg.n_embd;
         let hs: Vec<Vec<f32>> = (0..4).map(|t| (0..ne).map(|i| ((i * 23 + t * 41 + 3) % 97) as f32 / 48.0 - 1.0).collect()).collect();
         let (mut d0, mut d1, mut m0, mut m1) = (DecodeExpertScratch::new(), DecodeExpertScratch::new(), MultiExpertScratch::new(), MultiExpertScratch::new());
