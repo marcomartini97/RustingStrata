@@ -389,7 +389,7 @@ impl ModelConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<ModelConfig> {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
-            ensure!(!crate::engine::runs(&arch), "'{arch}' models run with chat, generate, bench and serve only");
+            ensure!(crate::qwen::runs(&arch), "'{arch}' models run with chat, generate, bench and serve only");
             bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, lfm3, nanbeige)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;

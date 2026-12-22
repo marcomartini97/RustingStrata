@@ -301,6 +301,14 @@ pub struct Engine {
     pub sampling: crate::sampling::Sampling,
 }
 
+impl Default for Engine {
+    /// The options of a command line that gives none.
+    fn default() -> Self {
+        let c = Engine::augment_args(clap::Command::new("").no_binary_name(true));
+        <Engine as clap::FromArgMatches>::from_arg_matches(&c.get_matches_from(Vec::<String>::new())).expect("no option is required")
+    }
+}
+
 impl Engine {
     pub fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
         let interval = configured_status_interval(self.status_interval, self.pretty);
@@ -319,6 +327,25 @@ impl Engine {
             Some(_) => Ok(false),
             None => Ok(self.gpu && cuda()),
         }
+    }
+
+    /// Opens the model of a command that generates text, with what its calibration and its file set.
+    pub fn open(&mut self, path: &Path) -> anyhow::Result<Gguf> { self.open_with(path, false) }
+    /// `open` with the page-cache preload left for later (`Gguf::start_deferred_preload`).
+    pub fn open_deferred(&mut self, path: &Path) -> anyhow::Result<Gguf> { self.open_with(path, crate::gguf::preload_defer_in_serve()) }
+    fn open_with(&mut self, path: &Path, defer: bool) -> anyhow::Result<Gguf> {
+        self.own_calib(path);
+        let g = self.open_model_with_defer(path, defer)?;
+        self.take_sampling(&g);
+        self.own_warn(&g);
+        Ok(g)
+    }
+
+    /// Right before the load, with `--ctx` final: the VRAM reserve and the thread pool, which `GpuModel` sets up itself.
+    pub fn before_load(&self, g: &Gguf) {
+        if crate::qwen::runs(g.arch_name()) { return; }
+        self.own_reserve(g);
+        self.ds_threads();
     }
 
     pub fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
@@ -340,7 +367,7 @@ impl Engine {
             if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
             return Ok(g);
         }
-        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| crate::engine::runs(a)) {
+        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !crate::qwen::runs(a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes an embedded `.basalt` drafter or the head file next to it,
@@ -350,7 +377,7 @@ impl Engine {
             self.mtp_model = Some(path.to_path_buf());
             self.mtp_auto = true;
         } else if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !crate::engine::runs(a))
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| crate::qwen::runs(a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -362,7 +389,7 @@ impl Engine {
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
-            .is_some_and(|arch| !crate::engine::runs(arch)) {
+            .is_some_and(|arch| crate::qwen::runs(arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
@@ -497,7 +524,7 @@ impl Engine {
     /// before its forward opens the GPUs.
     pub fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
-        if !crate::engine::runs(arch) { return; }
+        if crate::qwen::runs(arch) { return; }
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if crate::inkling2::is_arch(arch) || arch == crate::gigachat4::ARCH {
@@ -519,7 +546,7 @@ impl Engine {
         if self.calibration_run { return; }
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
-        if !crate::engine::runs(arch.as_str()) { return; }
+        if crate::qwen::runs(arch.as_str()) { return; }
         // A CPU-only DeepSeek or NemoChonk run has no GPU chunk or CPU/GPU split to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
         if (arch == "deepseek41" || arch == crate::nemochonk::ARCH)
@@ -652,7 +679,7 @@ impl Engine {
         Ok(crate::engine::Opts {
             sampler: self.sampler(), seed: self.seed, think: self.think_default, effort: self.reasoning_effort.clone(), thinking_budget: self.thinking_budget,
             mmproj: self.mmproj_for(model), draft_model: self.draft_model.clone(), ngram: self.ngram_config()?, mtp: self.mtp(),
-            chunk: self.ds_chunk(), ctx: 0, parallel: self.parallel.max(1),
+            chunk: self.ds_chunk(), ctx: 0, parallel: self.parallel.max(1), serving: false, flags: std::sync::Arc::new(self.clone()), model: model.to_path_buf(),
         })
     }
 
@@ -676,7 +703,7 @@ impl Engine {
     /// Says which draft options do nothing for a model outside the main engine (`engine::runs`).
     pub fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
-        if !crate::engine::runs(arch) { return; }
+        if crate::qwen::runs(arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         if arch == crate::nemochonk::ARCH && g.nemo_mtp().is_some() {

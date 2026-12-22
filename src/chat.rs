@@ -821,6 +821,25 @@ fn minicpm5_calls(text: &str, tools: &[Json], finished_only: bool) -> Option<(St
     (!calls.is_empty()).then_some((content, calls))
 }
 
+/// The model's template family (tool calls, thinking), and the Jinja template that builds the prompt when
+/// `--chat-template` or `--jinja` asks for one.
+pub fn template_of(g: &crate::gguf::Gguf, file: Option<&std::path::Path>, own_jinja: bool) -> anyhow::Result<(Template, Option<Jinja>)> {
+    let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
+    let t = Template::detect(own);
+    crate::detail!("chat template: {t:?}");
+    let (name, src) = match (file, own_jinja) {
+        (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
+        (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
+        (None, false) => return Ok((t, None)),
+    };
+    let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
+        .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
+    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let j = Jinja::new(&name, src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id"), add_bos)?;
+    crate::detail!("chat template {name}: Jinja");
+    Ok((t, Some(j)))
+}
+
 impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {

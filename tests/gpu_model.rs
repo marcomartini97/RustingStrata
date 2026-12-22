@@ -327,7 +327,9 @@ fn qwen4_image_prompt_after_cached_system_prompts() {
         for s in [&a, &b] { gm.prefill_cached(&[&s[..], &user].concat(), s.len(), s.len()).unwrap(); }
         let (got, _) = gm.prefill_image_with(&prompt, &[], &[], a.len(), &mut |_| Ok(())).unwrap();
         gm.reset().unwrap();
-        let want = gm.prefill_image(&prompt, &[]).unwrap();
+        // Read in the same two parts: how a prompt is split changes the rounding of its logits.
+        gm.prefill(&a).unwrap();
+        let want = gm.prefill(&user).unwrap();
         let diff = got.iter().zip(&want).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
         eprintln!("{bk}: max |dlogit| {diff}");
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "{bk}");

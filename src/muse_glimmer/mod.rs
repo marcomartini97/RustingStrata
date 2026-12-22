@@ -58,8 +58,10 @@ impl engine::Model for Seq<'_> {
         }
         (0..n).map(|_| Seq { m: self.m.new_slot(), dflash: None }).collect()
     }
-    fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Result<Vec<Vec<f32>>> {
-        Ok(forward::MuseModel::step_batch(&mut slots.iter_mut().map(|s| &mut s.m).collect::<Vec<_>>(), ids))
+    fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
+        let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
+        let logits = forward::MuseModel::step_batch(&mut slots.iter_mut().map(|s| &mut s.m).collect::<Vec<_>>(), &ids);
+        Ok(logits.into_iter().map(engine::Next::Logits).collect())
     }
     fn describe(&self) -> String {
         let c = &self.m.cfg;
@@ -68,11 +70,12 @@ impl engine::Model for Seq<'_> {
 }
 
 impl Arch for Muse {
+    fn efforts(&self, _g: &Gguf) -> Vec<String> { crate::engine::levels("none low medium high xhigh") }
     type Model<'a> = Seq<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     const CHUNK: usize = 256;
     const RAW_BOS: bool = true;
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> Result<Seq<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, o: &Opts) -> Result<Seq<'a>> {
         engine::use_gpu();
         let mut m = forward::MuseModel::new(g)?;
         m.cfg.n_ctx = m.cfg.n_ctx.max(o.ctx);

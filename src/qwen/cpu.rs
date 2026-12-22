@@ -102,69 +102,32 @@ impl Cache {
         0
     }
 
-    pub fn chat(&mut self, m: &Model, st: &mut State, ids: &[u32], sys: usize, live: &mut term::Live)
-        -> (Vec<f32>, usize)
-    {
-        let reused = self.resume(st, ids);
-        term::reused(reused);
-        live.prefill_total(ids.len() - reused);
-        live.prefill_cached(reused);
-        if reused == 0 {
+    /// Goes back to the longest state `ids` continues, whose length it returns; with the logits when that is all of it.
+    pub fn open(&mut self, m: &Model, st: &mut State, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
+        let n = self.resume(st, ids);
+        term::reused(n);
+        if n == 0 {
             self.clear();
             if st.pos != 0 { *st = State::new(&m.cfg); }
-        } else if reused == ids.len() {
-            self.tokens.truncate(reused);
-            return (self.prompt.as_ref().unwrap().logits.clone(), reused);
+        } else if n == ids.len() {
+            self.tokens.truncate(n);
+            return (n, Some(self.prompt.as_ref().unwrap().logits.clone()));
         }
         self.prompt = None;
-        if self.system.as_ref().is_some_and(|s| s.pos != sys || s.pos > reused) {
-            self.system = None;
-        }
-        let prompt_bytes = Checkpoint::bytes(st, m.cfg.n_vocab);
-        if reused < sys && sys < ids.len() && prompt_bytes + Checkpoint::bytes(st, 0) <= self.budget {
-            m.prefill_prefix(st, &ids[reused..sys], &mut term::prefilled);
-            self.system = Some(Checkpoint::save(st, &[]));
-        }
-        let logits = m.prefill(st, &ids[st.pos..], &mut term::prefilled);
-        if self.budget > 0 {
-            self.tokens.clear();
-            self.tokens.extend_from_slice(ids);
-            if prompt_bytes <= self.budget {
-                self.prompt = Some(Checkpoint::save(st, &logits));
-            }
-        }
-        (logits, reused)
+        self.system = self.system.take().filter(|s| s.pos <= n);
+        (n, None)
     }
-}
 
-impl Cache {
-    /// `chat` for a prompt with images: `keys` are its rows as `Prompt::cache_keys` names them, so a row of another
-    /// image never matches. Reuses the live sequence or the last prompt's checkpoint, and prefills the rest.
-    pub fn chat_image(&mut self, m: &Model, st: &mut State, p: &crate::vision::Prompt,
-                             embs: &[Vec<Vec<f32>>], keys: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)>
-    {
-        let reused = self.resume(st, keys);
-        term::reused(reused);
-        live.prefill_total(keys.len() - reused);
-        live.prefill_cached(reused);
-        if reused == 0 {
-            self.clear();
-            if st.pos != 0 { *st = State::new(&m.cfg); }
-        } else if reused == keys.len() {
-            self.tokens.truncate(reused);
-            return Ok((self.prompt.as_ref().unwrap().logits.clone(), reused));
-        }
-        self.prompt = None;
-        self.system = self.system.take().filter(|s| s.pos <= reused);
-        let logits = crate::vision::feed_prompt_from(m, st, p, embs, st.pos)?;
-        if self.budget > 0 {
-            self.tokens.clear();
-            self.tokens.extend_from_slice(keys);
-            if Checkpoint::bytes(st, m.cfg.n_vocab) <= self.budget {
-                self.prompt = Some(Checkpoint::save(st, &logits));
-            }
-        }
-        Ok((logits, reused))
+    /// The end of the system prompt.
+    pub fn system(&mut self, m: &Model, st: &State) {
+        if Checkpoint::bytes(st, m.cfg.n_vocab) + Checkpoint::bytes(st, 0) <= self.budget { self.system = Some(Checkpoint::save(st, &[])); }
+    }
+
+    /// The end of the prompt `ids`.
+    pub fn prompt(&mut self, m: &Model, st: &State, ids: &[u32], logits: &[f32]) {
+        if self.budget == 0 { return; }
+        self.tokens = ids.to_vec();
+        if Checkpoint::bytes(st, m.cfg.n_vocab) <= self.budget { self.prompt = Some(Checkpoint::save(st, logits)); }
     }
 }
 
@@ -243,7 +206,6 @@ mod tests {
         m.cfg.idx_top_k = 4;
         let mut cache = Cache::new(256 << 20);
         let mut st = State::new(&m.cfg);
-        let mut live = term::Live::start();
         for (ids, expected) in [
             (&[1, 2, 3, 4, 5][..], 0),
             (&[1, 2, 3, 4, 5, 6, 7, 8], 7), // prompt plus reply
@@ -252,7 +214,14 @@ mod tests {
             (&[1, 2, 9, 8], 2), // system only
             (&[9, 8, 7, 6], 0),
         ] {
-            let (got, reused) = cache.chat(&m, &mut st, ids, 2, &mut live);
+            let (reused, ready) = cache.open(&m, &mut st, ids);
+            let got = ready.unwrap_or_else(|| {
+                if reused < 2 { m.prefill_prefix(&mut st, &ids[reused..2], &mut |_| {}); cache.system(&m, &st); }
+                let at = st.pos;
+                let l = m.prefill(&mut st, &ids[at..], &mut |_| {});
+                cache.prompt(&m, &st, ids, &l);
+                l
+            });
             assert_eq!(reused, expected);
             let mut fresh = State::new(&m.cfg);
             let want = m.prefill(&mut fresh, ids, &mut |_| {});

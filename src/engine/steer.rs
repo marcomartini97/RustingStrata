@@ -10,6 +10,8 @@ pub struct Marks {
     /// Opens the reasoning, and all that ends it.
     pub open: Option<u32>,
     pub close: Vec<u32>,
+    /// The token that ends it, when `close` has more.
+    pub end: Option<u32>,
     /// Starts a tool call, and its arguments after the name. Without them `tool_choice` cannot be enforced.
     pub call: Option<u32>,
     pub args: Option<u32>,
@@ -104,7 +106,7 @@ impl Decoder {
         // sampler takes first decides.
         if let Some(c) = smp.limit.as_mut() {
             c.eos.extend(&eos);
-            if let [close] = steer.marks.close[..] {
+            if let Some(close) = steer.marks.end.or(match steer.marks.close[..] { [t] => Some(t), _ => None }) {
                 if steer.think_open { c.after_think(close) } else if let Some(open) = steer.marks.open { c.may_think(open, close) }
             }
         }
@@ -137,6 +139,12 @@ impl Decoder {
         if !self.reply.push(tok, t, out) { return Took::Stopped; }
         self.steer.took(t, was, self.reply.part(), &mut self.smp);
         Took::Token(t)
+    }
+
+    /// The next token is simply the likeliest one.
+    pub fn greedy(&self) -> bool {
+        let s = &self.smp;
+        s.temp <= 0.0 && s.limit.is_none() && s.think_temp.is_none() && s.answer_temp.is_none() && self.steer.free(self.reply.part()) > 0 && !s.penalizes()
     }
 
     pub fn finish(&mut self, tok: &Tokenizer, out: &mut Sink) { self.reply.finish(tok, out); }

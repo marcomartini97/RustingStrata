@@ -1,4 +1,5 @@
 //! Loading: which device, how many slots, which drafter and which chunk, from the options and the calibration file.
+use crate::engine::ExpertStats;
 use crate::{backend, detail, gguf::Gguf, gpu_model::{GpuModel, rpc::Remote}, model::{Model, State}, options::*, say, settings, tokenizer::Tokenizer};
 use super::cpu::Cache;
 use anyhow::Context;
@@ -408,3 +409,43 @@ pub const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran 
 /// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
 /// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
 pub const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
+
+/// The label of the model's drafts in the statistics.
+pub fn draft_kind(g: &GpuModel) -> &'static str {
+    use crate::serve::DraftModel::*;
+    let model = if g.has_dflash() { DFlash } else if g.has_ext_draft() { External } else { Mtp };
+    crate::serve::draft_kind(model, crate::serve::ngram_enabled(g.ngram.as_ref()))
+}
+
+impl GpuModel<'_> {
+    /// The expert cache's counters over all cards.
+    pub fn expert_stats(&self) -> ExpertStats {
+        let mut s = ExpertStats { all_fast: true, ..Default::default() };
+        for p in self.parts() {
+            (s.hits, s.misses, s.bytes_per_token) = (s.hits + p.hits, s.misses + p.misses, s.bytes_per_token + p.expert_bytes_per_token());
+            let Some(c) = &p.cache else { continue };
+            (s.swaps, s.resident, s.total) = (s.swaps + c.swaps, s.resident + c.resident_count(), s.total + c.total_experts());
+            (s.cached, s.all_fast) = (true, s.all_fast && p.expert_fast_path());
+        }
+        s
+    }
+
+    /// At the end of a run: its totals, the prompt cache and which experts were used.
+    pub fn save_stats(&mut self) -> anyhow::Result<()> {
+        let sum = |f: &dyn Fn(&GpuModel) -> usize| self.parts().map(f).sum::<usize>();
+        let st = self.expert_stats();
+        if st.cached { say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps); }
+        let (tokens, stalls) = (sum(&|p| p.tokens), sum(&|p| p.resumed.get()));
+        let busy: f64 = self.parts().map(|p| p.cpu_time.as_secs_f64()).sum();
+        // Stalls are a problem the user can act on, so a run that had some says so.
+        if stalls > 0 || crate::term::verbose() { say!("worker busy {:.1} µs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
+        crate::detail!("mailbox traffic: {} GPU writes, {} host routing reads (fast path {}, {}/{} experts resident)", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()),
+            if st.cached && st.all_fast { "on" } else { "off" }, st.resident, st.total);
+        for (i, p) in self.parts().enumerate().filter(|_| self.parts().count() > 1) {
+            crate::detail!("device {i}: {:.2} s forward, {:.2} s copy to the next device", p.split_time.0.as_secs_f64(), p.split_time.1.as_secs_f64());
+        }
+        if let Err(e) = self.sync_saved_to_prompt_cache() { say!("warning: could not save prompt cache: {e:#}"); }
+        for p in self.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
+        Ok(())
+    }
+}

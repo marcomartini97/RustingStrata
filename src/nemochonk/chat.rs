@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub struct NemoChonk;
 
 impl engine::Model for NemoModel<'_> {
+    fn encoder_room<'m>(&self) -> engine::Room<'m> where Self: 'm { Box::new(|_, f| { let _room = super::vram::image_room(); f() }) }
     fn toks(&self) -> &[u32] { &self.toks }
     fn ctx(&self) -> usize { self.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, super::forward::N_EMBD) }
@@ -24,30 +25,33 @@ impl engine::Model for NemoModel<'_> {
         if n == 0 { return vec![]; }
         (1..self.fit_slots(n + 1)).map(|_| self.new_slot()).collect()
     }
-    fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Result<Vec<Vec<f32>>> { Self::step_batch(slots, ids) }
-    fn finished(&mut self) { self.save_lookup() }
+    fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
+        let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
+        Ok(Self::step_batch(slots, &ids)?.into_iter().map(engine::Next::Logits).collect())
+    }
+    fn finished(&mut self, _: usize, _: bool) { self.save_lookup() }
     fn describe(&self) -> String { format!("nemochonk: {} layers, {} experts ({} used)", self.cfg.n_layer, self.cfg.n_expert, self.cfg.n_used) }
 }
 
 impl Arch for NemoChonk {
+    fn efforts(&self, _g: &Gguf) -> Vec<String> { crate::engine::levels("low high max") }
     type Model<'a> = NemoModel<'a>;
     const NAMES: &'static [&'static str] = &[super::ARCH];
     const CHUNK: usize = super::CHUNK;
     const RAW_BOS: bool = true;
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> Result<NemoModel<'a>> { engine::use_gpu(); NemoModel::for_inference(g) }
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> Result<NemoModel<'a>> { engine::use_gpu(); NemoModel::for_inference(g) }
     fn render(&self, t: &Turn) -> Result<String> { render(t.msgs, t.tools, effort(Some(t.think), t.effort)) }
     fn body_calls(&self, bodies: &[String], tools: &[Json]) -> Option<Calls> { parse_calls(bodies, tools) }
     fn reply(&self, tok: &Tokenizer, open: bool) -> Box<dyn Reply> { Box::new(Parts::new(tok, open)) }
     fn opens_think(&self, _: &str, msgs: &[Msg]) -> bool { continues_thinking(msgs) }
     fn marks(&self, tok: &Tokenizer) -> Marks {
         let id = |t| tok.token_id(t);
-        Marks { open: id(THINK), close: id(THINK_END).into_iter().collect(), call: id(CALLS), args: id(ARGS) }
+        Marks { open: id(THINK), close: id(THINK_END).into_iter().collect(), call: id(CALLS), args: id(ARGS), ..Default::default() }
     }
     fn image_tokens(&self, tok: &Tokenizer) -> Option<Result<ImageTokens>> {
         Some(tok.token_id(IMG_END).with_context(|| format!("tokenizer has no {IMG_END}")).map(|t| ImageTokens { before: None, soft: IMAGE, after: Some(t) }))
     }
     fn projector(kind: crate::vision::ProjectorKind) -> bool { kind == crate::vision::ProjectorKind::Pixtral }
-    fn encoder_room() -> Option<Box<dyn std::any::Any>> { Some(Box::new(super::vram::image_room())) }
     fn budget(&self, q: &crate::serve::ChatRequest, server: usize, n: usize) -> usize { followup_budget(q, server, n) }
 }
 

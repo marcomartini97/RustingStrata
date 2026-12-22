@@ -467,22 +467,27 @@ pub const KATEX: &[(&str, &str, &[u8])] = &[
     ("fonts/KaTeX_Typewriter-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Typewriter-Regular.woff2")),
 ];
 
-/// What a chat of a model outside the main engine did, for the server's log and statistics.
+/// What a chat did, for the server's log and statistics.
+#[derive(Default)]
 pub struct Done {
     pub prompt: usize,
+    /// Tokens of the system prompt, where known.
+    pub system: usize,
     pub cached: usize,
     pub completion: usize,
     pub prefill_s: f64,
+    pub decode_s: f64,
     pub finish: &'static str,
     /// Speculative drafts `(kind, proposed, accepted)` for this request, when any were proposed.
     pub drafts: Option<(&'static str, usize, usize)>,
+    /// Expert cache hits and misses while it ran.
+    pub experts: Option<(usize, usize)>,
 }
 
 impl Done {
-    /// The llama-server `timings` block of this reply; `t` is when its prefill started.
-    pub fn timings(&self, t: std::time::Instant) -> Value {
-        let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
-        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms, self.drafts.map(|(_, proposed, accepted)| (proposed, accepted)))
+    /// The llama-server `timings` block of this reply.
+    pub fn timings(&self) -> Value {
+        timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, self.decode_s * 1e3, self.drafts.map(|(_, proposed, accepted)| (proposed, accepted)))
     }
 }
 
@@ -564,11 +569,6 @@ pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
     use std::io::Write;
     let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{b}", b.len(), cors(c));
 }
-
-/// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
-/// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
-/// anything is written.
-pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
 
 pub fn key_ok(auth: &str, key: &str) -> bool {
     if key.is_empty() { return false; }
@@ -937,7 +937,9 @@ pub struct ChatRequest {
     pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
-    pub head_sent: bool,
+    pub head_sent: std::sync::atomic::AtomicBool,
+    /// It came to `/v1/messages` (translated by `messages_body`), which wants its reply in that form.
+    pub messages_api: bool,
 }
 
 pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
@@ -1039,7 +1041,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: Default::default(), messages_api: false })
 }
 
 impl ChatRequest {

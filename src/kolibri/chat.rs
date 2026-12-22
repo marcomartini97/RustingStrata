@@ -17,10 +17,11 @@ impl engine::Model for KolibriModel<'_> {
 }
 
 impl Arch for Kolibri {
+    fn efforts(&self, _g: &Gguf) -> Vec<String> { crate::engine::levels("none low medium high") }
     type Model<'a> = KolibriModel<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     fn call_tag(&self) -> &'static str { CALL }
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<KolibriModel<'a>> { engine::use_gpu(); KolibriModel::new(g) }
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> anyhow::Result<KolibriModel<'a>> { engine::use_gpu(); KolibriModel::new(g) }
     fn render(&self, t: &Turn) -> anyhow::Result<String> {
         Ok(render(t.msgs, t.tools, effort(Some(t.think), t.effort), t.preserve.unwrap_or(false)))
     }

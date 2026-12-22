@@ -13,10 +13,10 @@ mod steer;
 #[cfg(test)]
 mod tests;
 
-pub use prompt::{ImageTokens, Images, Prompt, Rows};
+pub use prompt::{Frame, ImageTokens, Images, Media, Prompt, Rows};
 pub use reply::{Part, Pieces, Reply, Sink, TagReply, Tags};
-pub use run::{chat, decode, generate, greedy};
-pub use serve::{Worker, prompt_tokens, workers};
+pub use run::{Attached, chat, decode, generate, greedy};
+pub use serve::{Host, SlotOp, host};
 pub use steer::{Marks, Steer};
 
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
@@ -44,12 +44,18 @@ pub struct Opts {
     pub ctx: usize,
     /// Sequences that will run at once.
     pub parallel: usize,
+    /// The model answers a server's requests.
+    pub serving: bool,
+    /// Every option of the command and the model's file, for a loader with more to choose.
+    pub flags: std::sync::Arc<crate::options::Engine>,
+    pub model: PathBuf,
 }
 
 impl Default for Opts {
     fn default() -> Self {
         Opts { sampler: Sampler::greedy(), seed: None, think: true, effort: None, thinking_budget: 0, mmproj: None, draft_model: None,
-            ngram: Default::default(), mtp: 0, chunk: None, ctx: 0, parallel: 1 }
+            ngram: Default::default(), mtp: 0, chunk: None, ctx: 0, parallel: 1,
+            serving: false, flags: Default::default(), model: PathBuf::new() }
     }
 }
 
@@ -60,6 +66,41 @@ pub struct Drafted { pub toks: Vec<u32>, pub logits: Option<Vec<f32>> }
 
 /// Drafts proposed and accepted since the load, with their label.
 pub type Drafts = Option<(&'static str, usize, usize)>;
+
+/// A prompt that a sequence is about to read. The first `sys` tokens are the system prompt and the first `keep` the
+/// history, which the next turn repeats (0: not known); neither ends inside an image.
+#[derive(Clone, Copy)]
+pub struct Want<'p> { pub prompt: &'p Prompt, pub owner: u64, pub sys: usize, pub keep: usize }
+
+/// Where a sequence is in its prompt: points a later prompt may come back to.
+#[derive(Clone, Copy)]
+pub enum Mark<'l> { Start, System, History, End(&'l [f32]) }
+
+/// A sequence's next token for [`Model::step_batch`]; `greedy`: only the likeliest token after it is wanted.
+#[derive(Clone, Copy)]
+pub struct Ask { pub id: u32, pub greedy: bool }
+
+/// What follows a token: the logits, or the likeliest token for a greedy [`Ask`].
+/// `Wait`: this sequence did not run and is asked again. `Failed`: this one alone is lost.
+pub enum Next { Logits(Vec<f32>), Token(u32), Wait, Failed(anyhow::Error) }
+
+/// Runs an image encode with (if it can) that many bytes of VRAM free.
+pub type Room<'m> = Box<dyn Fn(usize, &mut dyn FnMut() -> Result<()>) -> Result<()> + Send + Sync + 'm>;
+
+/// The expert cache's counters since the load.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExpertStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub swaps: usize,
+    pub resident: usize,
+    pub total: usize,
+    pub bytes_per_token: usize,
+    /// There is an expert cache.
+    pub cached: bool,
+    /// It holds every expert, and the forward knows.
+    pub all_fast: bool,
+}
 
 /// One token sequence of a loaded model: its caches and the weights they share with the other sequences.
 pub trait Model: Send + Sized {
@@ -91,25 +132,47 @@ pub trait Model: Send + Sized {
         if n == 0 { self.reset(); }
         (n, None)
     }
-    /// The sequence is at the start of a turn, or with `logits` at the end of its prompt: a point `resume` may want.
-    fn mark(&mut self, _logits: Option<&[f32]>) {}
+    /// The model keeps states of several conversations and knows their owners and images itself. Otherwise a sequence is
+    /// reused only for the client and the images it was filled with.
+    const SAVES: bool = false;
+    /// `reusable` for a prompt with its owner and marks.
+    fn saved(&self, w: &Want) -> usize { self.reusable(&w.prompt.ids) }
+    /// `resume` for a prompt with its owner and marks. An error leaves the sequence empty.
+    fn open(&mut self, w: &Want) -> Result<(usize, Option<Vec<f32>>)> { Ok(self.resume(&w.prompt.ids)) }
+    /// The sequence is at a point that `open` may want again.
+    fn mark(&mut self, _at: Mark) -> Result<()> { Ok(()) }
+    /// Makes room for the next part of the prompt that `open` began. False: there is none until another sequence ends.
+    fn prepare(&mut self) -> Result<bool> { Ok(true) }
+    /// `chunk` while other replies wait for their next token.
+    fn chunk_shared(&self) -> usize { self.chunk().min(512) }
     /// Reads `id` and drafts after it, at most `room` tokens in all. `None`: nothing to draft, nothing was read.
     fn draft(&mut self, _id: u32, _room: usize, _eos: &[u32], _smp: &mut Sampler) -> Result<Option<Drafted>> { Ok(None) }
     fn drafts(&self) -> Drafts { None }
     /// Up to `n` more sequences on the same weights, as many as fit. None: one request at a time.
     fn slots(&mut self, _n: usize) -> Vec<Self> { vec![] }
     /// `step` for several sequences. An error leaves all of them empty.
-    fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Result<Vec<Vec<f32>>> {
-        let r = slots.iter_mut().zip(ids).map(|(m, &t)| m.step(t)).collect();
+    fn step_batch(slots: &mut [&mut Self], asks: &[Ask]) -> Result<Vec<Next>> {
+        let r = slots.iter_mut().zip(asks).map(|(m, a)| m.step(a.id).map(Next::Logits)).collect();
         if Result::is_err(&r) { for m in slots { m.reset(); } }
         r
     }
-    /// A reply ended: the moment to save statistics.
-    fn finished(&mut self) {}
+    /// A reply of `n` tokens ended, `by_model` with its end token: the moment to keep its state and save statistics.
+    fn finished(&mut self, _n: usize, _by_model: bool) {}
     /// The request's effort, for models that take it outside the prompt.
     fn set_effort(&mut self, _effort: Option<&str>, _think: bool) {}
     /// Layers with experts, experts a layer and experts in slabs that the expert cache does not count, for `bench`.
     fn experts(&self) -> Option<(usize, usize, usize)> { None }
+    fn expert_stats(&self) -> Option<ExpertStats> { None }
+    /// The backend, the name of the card or cards and their VRAM in use and in total.
+    fn device(&self) -> (String, String, Option<(u64, u64)>) {
+        crate::deepseek::mat::dev_stats().map_or(("cpu".into(), String::new(), None), |(b, d, v)| (b.into(), d, v))
+    }
+    /// What image encodes run in.
+    fn encoder_room<'m>(&self) -> Room<'m> where Self: 'm { Box::new(|_, f| f()) }
+    /// Saves, restores or erases the sequence's state for `owner`. `None`: it cannot.
+    fn slot_file(&mut self, _op: &SlotOp, _owner: u64) -> Option<Result<serde_json::Value>> { None }
+    /// Leaves this many bytes of VRAM to other programs (`None`: takes them back). `None`: it cannot.
+    fn reserve_vram(&mut self, _bytes: Option<usize>) -> Option<Result<serde_json::Value>> { None }
     /// What `check` says of the model.
     fn describe(&self) -> String;
 }
@@ -144,15 +207,24 @@ pub trait Arch: Default + Send + Sync + 'static {
 
     /// What the text of this file needs besides the architecture's name, such as its own template.
     fn open(_g: &Gguf, _o: &Opts) -> Result<Self> { Ok(Self::default()) }
-    fn load<'a>(g: &'a Gguf, tok: &Tokenizer, o: &Opts) -> Result<Self::Model<'a>>;
+    fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> Result<Self::Model<'a>>;
     /// The chat template. Each image is `chat::IMAGE_MARK` in the text.
     fn render(&self, t: &Turn) -> Result<String>;
+    /// The parts of that text that the next turn repeats: the system prompt, and all but the start of the reply. Empty
+    /// where not known; only a model that marks states there uses them.
+    fn stable(&self, _t: &Turn) -> Result<(String, String)> { Ok(Default::default()) }
     /// What stands for an image in a raw prompt, with the tokens the template puts around one.
     fn raw_image(&self) -> String { crate::chat::IMAGE_MARK.into() }
     /// `rustingstrata check`: every tensor is there. For weights too large to load just for that, override it.
-    fn check(g: &Gguf) -> Result<String> { Ok(Self::load(g, &Tokenizer::from_gguf(g)?, &Opts::default())?.describe()) }
+    fn check(g: &Gguf) -> Result<String> { let tok = Tokenizer::from_gguf(g)?;
+        let m = Self::load(g, &tok, &Opts::default())?;
+        Ok(m.describe()) }
     /// The calls in the reply's text and the text before them.
     fn calls(&self, _text: &str, _tools: &[Json]) -> Option<(String, Calls)> { None }
+    /// Of a reply that broke off inside a later call: the finished ones.
+    fn finished_calls(&self, _text: &str, _tools: &[Json]) -> Option<(String, Calls)> { None }
+    /// The calls of a reply that is still being written, each with a prefix of its arguments, for a stream.
+    fn partial_calls(&self, _text: &str, _tools: &[Json]) -> Calls { vec![] }
     /// Calls from the bodies a splitter collected (`Part::Call`).
     fn body_calls(&self, _bodies: &[String], _tools: &[Json]) -> Option<Calls> { None }
     /// The tags around the reasoning in reply text.
@@ -172,22 +244,27 @@ pub trait Arch: Default + Send + Sync + 'static {
     fn image_tokens(&self, _tok: &Tokenizer) -> Option<Result<ImageTokens>> { None }
     /// The projector `--mmproj` must be.
     fn projector(_kind: crate::vision::ProjectorKind) -> bool { true }
-    /// Held while an image is encoded, for the VRAM it needs.
-    fn encoder_room() -> Option<Box<dyn std::any::Any>> { None }
+    /// A video for a prompt of at most `ctx` tokens.
+    fn video(p: &crate::vision::VisionProjector, src: &crate::vision::VideoSource, ctx: usize) -> Result<Media> { prompt::frames(p, src, ctx) }
     /// The model can take images at all (weights that lack the routing for them cannot).
     fn takes_images(_m: &Self::Model<'_>) -> bool { true }
+    /// The `reasoning_effort` levels that make a difference, the one without thinking first and the default or highest last.
+    fn efforts(&self, _g: &Gguf) -> Vec<String> { levels("none high") }
     /// The thinking budget of a request that sets none, for a reply of at most `n` tokens.
     fn budget(&self, _q: &crate::serve::ChatRequest, server: usize, _n: usize) -> usize { server }
 }
 
-/// Runs `$body` with `$A` as the [`Arch`] named `$arch` (`general.architecture`): `Some` of its value, or `None` for a model of
-/// the main engine. This list is the only place that names the architectures.
+/// A list of effort levels.
+pub fn levels(s: &str) -> Vec<String> { s.split(' ').map(String::from).collect() }
+
+/// Runs `$body` with `$A` as the [`Arch`] named `$arch` (`general.architecture`): `Some` of its value, or `None` for an unknown
+/// one. This list is the only place that names the architectures.
 #[macro_export]
 macro_rules! with_arch {
     ($arch:expr, $A:ident => $body:expr) => {
         $crate::with_arch!(@ $arch, $A => $body,
             $crate::deepseek::DeepSeek, $crate::gemma4::Gemma4, $crate::glm::Glm, $crate::hy4::Hy4, $crate::kolibri::Kolibri,
-            $crate::gigachat4::GigaChat4, $crate::inkling2::Inkling2, $crate::raon::Raon, $crate::nemochonk::NemoChonk, $crate::muse_glimmer::Muse)
+            $crate::gigachat4::GigaChat4, $crate::inkling2::Inkling2, $crate::raon::Raon, $crate::nemochonk::NemoChonk, $crate::muse_glimmer::Muse, $crate::qwen::Qwen, $crate::kazet::Kaze)
     };
     (@ $arch:expr, $A:ident => $body:expr, $($t:ty),+) => {{
         let arch: &str = $arch;
@@ -195,7 +272,7 @@ macro_rules! with_arch {
     }};
 }
 
-/// Whether `arch` runs on this module and not on the main engine.
+/// Whether there is an architecture of this name.
 pub fn runs(arch: &str) -> bool { with_arch!(arch, A => { let _ = A::NAMES; }).is_some() }
 
 /// The parts of [`Model`] that are the same for a forward with `cfg.{n_ctx, n_vocab, n_embd, n_layer, n_expert, n_used}`,

@@ -29,7 +29,7 @@ impl Arch for Hy4 {
     type Model<'a> = Hy4Model<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     fn call_tag(&self) -> &'static str { CALLS }
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<Hy4Model<'a>> { engine::use_gpu(); Hy4Model::new(g) }
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> anyhow::Result<Hy4Model<'a>> { engine::use_gpu(); Hy4Model::new(g) }
     fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(render(t.msgs, t.tools, t.think, t.preserve)) }
     fn calls(&self, text: &str, _: &[Json]) -> Option<(String, Calls)> { parse_calls(text) }
     fn think_tags(&self) -> Option<Tags> { Some(Tags { open: THINK, close: THINK_END }) }

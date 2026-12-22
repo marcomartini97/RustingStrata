@@ -90,6 +90,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 mod arena;
 mod host_share;
 mod prefill;
+pub use prefill::Ahead;
 pub mod pf_prof;
 pub mod rpc;
 

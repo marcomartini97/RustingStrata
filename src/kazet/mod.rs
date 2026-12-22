@@ -1,7 +1,9 @@
 //! Native Kaze-T1 text inference. Transformer weights are decoded once. Memory
 //! tables stay in their original GGUF storage and only touched rows are decoded.
+pub mod chat;
 mod mixer;
 mod weights;
+pub use chat::Kaze;
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use mixer::{Cache, Mixer};
@@ -245,6 +247,12 @@ impl<'a> KazeT<'a> {
             history: Vec::new(),
             ctx,
         })
+    }
+    pub fn tokens(&self) -> &[u32] {
+        &self.history
+    }
+    pub fn limit(&self) -> usize {
+        self.ctx
     }
     pub fn reset(&mut self) {
         self.history.clear();

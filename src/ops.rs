@@ -412,6 +412,9 @@ impl Sampler {
         Ok(Some(x))
     }
 
+    /// Whether earlier tokens change the logits.
+    pub fn penalizes(&self) -> bool { self.repeat != 1.0 || self.presence != 0.0 || self.frequency != 0.0 || self.dry_mult > 0.0 }
+
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
     /// Without them a quantized model that samples greedily (or nearly) falls into loops it never leaves.
     fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {

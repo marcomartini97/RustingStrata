@@ -20,9 +20,12 @@ impl engine::Model for DsModel<'_> {
     // Snapshots at the turns: a regenerated or edited reply continues from the last one its prompt shares.
     fn reusable(&self, ids: &[u32]) -> usize { Self::reusable(self, ids) }
     fn resume(&mut self, ids: &[u32]) -> (usize, Option<Vec<f32>>) { Self::resume(self, ids) }
-    fn mark(&mut self, logits: Option<&[f32]>) { Self::mark(self, logits) }
+    fn mark(&mut self, at: engine::Mark) -> anyhow::Result<()> {
+        match at { engine::Mark::Start => Self::mark(self, None), engine::Mark::End(l) => Self::mark(self, Some(l)), _ => {} }
+        Ok(())
+    }
     fn slots(&mut self, n: usize) -> Vec<Self> { (0..n).map(|_| self.new_slot()).collect() }
-    fn finished(&mut self) { self.save_lookup() }
+    fn finished(&mut self, _: usize, _: bool) { self.save_lookup() }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
     fn describe(&self) -> String { describe(&self.cfg) }
 }
@@ -35,7 +38,7 @@ impl Arch for DeepSeek {
     const CHUNK: usize = 512;
     fn call_tag(&self) -> &'static str { crate::chat::DS_CALLS }
     /// Without `--device` it runs on every CUDA device: a second card adds VRAM for the expert cache.
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<DsModel<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, o: &Opts) -> anyhow::Result<DsModel<'a>> {
         engine::use_gpu();
         let cuda = crate::settings::get().backend.as_deref().is_none_or(|b| b == "cuda");
         if cuda && crate::settings::get().devices.is_empty()

@@ -141,7 +141,7 @@ impl Arch for Gemma4 {
     const RAW_BOS: bool = true;
     const TOOLS: bool = false;
     const VIDEO: bool = true;
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::Gemma4Model<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> anyhow::Result<forward::Gemma4Model<'a>> {
         engine::place(Place { share: Some("0.9"), fixed: true, ..Default::default() });
         forward::Gemma4Model::new(g)
     }

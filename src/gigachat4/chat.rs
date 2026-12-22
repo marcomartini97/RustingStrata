@@ -31,7 +31,7 @@ impl Arch for GigaChat4 {
     const NAMES: &'static [&'static str] = &[ARCH];
     const RAW_BOS: bool = true;
     fn call_tag(&self) -> &'static str { CALL }
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<GigaChat4Model<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, o: &Opts) -> anyhow::Result<GigaChat4Model<'a>> {
         engine::use_gpu();
         super::MTP.store(o.mtp > 0, std::sync::atomic::Ordering::Relaxed);
         GigaChat4Model::new(g)

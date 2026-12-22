@@ -327,7 +327,7 @@ impl Arch for Glm {
     const CHUNK: usize = 512;
     fn call_tag(&self) -> &'static str { "<tool_call>" }
     /// Two layers of read-ahead cover the SSD's latency; more would evict the pages the current layer needs.
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
         engine::place(Place { share: Some("0.9"), prefetch: Some(2), ..Default::default() });
         forward::GlmModel::new(g)
     }

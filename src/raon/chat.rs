@@ -56,11 +56,20 @@ impl engine::Model for Seq<'_> {
 }
 
 impl Arch for Raon {
+    fn efforts(&self, g: &Gguf) -> Vec<String> { 
+        // The GGUF's steering levels, with RaonConfig's default when it names none.
+        let mut v = crate::engine::levels("none");
+        if g.meta.contains_key("raon1.reasoning_effort.alpha") {
+            let named: Vec<String> = g.meta.get("raon1.reasoning_effort.names").and_then(|v| v.as_arr()).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            for l in if named.is_empty() { crate::engine::levels("low medium high") } else { named } { if !v.contains(&l) { v.push(l); } }
+        } else { v.push("high".into()); }
+        v
+    }
     type Model<'a> = Seq<'a>;
     const NAMES: &'static [&'static str] = &[ARCH];
     const CHUNK: usize = 256;
     fn call_tag(&self) -> &'static str { CALL_TAG }
-    fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
         engine::use_gpu();
         let dflash = o.draft_model.as_deref().map(|p| Drafter::open(p, 2048)).transpose()?;
         let mut m = RaonModel::new(g)?;

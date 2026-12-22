@@ -31,7 +31,10 @@ impl engine::Model for Seq<'_> {
         self.m.restore(c);
         (n, (n == ids.len()).then(|| l.clone()))
     }
-    fn mark(&mut self, logits: Option<&[f32]>) { if let Some(l) = logits { self.turn = Some((self.m.checkpoint(), l.to_vec())); } }
+    fn mark(&mut self, at: engine::Mark) -> anyhow::Result<()> {
+        if let engine::Mark::End(l) = at { self.turn = Some((self.m.checkpoint(), l.to_vec())); }
+        Ok(())
+    }
     fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
         Ok(self.m.has_spec().then(|| Drafted { toks: self.m.spec_step(id, room, eos, smp), logits: None }))
     }
@@ -47,10 +50,11 @@ impl engine::Model for Seq<'_> {
 }
 
 impl Arch for Inkling2 {
+    fn efforts(&self, _g: &Gguf) -> Vec<String> { crate::engine::levels("none minimal low medium high xhigh") }
     type Model<'a> = Seq<'a>;
     const NAMES: &'static [&'static str] = &[super::ARCH, super::ARCH_RUNS];
     const CHUNK: usize = 2048;
-    fn load<'a>(g: &'a Gguf, tok: &Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
+    fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
         // With several GPUs the plain weights stay on GPU 0, where the device decode state lives.
         engine::place(Place { share: Some("0.6,0.9"), plain_first: true, ..Default::default() });
         // Before the model, so its weights count in the VRAM budget.

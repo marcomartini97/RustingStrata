@@ -151,6 +151,8 @@ pub struct Gguf {
     pub embedded_drafter: Option<(PathBuf, u64, u64)>,
     /// A NemoChonk MTP head taken from another file (`attach_nemo_mtp`).
     nemo_mtp: Option<Box<Gguf>>,
+    /// The draft model's file (`keep_companion`).
+    companion: std::sync::OnceLock<Box<Gguf>>,
     /// Keys registered in `STRIDED_EXPERTS` for this `Gguf`, removed on drop.
     strided_keys: Vec<(usize, usize)>,
     /// Keys registered in `EXL3_EXPERTS` and `EXL3_SLICES` for this `Gguf`, removed on drop.
@@ -263,6 +265,9 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
+    /// Keeps the file of a draft model as long as this one, whose loaded weights may borrow both.
+    pub fn keep_companion(&self, g: Gguf) -> &Gguf { self.companion.get_or_init(|| Box::new(g)) }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
@@ -601,7 +606,7 @@ impl Gguf {
             hf_tokenizer_json,
             embedded_mmproj,
             embedded_drafter,
-            nemo_mtp: None,
+            nemo_mtp: None, companion: Default::default(),
             strided_keys,
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
@@ -720,7 +725,7 @@ impl Gguf {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
-            nemo_mtp: None,
+            nemo_mtp: None, companion: Default::default(),
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
@@ -838,7 +843,7 @@ impl Gguf {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
-            nemo_mtp: None,
+            nemo_mtp: None, companion: Default::default(),
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
@@ -1557,7 +1562,7 @@ mod tests {
             hf_tokenizer_json: None,
             embedded_mmproj: None,
             embedded_drafter: None,
-            nemo_mtp: None,
+            nemo_mtp: None, companion: Default::default(),
             strided_keys: Vec::new(),
             exl3_expert_keys: Vec::new(),
             exl3_slice_keys: Vec::new(),
