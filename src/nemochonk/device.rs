@@ -960,6 +960,9 @@ pub(super) struct GpuPipe {
     parts: Vec<Option<PipePart>>,
 }
 
+/// Hidden rows of GPU experts computed at once in a prompt chunk (64 MiB).
+const ACT_ROWS: usize = 4096;
+
 /// One expert assigned to the GPU for a prompt chunk.
 pub(super) struct GpuExpertJob<'a> {
     pub(super) pairs: Vec<(usize, usize, f32)>,
@@ -1153,6 +1156,19 @@ impl GpuPipe {
                 pp.attn_q = be.alloc(4 * n * 4096)?;
             }
             pp.cap = n;
+        }
+        Ok(())
+    }
+
+    /// Allocate the expert scratch of a prompt chunk of `n` tokens with `k` experts each.
+    pub(super) fn reserve_experts(&mut self, dev: &dev::Dev, n: usize, k: usize) -> Result<()> {
+        for (card, slot) in self.parts.iter_mut().enumerate() {
+            let Some(pp) = slot.as_mut() else { continue };
+            let need = 4 * (n * LAT + ACT_ROWS.min(n * k) * FF + n * k * LAT).next_multiple_of(1024);
+            if pp.exp_work.len() < need {
+                pp.exp_work = Buf::new(0, 0, ());
+                pp.exp_work = dev.parts[card].be.alloc(need)?;
+            }
         }
         Ok(())
     }
@@ -1970,20 +1986,21 @@ impl GpuPipe {
         for (o, &i) in order.iter().enumerate() {
             pair_at[o + 1] = pair_at[o] + jobs[i].pairs.len();
         }
-        let mut base_p = vec![0usize; jobs.len()];
-        let max_act = if groups.is_empty() {
-            np
-        } else {
-            let mut m = pair_at[groups[0].0];
-            for &(a, b) in &groups {
-                let p0 = pair_at[a];
-                for slot in &mut base_p[a..b] {
-                    *slot = p0;
-                }
-                m = m.max(pair_at[b] - p0);
+        // The hidden rows (FF floats each) are the big scratch: experts in VRAM run in parts of at most `ACT_ROWS`.
+        let n_res = groups.first().map_or(jobs.len(), |g| g.0);
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for o in 0..n_res {
+            match parts.last_mut() {
+                Some(p) if pair_at[o + 1] - pair_at[p.0] <= ACT_ROWS => p.1 = o + 1,
+                _ => parts.push((o, o + 1)),
             }
-            m
-        };
+        }
+        let mut base_p = vec![0usize; jobs.len()];
+        let mut max_act = 0;
+        for &(a, b) in parts.iter().chain(&groups) {
+            base_p[a..b].fill(pair_at[a]);
+            max_act = max_act.max(pair_at[b] - pair_at[a]);
+        }
         let mut tiles: Vec<u64> = Vec::new();
         let mut tile_at = vec![0usize; jobs.len() + 1];
         for side in 0..2 {
@@ -2029,6 +2046,7 @@ impl GpuPipe {
         // Workspace: [sum (n*LAT) | act (max_act*FF) | down (np*LAT)].
         let work_floats = n * LAT + max_act * FF + np * LAT;
         if pp.exp_work.len() < 4 * work_floats {
+            pp.exp_work = Buf::new(0, 0, ());
             pp.exp_work = be.alloc(4 * work_floats.next_multiple_of(1024))?;
         }
         be.memset(&Buf::new(pp.exp_work.addr(), 4 * n * LAT, ()))?;
@@ -2078,15 +2096,16 @@ impl GpuPipe {
             Ok(())
         };
 
+        let run_resident = || parts.iter().try_for_each(|&(a, b)| run_range(a, b));
         if groups.is_empty() {
-            run_range(0, jobs.len())?;
+            run_resident()?;
         } else {
             let ng = groups.len();
             let sb = &pp.exp_stage;
             for st in 0..ng + 2 {
                 be.beside(&mut || {
                     if st == 1 {
-                        run_range(0, groups[0].0)?;
+                        run_resident()?;
                     }
                     if st >= 2 {
                         run_range(groups[st - 2].0, groups[st - 2].1)?;
@@ -2116,90 +2135,70 @@ impl GpuPipe {
         Ok(true)
     }
 
-    /// Queue resident routed experts for a single decode token (`n == 1`) asynchronously on layer `il`'s GPU,
-    /// reading `latent` already in `pp.io` (zero weight copy, zero activation H2D!).
+    /// The weighted sum `launch_experts_decode` leaves on the GPU, for a latent from the host.
+    #[cfg(test)]
+    pub(super) fn decode_experts_of(&mut self, dev: &dev::Dev, il: usize, latent: &[f32], experts: &[((u32, u32), f32)], n_expert: usize) -> Result<Vec<f32>> {
+        let card = self.layer_card[il];
+        let be = &*dev.parts[card].be;
+        be.put(latent, &self.parts[card].as_ref().unwrap().io, n_expert)?;
+        self.launch_experts_decode(dev, il, experts, n_expert)?;
+        be.get(&self.parts[card].as_ref().unwrap().exp_work, 0, LAT)
+    }
+
+    /// Queue the routed experts of a decoded token that are in VRAM on layer `il`'s GPU, reading `latent` in `pp.io`.
+    /// Their weighted sum stays at the start of `exp_work` for `finish_moe`, so nothing is read back. `experts`: the
+    /// tensors of the up and down projection, and the weight.
     pub(super) fn launch_experts_decode(
         &mut self,
         dev: &dev::Dev,
         il: usize,
-        resident: &[(u32, u32)],
+        experts: &[((u32, u32), f32)],
         n_expert: usize,
     ) -> Result<()> {
-        if resident.is_empty() {
+        if experts.is_empty() {
             return Ok(());
         }
         let card = self.layer_card[il];
         let pp = self.parts[card].as_mut().unwrap();
         let be = &*dev.parts[card].be;
-        let k = resident.len();
-        let latent_addr = pp.io.addr() + (4 * n_expert) as u64;
-        // Reserve space for: act (k*FF floats) + down (k*LAT floats) + quantized latent xq (LAT + LAT/8 floats).
-        let xq_words = (LAT + (LAT / 32) * 4).div_ceil(4);
-        let need = k * (FF + LAT) + xq_words;
+        let k = experts.len();
+        let latent = pp.io.addr() + (4 * n_expert) as u64;
+        // [sum | down outputs | hidden rows | their int8 copy with scales | int8 latent with scales]
+        let quantized = |n: usize| (n + n / 8).div_ceil(4);
+        let at = [LAT, k * LAT, k * FF, quantized(k * FF), quantized(LAT)];
+        let need: usize = at.iter().sum();
         if pp.exp_work.len() < 4 * need {
             pp.exp_work = be.alloc(4 * need.next_multiple_of(1024))?;
         }
-        let act = pp.exp_work.addr();
-        let down = act + (4 * k * FF) as u64;
-        let xq = down + (4 * k * LAT) as u64;
-        // Quantize the shared `latent` vector once and pair resident up-projections via `gemvq2`.
-        be.quant_xq(latent_addr, LAT, LAT, 1, xq)?;
-        let mut i = 0;
-        while i + 1 < k {
-            be.gemvq2(
-                dev.tensor(resident[i].0),
-                dev.tensor(resident[i + 1].0),
-                latent_addr,
-                LAT,
-                xq,
-                act + (4 * i * FF) as u64,
-                act + (4 * (i + 1) * FF) as u64,
-                1,
-            )?;
-            i += 2;
+        if pp.exp_meta.len() < 16 * k {
+            pp.exp_meta = be.alloc(4096.max(16 * k))?;
         }
-        if i < k {
-            be.gemvq(
-                dev.tensor(resident[i].0),
-                latent_addr,
-                LAT,
-                xq,
-                act + (4 * i * FF) as u64,
-                FF,
-                1,
-            )?;
-        }
+        let part = |i: usize| pp.exp_work.addr() + 4 * at[..i].iter().sum::<usize>() as u64;
+        let (sum, down, act, act_q, latent_q) = (pp.exp_work.addr(), part(1), part(2), part(3), part(4));
+        // One launch per projection for all experts: slots start at multiples of 256 bytes, so their distance from the
+        // lowest one in those units serves as the expert number.
+        const UNIT: u64 = 256;
+        let side = |f: fn(&(u32, u32)) -> u32| -> Result<(u64, Vec<i32>)> {
+            let at: Vec<u64> = experts.iter().map(|(ids, _)| dev.tensor(f(ids)).ptr).collect();
+            let base = *at.iter().min().unwrap();
+            anyhow::ensure!(at.iter().all(|a| (a - base) % UNIT == 0 && (a - base) / UNIT <= i32::MAX as u64), "expert slots not aligned");
+            Ok((base, at.iter().map(|a| ((a - base) / UNIT) as i32).collect()))
+        };
+        let (up_base, mut meta) = side(|x| x.0)?;
+        let (down_base, down_ids) = side(|x| x.1)?;
+        meta.extend(down_ids);
+        meta.extend(0..k as i32);
+        meta.extend(experts.iter().map(|x| x.1.to_bits() as i32));
+        be.put(&meta, &pp.exp_meta, 0)?;
+        let m = |i: usize| pp.exp_meta.addr() + (4 * i * k) as u64;
+        let (up, dn) = (dev.tensor(experts[0].0.0), dev.tensor(experts[0].0.1));
+        be.quant_xq(latent, LAT, LAT, 1, latent_q)?;
+        be.moe_gemv(up.ty, FF, LAT, up_base, UNIT as usize, m(0), k, latent, LAT, k, act, None, latent_q)?;
         be.nemo_act(act, k * FF)?;
-        for (i, &(_, dg)) in resident.iter().enumerate() {
-            be.gemv(
-                dev.tensor(dg),
-                act + (4 * i * FF) as u64,
-                down + (4 * i * LAT) as u64,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_experts_decode(&self, dev: &dev::Dev, il: usize, k: usize) -> Result<Vec<f32>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let card = self.layer_card[il];
-        let pp = self.parts[card].as_ref().unwrap();
-        dev.parts[card].be.get::<f32>(&pp.exp_work, k * FF, k * LAT)
-    }
-
-    /// Run resident routed experts for a single decode token (`n == 1`) directly on layer `il`'s GPU,
-    /// reading `latent` already in `pp.io` (zero weight copy, zero activation H2D!).
-    pub(super) fn run_experts_decode(
-        &mut self,
-        dev: &dev::Dev,
-        il: usize,
-        resident: &[(u32, u32)],
-        n_expert: usize,
-    ) -> Result<Vec<f32>> {
-        self.launch_experts_decode(dev, il, resident, n_expert)?;
-        self.read_experts_decode(dev, il, resident.len())
+        be.quant_xq(act, FF, FF, k, act_q)?;
+        be.moe_gemv(dn.ty, LAT, FF, down_base, UNIT as usize, m(1), k, act, FF, 1, down, None, act_q)?;
+        be.memset(&Buf::new(sum, 4 * LAT, ()))?;
+        be.moe_combine_seq(sum, down, m(3), m(2), k, 0, 0, LAT, 1)
     }
 }
 

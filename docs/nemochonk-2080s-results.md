@@ -288,3 +288,23 @@ reverse the initial run order.
 The initial 2K prefill slowdown did not repeat. The five-run decode ranges
 overlap (38.9–40.7 before, 40.2–40.5 after). Treat the speed difference as
 small and uncertain. The allocation savings are independent of timing.
+
+## Experts in VRAM that follow the routing
+
+Before, the experts in VRAM were the first ones that prompts used often, the same number for each layer, and never
+changed. Now the most used ones across all layers are kept there and swapped as the text changes (see
+[MODELS.md](MODELS.md)).
+
+`Fixed-Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf` with the options of `run-nemochonk.sh`, fast
+profile. Decode: three prompts of about 30 tokens, 250 tokens each, two interleaved runs per version, the new one with
+a saved profile. GPU share: experts used that were in VRAM, sampled every 32nd token.
+
+| | Before | Now |
+|---|---:|---:|
+| Decode (tok/s) | 46.9-51.7, mean 48.6 | 52.6-56.5, mean 54.9 |
+| GPU share while decoding | 8% (2% after a long prompt) | 38-40% |
+| 4 parallel requests (tok/s, one run) | 72 | 82 |
+| Host cache of 14,000 MiB, `--no-arena`: decode (tok/s, one run) | 14.5-18.7 | 18.9-25.6 |
+
+The dense weights take about 4 GB of the card, so about 1,000 of the 14,336 experts fit. A prompt of 110,619 tokens
+read at 859-867 tok/s without running out of VRAM.

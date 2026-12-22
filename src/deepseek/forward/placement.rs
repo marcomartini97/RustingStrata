@@ -34,6 +34,28 @@ struct Changes {
     bytes: [usize; 2],
 }
 
+/// How fast routing statistics fade, and how much a prompt adds to them.
+#[derive(Clone, Copy)]
+struct Aging {
+    /// Decode tokens between two re-rankings, and what is kept of each count at one.
+    every: usize,
+    /// A chunk of at least this many tokens re-ranks at once.
+    chunk: usize,
+    recent: f32,
+    history: f32,
+    /// Weight of `history` against `recent` in the ranking.
+    past: f32,
+    /// A prompt chunk counts like at most this many decoded tokens.
+    prompt: f32,
+}
+
+impl Aging {
+    const DEFAULT: Self = Self { every: 16, chunk: 2, recent: 0.75, history: 0.984375, past: 0.01, prompt: 32.0 };
+    /// For VRAM slots that are swapped every few tokens. Replaying 14 prompts of NemoChonk Nano routes over 1800 slots,
+    /// decode hits 53% with these and 48% with the default, with fewer swaps.
+    const SWAPPED: Self = Self { every: 8, chunk: 32, recent: 0.95, history: 0.998, past: 0.1, prompt: 8.0 };
+}
+
 pub(super) struct Lookup {
     entries: Vec<Usage>,
     per_layer: usize,
@@ -44,6 +66,7 @@ pub(super) struct Lookup {
     ranked: bool,
     order: Vec<(usize, f32)>,
     profile: Option<profile::Profile>,
+    aging: Aging,
 }
 
 impl Lookup {
@@ -51,6 +74,7 @@ impl Lookup {
         Self {
             entries: vec![Usage::default(); bytes.len() * per_layer],
             per_layer, bytes, gpu, ram, steps: 0, ranked: false, order: vec![], profile: None,
+            aging: Aging::DEFAULT,
         }
     }
 
@@ -89,7 +113,7 @@ impl Lookup {
     /// selections. Bound a long prompt's influence on subsequent decode.
     pub(super) fn observe(&mut self, il: usize, nt: usize, routed: &[(usize, usize)]) -> Option<Vec<bool>> {
         let start = il * self.per_layer;
-        let weight = 1.0f32.min(32.0 / nt.max(1) as f32);
+        let weight = 1.0f32.min(self.aging.prompt / nt.max(1) as f32);
         for &(e, count) in routed {
             let item = &mut self.entries[start + e];
             item.recent += weight * count as f32;
@@ -107,7 +131,7 @@ impl Lookup {
 
     fn due(&mut self, nt: usize) -> bool {
         self.steps += nt;
-        nt > 1 || self.steps >= 16
+        nt >= self.aging.chunk || self.steps >= self.aging.every
     }
 
     /// Re-rank across all layers, not just within a layer. Prefer the
@@ -121,7 +145,7 @@ impl Lookup {
             if item.history == 0.0 { continue; }
             let cost = self.bytes[i / self.per_layer].max(1) as f32;
             let keep = if item.tier == Tier::Gpu { 1.2 } else { 1.0 };
-            self.order.push((i, (item.recent + 0.01 * item.history) * keep / cost));
+            self.order.push((i, (item.recent + self.aging.past * item.history) * keep / cost));
         }
         self.order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut warm = 64 << 20;
@@ -151,8 +175,8 @@ impl Lookup {
             item.touched = false;
             item.tier = target;
             if age {
-                item.recent *= 0.75;
-                item.history *= 0.984375;
+                item.recent *= self.aging.recent;
+                item.history *= self.aging.history;
             }
         }
         self.ranked = true;
@@ -317,10 +341,14 @@ mod tests {
 pub(crate) struct HostLookup(Lookup);
 
 impl HostLookup {
-    pub(crate) fn new(g: &crate::gguf::Gguf, sizes: Vec<usize>, n: usize, capacity: usize) -> Option<Self> {
-        if std::env::var("STRATA_DS_LUT").as_deref() == Ok("0") { return None; }
-        let mut table = Lookup::new(sizes, n, 0, capacity / 10 * 9);
-        if std::env::var("STRATA_DS_LUT_PROFILE").as_deref() != Ok("0")
+    /// The table for `sizes[layer]` bytes per expert. `ram` is the host cache's capacity, 0 when the whole model is in
+    /// RAM. `vram`: the experts also have VRAM slots that `score` ranks; such a table exists even without a profile.
+    pub(crate) fn new(g: &crate::gguf::Gguf, sizes: Vec<usize>, n: usize, ram: usize, vram: bool) -> Option<Self> {
+        let off = std::env::var("STRATA_DS_LUT").as_deref() == Ok("0");
+        if off && !vram { return None; }
+        let mut table = Lookup::new(sizes, n, 0, ram / 10 * 9);
+        if vram { table.aging = Aging::SWAPPED; }
+        if !off && std::env::var("STRATA_DS_LUT_PROFILE").as_deref() != Ok("0")
             && let Some(profile) = profile::Profile::for_model(g) {
             table.attach(profile);
         }
@@ -334,18 +362,51 @@ impl HostLookup {
         })
     }
 
-    pub(crate) fn observe(&mut self, il: usize, nt: usize, ids: &[usize], counts: &[usize]) {
-        let routed: Vec<_> = ids.iter().map(|&e| (e, counts[e])).collect();
-        self.0.observe(il, nt, &routed);
+    /// Count the routes `(expert, weight)` of `nt` tokens in layer `il`.
+    pub(crate) fn observe(&mut self, il: usize, nt: usize, routes: &[(usize, f32)]) {
+        let weight = 1.0f32.min(self.0.aging.prompt / nt.max(1) as f32);
+        for &(e, _) in routes {
+            let item = &mut self.0.entries[il * self.0.per_layer + e];
+            item.recent += weight;
+            item.history += if self.0.aging.past > Aging::DEFAULT.past { weight } else { 1.0 };
+            item.touched = true;
+        }
     }
+
+    /// How much expert `e` of layer `il` is used, 0 if it never was.
+    pub(crate) fn score(&self, il: usize, e: usize) -> f32 {
+        let item = &self.0.entries[il * self.0.per_layer + e];
+        item.recent + self.0.aging.past * item.history
+    }
+
+    /// Bytes of experts that live in VRAM: the RAM tier starts after the most used ones.
+    pub(crate) fn set_vram(&mut self, bytes: usize) { self.0.gpu = bytes; }
 
     pub(crate) fn hot(&self, il: usize, e: usize) -> bool {
         self.0.entries[il * self.0.per_layer + e].tier == Tier::Ram
     }
 
-    pub(crate) fn advance(&mut self, nt: usize) {
+    /// After a chunk of `nt` tokens. Whether the statistics are due for a new placement; `age` follows it.
+    pub(crate) fn advance(&mut self, nt: usize) -> bool {
         self.0.changed(nt);
-        if self.0.due(nt) { self.0.rank(); self.0.checkpoint(false); }
+        self.0.due(nt)
+    }
+
+    /// Whether the next decoded token makes the statistics due.
+    pub(crate) fn soon(&self) -> bool { self.0.steps + 4 >= self.0.aging.every }
+
+    /// Fade the statistics, and rank the tiers again when a host cache follows them.
+    pub(crate) fn age(&mut self) {
+        if self.0.ram > 0 {
+            self.0.rank();
+            self.0.checkpoint(false);
+        } else {
+            for item in &mut self.0.entries {
+                item.recent *= self.0.aging.recent;
+                item.history *= self.0.aging.history;
+            }
+            self.0.steps = 0;
+        }
     }
 
     pub(crate) fn save(&mut self) { self.0.checkpoint(true); }
@@ -355,13 +416,20 @@ impl HostLookup {
 fn host_lookup_ranks_experts_across_sparse_layers() {
     // Layer one has no MoE. There is capacity for just one pair of projections.
     let mut table = HostLookup(Lookup::new(vec![100, 0, 100], 3, 0, 100));
-    table.observe(0, 4, &[1, 2], &[0, 2, 1]);
-    table.observe(2, 4, &[0], &[4, 0, 0]);
-    table.advance(4);
+    let uses = |v: &[(usize, usize)]| v.iter().flat_map(|&(e, c)| vec![(e, 1.0); c]).collect::<Vec<_>>();
+    table.observe(0, 4, &uses(&[(1, 2), (2, 1)]));
+    table.observe(2, 4, &uses(&[(0, 4)]));
+    assert!(table.advance(4));
+    table.age();
     assert_eq!(table.warm().collect::<Vec<_>>(), [(2, 0)]);
     assert!(table.hot(2, 0));
     assert!(!table.hot(0, 1));
-    table.observe(0, 16, &[1], &[0, 16, 0]);
-    table.advance(16);
+    table.observe(0, 16, &uses(&[(1, 16)]));
+    assert!(table.advance(16));
+    table.age();
     assert_eq!(table.warm().collect::<Vec<_>>(), [(0, 1)]);
+    // The most used expert moves to VRAM, which frees its place in RAM for the next one.
+    table.set_vram(100);
+    table.age();
+    assert_eq!(table.warm().collect::<Vec<_>>(), [(2, 0)]);
 }

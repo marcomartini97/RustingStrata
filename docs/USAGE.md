@@ -592,7 +592,7 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
 - NemoChonk keeps about 60 MB of recurrent state per slot in VRAM, next to the weight budget
-  (`STRATA_DS_GPU_FRACTION`), and lowers `--parallel` to the slots that fit. A GPU error in a step fails the requests
+  (`STRATA_DS_GPU_FRACTION`), taking up to half of the room its cached experts fill, and lowers `--parallel` to the slots that fit. A GPU error in a step fails the requests
   of that step only. The other requests go on, unless the CUDA context is lost: then the server exits with status 1.
 - With a free slot, a long text prefill checks for a shorter text request between chunks. It can start one prompt
   of up to 2,048 tokens (at most one chunk) per boundary while the longer prompt keeps its place. This applies to

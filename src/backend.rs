@@ -304,6 +304,9 @@ pub trait Backend: Send {
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
+    /// `sync_freed`, and give the freed memory back to the driver, so one large buffer can take the room of many small
+    /// ones.
+    fn trim_freed(&self) -> anyhow::Result<()> { self.sync_freed() }
     /// Time work queued on the main stream. Record a stop after joining any dependent streams.
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }
     /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).

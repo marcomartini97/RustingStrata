@@ -7,6 +7,7 @@ pub mod forward {
 mod kv;
 mod mtp;
 mod mtp_cuda;
+mod vram;
 use crate::{
     deepseek::forward::HostLookup,
     deepseek::mat::{self, Mat},
@@ -86,8 +87,6 @@ enum Mixer<'a> {
 struct GpuExpTable {
     exps: Vec<Option<(u32, u32)>>,
     loaded: usize,
-    cap: usize,
-    card: usize,
 }
 struct Moe<'a> {
     mapped: bool,
@@ -124,7 +123,9 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     layer_card: Vec<usize>,
     host: Option<std::sync::Arc<HostCache>>,
-    lookup: Option<HostLookup>,
+    /// Routing statistics behind both expert tiers, VRAM and the host cache; shared by the slots.
+    lookup: Option<std::sync::Arc<std::sync::Mutex<HostLookup>>>,
+    vram: Option<std::sync::Arc<std::sync::Mutex<vram::Vram>>>,
     overlap: bool,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     pipe: Option<std::sync::Arc<std::sync::Mutex<device::GpuPipe>>>,
@@ -169,9 +170,7 @@ pub(crate) fn plan_layer_cards(
 
 impl Drop for Model<'_> {
     fn drop(&mut self) {
-        if let Some(table) = &mut self.lookup {
-            table.save();
-        }
+        self.save_lookup();
     }
 }
 
@@ -423,8 +422,6 @@ impl<'a> Model<'a> {
                         gpu_exps: std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
                             exps: vec![None; cfg.n_expert],
                             loaded: 0,
-                            cap: 0,
-                            card,
                         })),
                     };
                     Some(Ffn {
@@ -482,68 +479,12 @@ impl<'a> Model<'a> {
             }
             None => None,
         };
-        // Reserve unused per-GPU weight budget for hot routed experts on each card (CUDA only).
-        if pipe.is_some()
-            && std::env::var("STRATA_NEMO_GPU_EXPS").as_deref() != Ok("0")
-            && let Some(dev_mtx) = crate::deepseek::mat::dev::get()
-        {
-            let n_parts = dev_mtx.lock().unwrap().parts.len();
-            let explicit_cap = std::env::var("STRATA_NEMO_GPU_EXPS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok());
-            for card in 0..n_parts {
-                let moe_layers: Vec<(usize, usize)> = layers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, l)| {
-                        if layer_card[i] != card {
-                            return None;
-                        }
-                        let m = l.ffn.as_ref()?.moe.as_ref()?;
-                        (gpu_expert_ty(m.up.ty)
-                            && gpu_expert_ty(m.down.ty)
-                            && m.up.scale == 1.0
-                            && m.down.scale == 1.0)
-                            .then_some((
-                                i,
-                                m.up.expert_host(0, cfg.n_expert).data.len()
-                                    + m.down.expert_host(0, cfg.n_expert).data.len(),
-                            ))
-                    })
-                    .collect();
-                if moe_layers.is_empty() {
-                    continue;
-                }
-                if let Some(per_layer) = explicit_cap {
-                    for &(il, _) in &moe_layers {
-                        if let Some(m) = layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref()) {
-                            m.gpu_exps.lock().unwrap().cap = per_layer;
-                        }
-                    }
-                } else {
-                    let left = dev_mtx.lock().unwrap().part_budget_left(card);
-                    // Keep 64 MiB inside the weight budget for runtime headroom (KV/scratch live
-                    // outside the weight budget via STRATA_DS_GPU_FRACTION / margin).
-                    let avail = left.saturating_sub(64 << 20);
-                    let round_bytes: usize = moe_layers.iter().map(|&(_, b)| b).sum();
-                    if round_bytes > 0 {
-                        let base = avail / round_bytes;
-                        let mut rem = avail % round_bytes;
-                        for &(il, bytes) in &moe_layers {
-                            let extra = if rem >= bytes {
-                                rem -= bytes;
-                                1
-                            } else {
-                                0
-                            };
-                            if let Some(m) = layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref()) {
-                                m.gpu_exps.lock().unwrap().cap = base + extra;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Routed experts take the VRAM that is left (CUDA only), see `vram`.
+        let per_layer = std::env::var("STRATA_NEMO_GPU_EXPS").ok().and_then(|s| s.parse::<usize>().ok());
+        let vram = (pipe.is_some() && per_layer != Some(0))
+            .then(|| vram::Vram::new(&layers, &layer_card, cfg.n_expert, per_layer))
+            .flatten()
+            .map(|v| std::sync::Arc::new(std::sync::Mutex::new(v)));
         let env_cpu_frac = |k: &str| {
             std::env::var(k)
                 .ok()
@@ -565,6 +506,7 @@ impl<'a> Model<'a> {
             cpu_frac,
             host,
             lookup: None,
+            vram,
             overlap: crate::overlap::nemo_enabled(),
             cfg,
             toks: Vec::new(),
@@ -1806,7 +1748,7 @@ impl<'a> Moe<'a> {
         cfg: &Config,
         host: Option<&HostCache>,
         il: usize,
-        mut lookup: Option<&mut HostLookup>,
+        lookup: Option<&std::sync::Mutex<HostLookup>>,
         out_buf: &mut Vec<f32>,
     ) -> Vec<f32> {
         let n_tok = latent.len() / LAT;
@@ -1826,6 +1768,9 @@ impl<'a> Moe<'a> {
             {
                 route_into(l, &self.bias, cfg, dst);
             }
+        }
+        if let Some(table) = lookup {
+            table.lock().unwrap().observe(il, n_tok, &routes);
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if n_tok == 1
@@ -1872,9 +1817,6 @@ impl<'a> Moe<'a> {
                 *o = i;
             }
         }
-        if let Some(table) = lookup.as_mut() {
-            table.observe(il, n_tok, &experts, count_slice);
-        }
         let cached = host.map(|cache| {
             let mut data = Vec::with_capacity(experts.len() * 2);
             let mut keep = Vec::with_capacity(data.capacity());
@@ -1884,7 +1826,7 @@ impl<'a> Moe<'a> {
                     keep.push(
                         n_tok <= 8
                             || count_slice[e] > 1
-                            || lookup.as_ref().is_some_and(|t| t.hot(il, e)),
+                            || lookup.is_some_and(|t| t.lock().unwrap().hot(il, e)),
                     );
                 }
             }
@@ -1967,42 +1909,68 @@ impl<'a> Moe<'a> {
         y
     }
 
-    fn admit_gpu_experts(
+    /// Outputs of the routes in `order` (grouped by expert) on the CPU, one row each, for a chunk whose other experts
+    /// run on the GPU. With a host cache the experts are read through it.
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_rows<'b>(
         &self,
-        dev: &mut crate::deepseek::mat::dev::Dev,
-        count: &[usize],
+        latent: &[f32],
+        routes: &[(usize, f32)],
+        order: &[usize],
         cfg: &Config,
-    ) {
-        let mut tbl = self.gpu_exps.lock().unwrap();
-        if tbl.loaded >= tbl.cap {
-            return;
+        host: Option<&HostCache>,
+        lookup: Option<&std::sync::Mutex<HostLookup>>,
+        il: usize,
+        out: &'b mut Vec<f32>,
+    ) -> &'b [f32] {
+        let len = order.len() * LAT;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if latent.len() == LAT
+            && host.is_none()
+            && let Some(y) = self.decode_experts(latent, cfg, order.iter().map(|&i| routes[i].0))
+        {
+            *out = y;
+            return &out[..len];
         }
-        let card = tbl.card;
-        let mut cands: Vec<(usize, usize)> = count
-            .iter()
-            .enumerate()
-            .filter(|&(e, &c)| c >= 8 && tbl.exps[e].is_none())
-            .map(|(e, &c)| (e, c))
-            .collect();
-        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (e, _) in cands {
-            if tbl.loaded >= tbl.cap {
-                break;
-            }
-            let up = self.up.expert_host(e, cfg.n_expert);
-            let down = self.down.expert_host(e, cfg.n_expert);
-            let Some(ug) = dev.upload_on(card, up.data, up.ty, up.rows, up.cols, up.scale) else {
-                tbl.cap = tbl.loaded;
-                break;
-            };
-            let Some(dg) = dev.upload_on(card, down.data, down.ty, down.rows, down.cols, down.scale)
-            else {
-                tbl.cap = tbl.loaded;
-                break;
-            };
-            tbl.exps[e] = Some((ug, dg));
-            tbl.loaded += 1;
+        if self.grouped(latent, routes, order, cfg, host.is_some(), out) {
+            return &out[..len];
         }
+        // By position in `order`, the number of its expert among the distinct ones.
+        let mut experts: Vec<usize> = Vec::new();
+        let at: Vec<usize> = order.iter().map(|&i| {
+            let e = routes[i].0;
+            if experts.last() != Some(&e) { experts.push(e); }
+            experts.len() - 1
+        }).collect();
+        let cached = host.map(|cache| {
+            let table = lookup.map(|t| t.lock().unwrap());
+            let few = latent.len() <= 8 * LAT;
+            let keep: Vec<bool> = experts.iter().map(|&e| few || table.as_ref().is_some_and(|t| t.hot(il, e))).collect();
+            let data: Vec<_> = [self.up, self.down].iter()
+                .flat_map(|m| experts.iter().map(|&e| m.expert_host(e, cfg.n_expert).data)).collect();
+            cache.fetch(&data, &keep.repeat(2))
+        });
+        let gather = |m: Mat<'a>, side: usize| -> Vec<Mat<'a>> {
+            order.iter().zip(&at).map(|(&i, &k)| {
+                let mut a = m.expert_host(routes[i].0, cfg.n_expert);
+                if let Some((copies, _)) = &cached {
+                    let (data, pending) = copies[side * experts.len() + k];
+                    if let Some(p) = pending { crate::host_cache::wait(p); }
+                    // SAFETY: `cached` pins the copy until this function returns, and no matrix outlives it.
+                    a.data = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
+                }
+                a
+            }).collect()
+        };
+        let up = gather(self.up, 0);
+        let inputs: Vec<_> = order.iter().map(|&i| &latent[(i / cfg.n_used) * LAT..][..LAT]).collect();
+        let mut a = mat::matvec_many_cpu(&up, &inputs)
+            .unwrap_or_else(|| up.iter().zip(inputs).flat_map(|(w, x)| rows(w, x)).collect());
+        a.par_chunks_mut(FF).for_each(activate);
+        let down = gather(self.down, 1);
+        let inputs: Vec<_> = a.chunks_exact(FF).collect();
+        *out = mat::matvec_many_cpu(&down, &inputs).unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
+        &out[..len]
     }
 }
 impl<'a> Model<'a> {
@@ -2084,7 +2052,8 @@ impl<'a> Model<'a> {
             layers,
             layer_card: self.layer_card.clone(),
             host: self.host.clone(),
-            lookup: None,
+            lookup: self.lookup.clone(),
+            vram: self.vram.clone(),
             overlap: self.overlap,
             pool: self.pool.clone(),
             pipe: self.pipe.clone(),
@@ -2110,13 +2079,9 @@ impl<'a> Model<'a> {
             let on_card = || self.layers.iter().zip(&self.layer_card).filter(|&(_, &c)| c == card).map(|(l, _)| l);
             let deltas = on_card().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count();
             let Ok((free, _)) = part.be.mem_info() else { continue };
-            let experts: usize = on_card().filter_map(|l| l.ffn.as_ref()?.moe.as_ref()).map(|m| {
-                let t = m.gpu_exps.lock().unwrap();
-                let more = t.cap.min(self.cfg.n_expert).saturating_sub(t.loaded);
-                if more == 0 { return 0; }
-                more * (m.up.expert_host(0, self.cfg.n_expert).data.len() + m.down.expert_host(0, self.cfg.n_expert).data.len())
-            }).sum();
-            fit = fit.min(slots_in(free, experts + ROOM, deltas * device::SLOT_LAYER_BYTES));
+            // Slots may take up to half of the VRAM that experts fill.
+            let experts = self.vram.as_ref().map_or(0, |v| v.lock().unwrap().bytes_on(card));
+            fit = fit.min(slots_in(free + experts / 2, ROOM, deltas * device::SLOT_LAYER_BYTES));
         }
         fit.max(1)
     }
@@ -2163,21 +2128,25 @@ impl<'a> Model<'a> {
     }
 
     fn warm_host(&mut self, g: &Gguf) {
-        let Some(host) = &self.host else { return };
+        if self.host.is_none() && self.vram.is_none() { return; }
         let n = self.cfg.n_expert;
-            let moe = |l: &Layer<'_>| {
-                l.ffn.as_ref().and_then(|f| f.moe.as_ref()).map_or(0, |m| {
-                    if m.up.ty == crate::quant::GgmlType::EXL3 {
-                        m.up.data.len() / n
-                    } else {
-                        m.up.expert_host(0, n).data.len() + m.down.expert_host(0, n).data.len()
-                    }
-                })
-            };
-        self.lookup = HostLookup::new(g, self.layers.iter().map(moe).collect(), n, host.capacity());
-        if let Some(table) = &self.lookup
+        let moe = |l: &Layer<'_>| {
+            l.ffn.as_ref().and_then(|f| f.moe.as_ref()).map_or(0, |m| {
+                if m.up.ty == crate::quant::GgmlType::EXL3 {
+                    m.up.data.len() / n
+                } else {
+                    m.up.expert_host(0, n).data.len() + m.down.expert_host(0, n).data.len()
+                }
+            })
+        };
+        let ram = self.host.as_ref().map_or(0, |h| h.capacity());
+        self.lookup = HostLookup::new(g, self.layers.iter().map(moe).collect(), n, ram, self.vram.is_some())
+            .map(|t| std::sync::Arc::new(std::sync::Mutex::new(t)));
+        if let Err(e) = self.fill_vram() { crate::say!("NemoChonk: experts in VRAM: {e:#}"); }
+        if let (Some(table), Some(host)) = (&self.lookup, &self.host)
             && std::env::var_os("STRATA_DS_NOPREFETCH").is_none()
         {
+            let table = table.lock().unwrap();
             host.warm(
                 table
                     .warm()
@@ -2191,6 +2160,58 @@ impl<'a> Model<'a> {
                     .flatten(),
             );
         }
+    }
+
+    /// Give the free VRAM to experts, the most used ones of earlier runs first. Without any the slots fill as experts
+    /// are used.
+    fn fill_vram(&self) -> Result<()> {
+        let (Some(vram), Some(table), Some(dev), Some(pipe)) = (&self.vram, &self.lookup, mat::dev::get(), &self.pipe) else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let chunk = self.chunk_size(); // takes the device lock itself
+        let mut dev = dev.lock().unwrap();
+        // The scratch of a full prompt chunk comes first.
+        {
+            let mut pipe = pipe.lock().unwrap();
+            let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
+            let _ = pipe.reserve_experts(&dev, chunk, self.cfg.n_used);
+        }
+        let (mut vram, mut table) = (vram.lock().unwrap(), table.lock().unwrap());
+        vram.place(&mut dev, &self.layers, &table, self.host.as_deref(), usize::MAX, usize::MAX)?;
+        let (count, bytes) = vram.usage();
+        table.set_vram(bytes);
+        crate::say!("NemoChonk: {} MiB of VRAM for routed experts, {count} of the most used loaded in {:.1} s", bytes >> 20, t.elapsed().as_secs_f64());
+        vram::serve(self.vram.as_ref().unwrap(), &self.gpu_guard);
+        Ok(())
+    }
+
+    /// Before a chunk of `n` tokens: give VRAM back when K/V and scratch may need it.
+    fn make_expert_room(&self, n: usize) -> Result<()> {
+        let (Some(vram), Some(table), Some(dev)) = (&self.vram, &self.lookup, mat::dev::get()) else { return Ok(()) };
+        // Asking the driver for free memory every token would be waste: decoding only grows slowly.
+        if n < 32 && !table.lock().unwrap().soon() { return Ok(()); }
+        vram.lock().unwrap().make_room(&mut dev.lock().unwrap(), &table.lock().unwrap(), n)
+            .context("NemoChonk expert slots")
+    }
+
+    /// After a chunk of `n` tokens, with no GPU work left: let the experts in VRAM and RAM follow the routing.
+    fn place_experts(&self, n: usize) -> Result<()> {
+        let Some(table) = &self.lookup else { return Ok(()) };
+        if !table.lock().unwrap().advance(n) { return Ok(()); }
+        if let (Some(vram), Some(dev)) = (&self.vram, mat::dev::get()) {
+            let mut vram = vram.lock().unwrap();
+            let mut dev = dev.lock().unwrap();
+            let mut table = table.lock().unwrap();
+            vram.place(&mut dev, &self.layers, &table, self.host.as_deref(), vram::swaps_after(n), 1)
+                .context("NemoChonk expert slots")?;
+            table.set_vram(vram.usage().1);
+        }
+        table.lock().unwrap().age();
+        Ok(())
+    }
+
+    /// Save the routing statistics for the next start.
+    pub fn save_lookup(&self) {
+        if let Some(table) = &self.lookup { table.lock().unwrap_or_else(|e| e.into_inner()).save(); }
     }
 
     pub fn reset(&mut self) {
@@ -2258,7 +2279,9 @@ impl<'a> Model<'a> {
         let mut run = || -> Result<Option<Vec<Vec<f32>>>> {
             let gpu_guard = std::sync::Arc::clone(&slots[0].gpu_guard);
             let _slot_lock = gpu_guard.lock().unwrap();
+            slots[0].make_expert_room(1)?;
             let Some(got) = Self::forward_batch_gpu_pipe(slots, ids)? else { return Ok(None) };
+            slots[0].place_experts(1)?;
             for (s, &id) in slots.iter_mut().zip(ids) {
                 s.toks.push(id);
             }
@@ -2287,6 +2310,7 @@ impl<'a> Model<'a> {
         let output = slots[0].output;
         let overlap = slots[0].overlap;
         let host = slots[0].host.clone();
+        let lookup = slots[0].lookup.clone();
         let (Some(pipe_mtx), Some(dev_mtx)) = (slots[0].pipe.clone(), crate::deepseek::mat::dev::get()) else {
             return Ok(None);
         };
@@ -2443,8 +2467,8 @@ impl<'a> Model<'a> {
                         Some((cap, _)) => cap > 0,
                         None => cpu_frac.is_none_or(|f| f < 1.0),
                     };
+                let stream_enabled = stream_enabled && host.is_none();
                 let use_gpu_hybrid = (exp_loaded > 0 || stream_enabled)
-                    && host.is_none()
                     && gpu_expert_ty(m_ref.up.ty)
                     && gpu_expert_ty(m_ref.down.ty)
                     && m_ref.up.scale == 1.0
@@ -2462,6 +2486,8 @@ impl<'a> Model<'a> {
                     {
                         route_into(row, &m_ref.bias, &cfg, dst);
                     }
+                    // Tokens of different sequences: each counts like a decoded one.
+                    if let Some(t) = &lookup { t.lock().unwrap().observe(il, 1, routes); }
                     let mut count = [0usize; 512];
                     let count_slice = &mut count[..cfg.n_expert];
                     for &(e, _) in routes.iter() {
@@ -2544,36 +2570,7 @@ impl<'a> Model<'a> {
                         if cpu_order.is_empty() {
                             return;
                         }
-                        let fallback_b;
-                        let b: &[f32] = if m_ref
-                            .grouped(&latent, routes, &cpu_order, &cfg, false, &mut exp_out)
-                        {
-                            &exp_out[..cpu_order.len() * LAT]
-                        } else {
-                            let up: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| m_ref.up.expert_host(routes[i].0, cfg.n_expert))
-                                .collect();
-                            let inputs: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| &latent[(i / cfg.n_used) * LAT..][..LAT])
-                                .collect();
-                            let mut a = mat::matvec_many_cpu(&up, &inputs).unwrap_or_else(|| {
-                                up.iter()
-                                    .zip(inputs)
-                                    .flat_map(|(w, x)| rows(w, x))
-                                    .collect()
-                            });
-                            a.par_chunks_mut(FF).for_each(activate);
-                            let down: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| m_ref.down.expert_host(routes[i].0, cfg.n_expert))
-                                .collect();
-                            let dinputs: Vec<_> = a.chunks_exact(FF).collect();
-                            fallback_b = mat::matvec_many_cpu(&down, &dinputs)
-                                .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
-                            &fallback_b
-                        };
+                        let b = m_ref.cpu_rows(&latent, routes, &cpu_order, &cfg, host.as_deref(), lookup.as_deref(), il, &mut exp_out);
                         let inverse = &mut inverse_buf[..routes.len()];
                         for (j, &i) in cpu_order.iter().enumerate() {
                             inverse[i] = j;
@@ -2641,7 +2638,7 @@ impl<'a> Model<'a> {
                         &cfg,
                         host.as_deref(),
                         il,
-                        None,
+                        lookup.as_deref(),
                         &mut exp_out,
                     );
                     &routed_owned
@@ -2780,10 +2777,9 @@ impl<'a> Model<'a> {
             // and `GpuPipe` buffers stay race-free while concurrent requests interleave per chunk
             // during prefill and per token during decode.
             let _slot_lock = shared_slots.then(|| gpu_guard.lock().unwrap());
+            self.make_expert_room(n)?;
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, false)? {
-                if let Some(table) = &mut self.lookup {
-                    table.advance(n);
-                }
+                self.place_experts(n)?;
                 if report_prefill {
                     crate::term::prefilled(n);
                 }
@@ -2853,7 +2849,7 @@ impl<'a> Model<'a> {
                             &self.cfg,
                             self.host.as_deref(),
                             il,
-                            self.lookup.as_mut(),
+                            self.lookup.as_deref(),
                             &mut self.expert_out,
                         ))
                     };
@@ -2878,9 +2874,7 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            if let Some(table) = &mut self.lookup {
-                table.advance(chunk.len());
-            }
+            self.place_experts(n)?;
             if report_prefill {
                 crate::term::prefilled(n);
             }
@@ -2967,22 +2961,21 @@ impl<'a> Model<'a> {
                     Some((cap, _)) => cap > 0,
                     None => self.cpu_frac.is_none_or(|f| f < 1.0),
                 };
-                let (exp_loaded, exp_cap) = {
-                    let tbl = l.ffn.as_ref().unwrap().moe.as_ref().unwrap().gpu_exps.lock().unwrap();
-                    (tbl.loaded, tbl.cap)
-                };
-                let use_hybrid_chunk = n >= 32 && self.host.is_none() && {
+                // Streaming an expert reads it from the mapping, past the host cache; and few rows do not pay for a copy.
+                let stream_enabled = stream_enabled && self.host.is_none() && n >= 32;
+                let exp_loaded = l.ffn.as_ref().unwrap().moe.as_ref().unwrap().gpu_exps.lock().unwrap().loaded;
+                let use_hybrid_chunk = n >= 2 && {
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
                     gpu_expert_ty(m.up.ty)
                         && gpu_expert_ty(m.down.ty)
                         && m.up.scale == 1.0
                         && m.down.scale == 1.0
-                        && (exp_cap > 0 || stream_enabled)
+                        && (exp_loaded > 0 || stream_enabled)
                 };
-                let use_hybrid_decode = n == 1 && self.host.is_none() && exp_loaded > 0;
+                let use_hybrid_decode = n == 1 && exp_loaded > 0;
                 // Staged attention during prefill (n >= 32) runs heavy GPU indexer + Turbo4
                 // kernels; overlap it with CPU experts by default. Decode stays opt-in.
-                let defer_main = ((out_of_order_prefill && use_hybrid_chunk)
+                let defer_main = ((out_of_order_prefill && use_hybrid_chunk && n >= 32)
                     || (out_of_order_decode && use_hybrid_decode))
                     && matches!(&l.mixer, Mixer::Attention(a) if a.staged(n, self.cfg.top));
                 let is_attn_layer = matches!(&l.mixer, Mixer::Attention(_));
@@ -3114,6 +3107,8 @@ impl<'a> Model<'a> {
                         }
                     }
                     cpu_order.sort_unstable_by_key(|&i| routes[i].0);
+                    let (host, lookup) = (self.host.as_deref(), self.lookup.as_deref());
+                    if !gpu_routes.is_empty() && let Some(t) = lookup { t.lock().unwrap().observe(il, n, routes); }
                     let cfg_ref = &self.cfg;
                     let m_ref = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
                     let accel = self
@@ -3129,7 +3124,7 @@ impl<'a> Model<'a> {
                             cfg_ref,
                             self.host.as_deref(),
                             il,
-                            self.lookup.as_mut(),
+                            self.lookup.as_deref(),
                             &mut self.expert_out,
                         );
                         &routed_owned
@@ -3160,7 +3155,7 @@ impl<'a> Model<'a> {
                                 cfg_ref,
                                 self.host.as_deref(),
                                 il,
-                                self.lookup.as_mut(),
+                                self.lookup.as_deref(),
                                 &mut self.expert_out,
                             );
                             &routed_owned
@@ -3193,42 +3188,7 @@ impl<'a> Model<'a> {
                         };
                         let mut run_cpu_verify = || -> f64 {
                             let t0 = prof.then(std::time::Instant::now);
-                            let fallback_b;
-                            let b: &[f32] = if m_ref.grouped(
-                                &latent,
-                                routes,
-                                &cpu_order,
-                                cfg_ref,
-                                false,
-                                exp_out,
-                            ) {
-                                &exp_out[..cpu_order.len() * LAT]
-                            } else {
-                                let up: Vec<_> = cpu_order
-                                    .iter()
-                                    .map(|&i| m_ref.up.expert_host(routes[i].0, cfg_ref.n_expert))
-                                    .collect();
-                                let inputs: Vec<_> = cpu_order
-                                    .iter()
-                                    .map(|&i| &latent[(i / cfg_ref.n_used) * LAT..][..LAT])
-                                    .collect();
-                                let mut a =
-                                    mat::matvec_many_cpu(&up, &inputs).unwrap_or_else(|| {
-                                        up.iter()
-                                            .zip(inputs)
-                                            .flat_map(|(w, x)| rows(w, x))
-                                            .collect()
-                                    });
-                                a.par_chunks_mut(FF).for_each(activate);
-                                let down: Vec<_> = cpu_order
-                                    .iter()
-                                    .map(|&i| m_ref.down.expert_host(routes[i].0, cfg_ref.n_expert))
-                                    .collect();
-                                let dinputs: Vec<_> = a.chunks_exact(FF).collect();
-                                fallback_b = mat::matvec_many_cpu(&down, &dinputs)
-                                    .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
-                                &fallback_b
-                            };
+                            let b = m_ref.cpu_rows(&latent, routes, &cpu_order, cfg_ref, host, lookup, il, exp_out);
                             let inverse = &mut inverse_buf[..routes.len()];
                             for (j, &i) in cpu_order.iter().enumerate() {
                                 inverse[i] = j;
@@ -3275,7 +3235,7 @@ impl<'a> Model<'a> {
                                 cfg_ref,
                                 self.host.as_deref(),
                                 il,
-                                self.lookup.as_mut(),
+                                self.lookup.as_deref(),
                                 &mut self.expert_out,
                             );
                             &routed_owned
@@ -3288,10 +3248,8 @@ impl<'a> Model<'a> {
                     for &(e, _) in routes.iter() {
                         count_slice[e] += 1;
                     }
-                    if exp_loaded < exp_cap {
-                        let mut dev = dev_mtx.lock().unwrap();
-                        m.admit_gpu_experts(&mut dev, count_slice, &self.cfg);
-                    }
+                    let (host, lookup) = (self.host.as_deref(), self.lookup.as_deref());
+                    if let Some(t) = lookup { t.lock().unwrap().observe(il, n, routes); }
                     // Partition active experts: resident VRAM experts + selected streamed experts -> GPU.
                     // On deferred attention layers, GPU is already running staged attention + zero-copy
                     // resident experts, so skip PCIe-streamed experts to keep CPU and GPU balanced.
@@ -3310,7 +3268,7 @@ impl<'a> Model<'a> {
                             }
                         }
                     }
-                    if !defer_main {
+                    if !defer_main && stream_enabled {
                         for e in select_gpu_stream_experts(
                             count_slice,
                             &resident[..self.cfg.n_expert],
@@ -3373,36 +3331,7 @@ impl<'a> Model<'a> {
                         if cpu_order.is_empty() {
                             return;
                         }
-                        let fallback_b;
-                        let b: &[f32] = if m_ref
-                            .grouped(&latent, routes, &cpu_order, cfg_ref, false, exp_out)
-                        {
-                            &exp_out[..cpu_order.len() * LAT]
-                        } else {
-                            let up: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| m_ref.up.expert_host(routes[i].0, cfg_ref.n_expert))
-                                .collect();
-                            let inputs: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| &latent[(i / cfg_ref.n_used) * LAT..][..LAT])
-                                .collect();
-                            let mut a = mat::matvec_many_cpu(&up, &inputs).unwrap_or_else(|| {
-                                up.iter()
-                                    .zip(inputs)
-                                    .flat_map(|(w, x)| rows(w, x))
-                                    .collect()
-                            });
-                            a.par_chunks_mut(FF).for_each(activate);
-                            let down: Vec<_> = cpu_order
-                                .iter()
-                                .map(|&i| m_ref.down.expert_host(routes[i].0, cfg_ref.n_expert))
-                                .collect();
-                            let dinputs: Vec<_> = a.chunks_exact(FF).collect();
-                            fallback_b = mat::matvec_many_cpu(&down, &dinputs)
-                                .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
-                            &fallback_b
-                        };
+                        let b = m_ref.cpu_rows(&latent, routes, &cpu_order, cfg_ref, host, lookup, il, exp_out);
                         let inverse = &mut inverse_buf[..routes.len()];
                         for (j, &i) in cpu_order.iter().enumerate() {
                             inverse[i] = j;
@@ -3491,52 +3420,36 @@ impl<'a> Model<'a> {
                     let cfg_ref = &self.cfg;
                     let mut routes = vec![(0usize, 0f32); cfg_ref.n_used];
                     route_into(&logits, &m_ref.bias, cfg_ref, &mut routes);
-                    let mut gpu_slots = Vec::new();
+                    let (host, lookup) = (self.host.as_deref(), self.lookup.as_deref());
+                    if let Some(t) = lookup { t.lock().unwrap().observe(il, 1, &routes); }
                     let mut gpu_ids = Vec::new();
                     let mut cpu_slots = Vec::new();
                     {
                         let tbl = m_ref.gpu_exps.lock().unwrap();
-                        for (j, &(e, _)) in routes.iter().enumerate() {
-                            if let Some(ids) = tbl.exps[e] {
-                                gpu_slots.push(j);
-                                gpu_ids.push(ids);
-                            } else {
-                                cpu_slots.push(j);
+                        for (j, &(e, w)) in routes.iter().enumerate() {
+                            match tbl.exps[e] {
+                                Some(ids) => gpu_ids.push((ids, w)),
+                                None => cpu_slots.push(j),
                             }
                         }
                     }
                     p_gpu_hits += gpu_ids.len();
                     p_cpu_misses += cpu_slots.len();
-                    let run_cpu_dec = || -> (Vec<f32>, f64) {
+                    let exp_out = &mut self.expert_out;
+                    let mut run_cpu_dec = || -> (Vec<f32>, f64) {
                         let t0 = prof.then(std::time::Instant::now);
-                        if cpu_slots.is_empty() {
-                            return (Vec::new(), 0.0);
+                        let mut y = vec![0.; LAT];
+                        if !cpu_slots.is_empty() {
+                            let b = m_ref.cpu_rows(&latent, &routes, &cpu_slots, cfg_ref, host, lookup, il, exp_out);
+                            for (&j, row) in cpu_slots.iter().zip(b.chunks_exact(LAT)) {
+                                for (v, &a) in y.iter_mut().zip(row) {
+                                    *v += routes[j].1 * a;
+                                }
+                            }
                         }
-                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-                        if let Some(y) = m_ref.decode_experts(
-                            &latent,
-                            cfg_ref,
-                            cpu_slots.iter().map(|&j| routes[j].0),
-                        ) {
-                            return (y, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
-                        }
-                        let up: Vec<_> = cpu_slots
-                            .iter()
-                            .map(|&j| m_ref.up.expert_host(routes[j].0, cfg_ref.n_expert))
-                            .collect();
-                        let mut a = mat::matvec_many_cpu_shared(&up, &latent)
-                            .unwrap_or_else(|| mat::matvec_many(&up, &latent, 0));
-                        a.par_chunks_mut(FF).for_each(activate);
-                        let down: Vec<_> = cpu_slots
-                            .iter()
-                            .map(|&j| m_ref.down.expert_host(routes[j].0, cfg_ref.n_expert))
-                            .collect();
-                        let inputs: Vec<_> = a.chunks_exact(FF).collect();
-                        let out = mat::matvec_many_cpu(&down, &inputs)
-                            .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
-                        (out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
+                        (y, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
                     };
-                    let mut run_gpu_dec = || -> Result<(Vec<f32>, f64)> {
+                    let mut run_gpu_dec = || -> Result<f64> {
                         let t0 = prof.then(std::time::Instant::now);
                         let is_attn = is_attn
                             || (defer_main
@@ -3558,65 +3471,24 @@ impl<'a> Model<'a> {
                             a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                 .context("NemoChonk GPU finish_attn_kvi")?;
                         }
-                        let out = pipe
-                            .run_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
-                            .context("NemoChonk GPU run_experts_decode")?;
-                        Ok((out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)))
+                        pipe.launch_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
+                            .context("NemoChonk GPU launch_experts_decode")?;
+                        Ok(t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
                     };
-                    let ((cpu_out, cms), (gpu_out, gms)) = if !defer_main && self.overlap {
-                        // Queue resident GPU experts asynchronously before running CPU experts so
-                        // all Rayon workers stay dedicated to CPU experts while GPU runs in parallel.
-                        let tg0 = prof.then(std::time::Instant::now);
-                        {
-                            let dev = dev_mtx.lock().unwrap();
-                            if is_attn && let Mixer::Attention(a) = mixer {
-                                a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
-                                    .context("NemoChonk GPU finish_attn_kvi")?;
-                            }
-                            pipe.launch_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
-                                .context("NemoChonk GPU launch_experts_decode")?;
-                        }
-                        let co = run_cpu_dec();
-                        let go = {
-                            let dev = dev_mtx.lock().unwrap();
-                            pipe.read_experts_decode(&dev, il, gpu_ids.len())
-                                .context("NemoChonk GPU read_experts_decode")?
-                        };
-                        let gms = tg0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                        (co, (go, gms))
-                    } else if self.overlap
-                        && (defer_main || !gpu_ids.is_empty())
-                        && !cpu_slots.is_empty()
-                    {
-                        let (co, go) = rayon::join(run_cpu_dec, run_gpu_dec);
+                    // Queueing takes the GPU experts no CPU time to speak of. Staged attention does, so it runs beside
+                    // the CPU experts.
+                    let ((cpu_out, cms), gms) = if self.overlap && defer_main && !cpu_slots.is_empty() {
+                        let (co, go) = rayon::join(&mut run_cpu_dec, run_gpu_dec);
                         (co, go?)
                     } else {
                         let go = run_gpu_dec()?;
-                        let co = run_cpu_dec();
-                        (co, go)
+                        (run_cpu_dec(), go)
                     };
                     p_moe_cpu += cms;
                     p_moe_gpu += gms;
                     attn_done = true;
-                    let mut y = vec![0.; LAT];
-                    let mut gi = 0;
-                    let mut ci = 0;
-                    for (j, &(_, w)) in routes.iter().enumerate() {
-                        let src = if gpu_slots.get(gi) == Some(&j) {
-                            let s = &gpu_out[gi * LAT..(gi + 1) * LAT];
-                            gi += 1;
-                            s
-                        } else {
-                            let s = &cpu_out[ci * LAT..(ci + 1) * LAT];
-                            ci += 1;
-                            s
-                        };
-                        for (v, &a) in y.iter_mut().zip(src) {
-                            *v += w * a;
-                        }
-                    }
-                    rms(&mut y, &m_ref.norm);
-                    routed_owned = y;
+                    gpu_combine_norm = Some(!gpu_ids.is_empty());
+                    routed_owned = cpu_out;
                     &routed_owned
                 } else {
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
@@ -3626,7 +3498,7 @@ impl<'a> Model<'a> {
                         &self.cfg,
                         self.host.as_deref(),
                         il,
-                        self.lookup.as_mut(),
+                        self.lookup.as_deref(),
                         &mut self.expert_out,
                     );
                     &routed_owned
@@ -4005,6 +3877,90 @@ mod tests {
         Ok(())
     }
 
+    /// Experts that move in and out of VRAM between tokens leave the results alone: every slot holds what the tables
+    /// say after each step, and the logits are as close to a run without any as rounding allows.
+    #[test]
+    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_GPU=1, STRATA_DS_BACKEND=cuda, STRATA_DS_LUT_PROFILE=0 and STRATA_NEMO_GPU_EXPS=8"]
+    fn checkpoint_experts_follow_the_routing() -> Result<()> {
+        let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+        let mut m = Model::for_inference(&g)?;
+        let vram = m.vram.clone().context("no VRAM for experts")?;
+        let check = |m: &Model| vram.lock().unwrap().check(&mat::dev::get().unwrap().lock().unwrap(), &m.layers);
+        let ids = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships \
+            came home. fn main() { let mut map = HashMap::new(); map.insert(1, 2); } Il gatto dorme sul tetto mentre \
+            piove, e nessuno lo sveglia prima che la cena sia pronta in tavola.")?;
+        let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
+        const START: usize = 34;
+        let run = |m: &mut Model, checked: bool| -> Result<Vec<Vec<f32>>> {
+            m.reset();
+            m.prefill(&ids[..START]);
+            if checked { check(m)?; }
+            ids[START..].iter().enumerate().map(|(i, &t)| {
+                let y = m.try_step(t)?;
+                if checked && i % 8 == 7 { check(m)?; }
+                Ok(y)
+            }).collect()
+        };
+        let hot = [run(&mut m, true)?, run(&mut m, true)?];
+        let (count, bytes) = vram.lock().unwrap().usage();
+        eprintln!("{count} experts in {} MiB, {} copies", bytes >> 20, vram.lock().unwrap().swaps);
+        ensure!(count > 100 && vram.lock().unwrap().swaps > count + 100, "too few experts were replaced to test it");
+        // The experts themselves, on the CPU and on the GPU, against the same sum without any rounding of the input.
+        {
+            let dev = mat::dev::get().unwrap().lock().unwrap();
+            let mut pipe = m.pipe.as_ref().unwrap().lock().unwrap();
+            let mut worst = [0f32; 2];
+            for (il, l) in m.layers.iter().enumerate() {
+                let Some(x) = l.ffn.as_ref().and_then(|f| f.moe.as_ref()) else { continue };
+                let held: Vec<_> = x.gpu_exps.lock().unwrap().exps.iter().enumerate().filter_map(|(e, i)| Some((e, (*i)?))).take(10).collect();
+                if held.is_empty() { continue; }
+                let latent: Vec<f32> = (0..LAT).map(|i| ((i * 37 + il * 11) % 101) as f32 / 50. - 1.).collect();
+                let routes: Vec<(usize, f32)> = held.iter().enumerate().map(|(j, h)| (h.0, 0.05 + 0.02 * j as f32)).collect();
+                let exact = |w: Mat, v: &[f32]| -> Vec<f32> {
+                    let mut row = vec![0.; w.cols];
+                    (0..w.rows).map(|i| { w.row_into(i, &mut row); dot(&row, v) }).collect()
+                };
+                let mut want = vec![0f32; LAT];
+                for &(e, w) in &routes {
+                    let mut a = exact(x.up.expert_host(e, m.cfg.n_expert), &latent);
+                    activate(&mut a);
+                    for (o, v) in want.iter_mut().zip(exact(x.down.expert_host(e, m.cfg.n_expert), &a)) { *o += w * v; }
+                }
+                let order: Vec<usize> = (0..routes.len()).collect();
+                let mut out = vec![];
+                let mut cpu = vec![0f32; LAT];
+                for (y, r) in x.cpu_rows(&latent, &routes, &order, &m.cfg, None, None, il, &mut out).chunks_exact(LAT).zip(&routes) {
+                    for (o, v) in cpu.iter_mut().zip(y) { *o += r.1 * v; }
+                }
+                let on: Vec<_> = held.iter().zip(&routes).map(|(h, r)| (h.1, r.1)).collect();
+                let gpu = pipe.decode_experts_of(&dev, il, &latent, &on, m.cfg.n_expert)?;
+                for (w, y) in worst.iter_mut().zip([&cpu, &gpu]) { *w = w.max(err(y, &want)); }
+            }
+            eprintln!("one layer's experts against exact inputs, worst relative RMS: CPU {} GPU {}", worst[0], worst[1]);
+            ensure!(worst[1] > 0. && worst[1] <= 1.25 * worst[0], "experts are less exact in VRAM");
+        }
+        vram.lock().unwrap().empty(&mut mat::dev::get().unwrap().lock().unwrap())?;
+        check(&m)?;
+        assert_eq!(vram.lock().unwrap().usage(), (0, 0));
+        let cold = run(&mut m, false)?;
+        assert_eq!(vram.lock().unwrap().usage(), (0, 0));
+        // How far rounding alone takes the logits: the same tokens read as a prompt.
+        let mut noise = 0f32;
+        for at in START..ids.len() {
+            m.reset();
+            noise = noise.max(err(&m.prefill(&ids[..=at]), &cold[at - START]));
+        }
+        for h in &hot {
+            let e: Vec<f32> = h.iter().zip(&cold).map(|(x, w)| err(x, w)).collect();
+            let same = h.iter().zip(&cold).filter(|(x, w)| ops::argmax(x) == ops::argmax(w)).count();
+            let worst = e.iter().copied().fold(0., f32::max);
+            eprintln!("relative RMS mean {} worst {worst}, prompt against steps {noise}; same first choice {same} of {}", e.iter().sum::<f32>() / e.len() as f32, e.len());
+            ensure!(worst <= 2. * noise, "VRAM experts change the logits by more than rounding");
+        }
+        Ok(())
+    }
+
     #[test]
     fn plan_layer_cards_handles_single_proportional_and_explicit_splits() {
         // Single GPU or CPU-only -> all layers on 0.
@@ -4056,8 +4012,6 @@ mod tests {
         let exp_tbl = std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
             exps: vec![None; 4],
             loaded: 0,
-            cap: 2,
-            card: 1,
         }));
         let m0 = Model {
             cfg: Config {
@@ -4132,6 +4086,7 @@ mod tests {
             layer_card: vec![0, 1],
             host: None,
             lookup: None,
+            vram: None,
             overlap: true,
             pool: None,
             pipe: None,
@@ -4160,7 +4115,6 @@ mod tests {
         // Shared GPU expert residency table points to the same Arc.
         let m1_exp = m1.layers[1].ffn.as_ref().unwrap().moe.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(&exp_tbl, &m1_exp.gpu_exps));
-        assert_eq!(m1_exp.gpu_exps.lock().unwrap().card, 1);
     }
 
     #[test]

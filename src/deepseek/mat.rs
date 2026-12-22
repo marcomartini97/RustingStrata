@@ -1118,6 +1118,35 @@ pub(crate) mod dev {
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             self.upload_to(d, data, ty, rows, cols, scale, false)
         }
+        /// `n` slots on GPU `d`, each for two matrices given as (type, rows, columns, bytes): the ids of each slot's
+        /// tensors, empty until `write_slot`. The slots are one allocation, freed by `drop_slots`.
+        pub(crate) fn add_slots(&mut self, d: usize, n: usize, mats: [(GgmlType, usize, usize, usize); 2]) -> Option<Vec<[u32; 2]>> {
+            let at = mats[0].3.next_multiple_of(CHUNK_ALIGN);
+            let stride = at + mats[1].3.next_multiple_of(CHUNK_ALIGN);
+            let p = &mut self.parts[d];
+            let b = p.be.alloc(n * stride).ok()?;
+            Some((0..n).map(|i| {
+                let mut o = i * stride;
+                mats.map(|(ty, rows, cols, len)| {
+                    let view = Buf::new(b.addr() + o as u64, len, b.clone());
+                    o += at;
+                    (d as u32) << SHIFT | take_ts(&mut p.ts, &mut p.free_ts, GpuTensor::new(ty, rows, cols, view)) as u32
+                })
+            }).collect())
+        }
+        /// Replace the matrix in a slot. The copy follows the work already queued.
+        pub(crate) fn write_slot(&self, id: u32, data: &[u8]) -> anyhow::Result<()> {
+            let t = self.tensor(id);
+            anyhow::ensure!(t.bytes() == data.len(), "expert slot of {} bytes, matrix of {}", t.bytes(), data.len());
+            self.parts[gpu_of(id)].be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0)
+        }
+        /// Free all slots of one `add_slots` call. Nothing queued later may use them.
+        pub(crate) fn drop_slots(&mut self, d: usize, slots: &[[u32; 2]]) -> anyhow::Result<()> {
+            let p = &mut self.parts[d];
+            p.be.sync()?;
+            for &id in slots.as_flattened() { give_ts(&mut p.ts, &mut p.free_ts, (id & ((1 << SHIFT) - 1)) as usize); }
+            p.be.sync_freed()
+        }
         fn upload_tensor(&mut self, d: usize, t: Tensor, reuse: bool) -> Option<u32> {
             self.upload_tensor_with(d, t, reuse, false)
         }

@@ -99,8 +99,6 @@ impl<'a> Drafter<'a> {
                 gpu_exps: std::sync::Arc::new(std::sync::Mutex::new(GpuExpTable {
                     exps: vec![],
                     loaded: 0,
-                    cap: 0,
-                    card,
                 })),
             },
             ffn_norm: v("ffn_norm", D)?,
@@ -278,7 +276,9 @@ impl Model<'_> {
             }
             // Draft states are never committed. History uses target rows only.
             d.attn.truncate(base);
+            self.make_expert_room(ids.len())?;
             if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), true)? {
+                self.place_experts(ids.len())?;
                 let d = self.mtp.as_mut().unwrap();
                 d.proposed += count;
                 let logits = rows(&self.output, &hidden[..D]);

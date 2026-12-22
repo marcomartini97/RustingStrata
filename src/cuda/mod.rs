@@ -1893,7 +1893,11 @@ impl Backend for Gpu {
 
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.check_floor(bytes)?;
-        let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
+        let s = self.stream.alloc_zeros::<u8>(bytes.max(1)).or_else(|e| {
+            // Room that dropped buffers left in the allocator's pool may be in pieces.
+            if e.0 != sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY || self.pool_cached() == 0 || self.trim_freed().is_err() { return Err(e); }
+            self.stream.alloc_zeros::<u8>(bytes.max(1))
+        })?;
         Ok(Buf::new(self.ptr(&s), s.len(), s))
     }
 
@@ -2073,6 +2077,15 @@ impl Backend for Gpu {
         self.side.synchronize()?;
         self.copy.synchronize()?;
         Ok(self.stream.synchronize()?)
+    }
+
+    fn trim_freed(&self) -> anyhow::Result<()> {
+        use cudarc::driver::result::{device, mem_pool};
+        self.sync_freed()?;
+        if !self.ctx.has_async_alloc() { return Ok(()); }
+        self.ctx.bind_to_thread()?;
+        // SAFETY: the ordinal is the one of this context, and only memory no allocation uses is given back.
+        Ok(unsafe { mem_pool::trim_to(device::get_mem_pool(device::get(self.ctx.ordinal() as i32)?)?, 0) }?)
     }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {

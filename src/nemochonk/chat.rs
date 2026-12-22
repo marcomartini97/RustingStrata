@@ -205,7 +205,9 @@ fn encode_prompt_images(
             let (n_img, _) = p.count_tokens(img.width() as usize, img.height() as usize)?;
             let total = ids.len() + n_img + 1 + tail.len();
             ensure!(total < ctx, "{}", crate::serve::too_long(total, ctx));
+            let room = super::vram::image_room();
             let (block, _, _) = crate::vision::encode_image(p, &img)?;
+            drop(room);
             if let Some(c) = cache.as_deref_mut() {
                 if c.len() >= 4 { c.clear(); }
                 c.insert(key, block.clone());
@@ -1122,7 +1124,7 @@ pub fn workers<'a>(
                 }
             }
             if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-            let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features[skip_feats..]) })?;
+            let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features[skip_feats..]).map_err(|e| e.context(crate::serve::StepFailed)) })?;
             let prefill_s = t.elapsed().as_secs_f64();
             {
                 let mut st = stats.lock().unwrap();

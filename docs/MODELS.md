@@ -785,7 +785,7 @@ recurrence or `STRATA_DS_GPU=0` for CPU inference. With resident attention proje
 F16 and Q8 use GPU attention through the 2,048-token dense prefix. The host keeps
 the cache for sparse attention and fallback. On CUDA, the 3-stream hyper-connection
 state stays resident on GPU 0 across eligible layers (`STRATA_NEMO_GPU_PIPE=0` disables it),
-and unused weight budget caches hot MXFP4 experts in VRAM (`STRATA_NEMO_GPU_EXPS=0` disables it)
+and the VRAM that is left holds the most used experts (see below; `STRATA_NEMO_GPU_EXPS=0` disables it)
 while streaming additional heavy prefill experts overlapped with CPU execution
 (`--cpu-frac` / `STRATA_CPU_FRAC` / `STRATA_DS_CPU_SHARE` fixes the CPU share of missed experts,
 tuned by `rustingstrata calibrate`, or `STRATA_NEMO_GPU_STREAM=CAP,MIN` overrides directly).
@@ -810,7 +810,16 @@ For the checkpoint tests, set `STRATA_NEMO_MODEL` to the first shard and run
 and decode with `STRATA_DS_GPU=0`. To check the first recurrent layer on Vulkan, run
 `STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan cargo test --lib checkpoint_first_recurrent_layer -- --ignored --nocapture`.
 
-When the host cache is active, the server saves expert selection counts using
-DeepSeek's routing profile format. It warms frequently selected experts while idle.
+On CUDA the routed experts fill all VRAM that the other weights and the scratch leave free, whatever
+`STRATA_DS_GPU_FRACTION` says. The server counts which experts are used, across all layers, and every 8 decoded tokens
+swaps the least used ones in VRAM for more used ones. Before a prompt chunk or an image that needs the room it gives
+VRAM back, and takes it again afterwards. `STRATA_NEMO_VRAM_RESERVE_MIB` (448) is what stays free, and
+`STRATA_NEMO_GPU_EXPS=N` caps the experts at about N per layer. EXL3 experts (`.basalt` packs) stay on the CPU.
+
+A model larger than RAM uses the same counts for its host cache: the most used experts are in VRAM, the next ones in
+RAM and the rest on disk.
+
+The server saves the counts using DeepSeek's routing profile format, so the next start loads the most used experts at
+once. It warms frequently selected experts in the host cache while idle.
 Set `STRATA_DS_LUT_PROFILE=0` to keep statistics in memory only, or
 `STRATA_DS_LUT=0` to turn off ranking. The profile stores no prompt text or token IDs.
