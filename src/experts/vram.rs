@@ -2,9 +2,9 @@
 //! routing table (`Usage`) that also ranks the RAM tier and is saved between runs. Every few tokens the least used
 //! experts make way for more used ones, and when K/V or scratch needs the room whole blocks of slots are given back.
 //!
-//! An expert is in VRAM or in RAM, not in both: its RAM is freed once it is in a slot, and it is copied back before it
-//! leaves the slot. `Stack::in_ram` reads it from the file again for a CPU path that needs it meanwhile.
-use super::{Id, Ids, Stack, host::HostCache, usage::Usage};
+//! An expert that stays is in VRAM only: its RAM is freed after a reply once it has kept its slot for a while, and it is
+//! copied back before it leaves the slot. One that leaves sooner costs no copy. `Stack::in_ram` reads it from the file again for a CPU path that needs it meanwhile.
+use super::{Id, Ids, Stack, host::HostCache, usage::{Usage, beats}};
 use crate::{deepseek::mat::dev::{self, SlotMat, SlotShape}, quant::GgmlType};
 use anyhow::Result;
 
@@ -12,16 +12,20 @@ use anyhow::Result;
 const BLOCK: (usize, usize) = (16, 48 << 20);
 /// Experts replaced at one re-ranking, every 8 decoded tokens, and after a prompt chunk: how many and how many bytes at
 /// most.
-const SWAPS: (usize, usize) = (32, 96 << 20);
+const SWAPS: (usize, usize) = (64, 96 << 20);
 const PROMPT_SWAPS: (usize, usize) = (192, 576 << 20);
 /// Experts loaded into empty slots at one re-ranking. Nothing leaves for them, and a large card has thousands.
 const FILLS: (usize, usize) = (256, 768 << 20);
 
 /// How many experts of `each` bytes a limit allows.
 fn within(limit: (usize, usize), each: usize) -> usize { limit.0.min(limit.1 / each.max(1)).max(1) }
-/// How much more used than the expert in a slot another one has to be to replace it.
-/// A swap also copies the old expert back to RAM: at 1.2 there were twice as many, for 2% more hits and 3% less speed.
-pub(crate) const MARGIN: f32 = 1.6;
+/// The RAM of an expert in a slot is freed between replies, not during one: freeing it and copying it back cost NemoChonk
+/// Nano a tenth of its speed. It has to have kept its slot for `PROVEN` re-rankings and be in the more used half, or have
+/// kept it for `KEPT`.
+const PROVEN: u32 = 8;
+const KEPT: u32 = 64;
+/// How many of them after one reply.
+const FREED: usize = 128;
 /// VRAM kept free for what a request allocates between two checks: scratch, slot states and the sparse indices, which
 /// grow by about 100 MB in one chunk at 110k tokens.
 const RESERVE: usize = 576 << 20;
@@ -32,6 +36,8 @@ pub(super) const IMAGE_ROOM: usize = 1536 << 20;
 struct Slot {
     ids: Ids,
     owner: Option<Id>,
+    /// The re-ranking that filled it.
+    since: u32,
     /// Address and bytes of the owner's matrices in RAM that were freed.
     freed: [Option<(usize, usize)>; 3],
 }
@@ -75,6 +81,8 @@ pub(crate) struct Vram {
     held: usize,
     /// Free the RAM of the experts in VRAM.
     free_ram: bool,
+    /// Re-rankings so far.
+    round: u32,
     pub(crate) swaps: usize,
 }
 
@@ -144,7 +152,7 @@ impl Vram {
         Some(Self {
             cards: by_card, stacks, n_expert, largest, opened, promised,
             reserve: RESERVE + dev::max_margin(),
-            held: 0, swaps: 0, free_ram,
+            held: 0, swaps: 0, free_ram, round: 0,
         })
     }
 
@@ -220,23 +228,43 @@ impl Vram {
         }
         for (m, id) in mats.iter().zip(slot.ids) { dev.own(m.data, id, m.scale); }
         slot.owner = Some(new);
+        slot.since = self.round;
         let mut t = stack.table.lock().unwrap();
         t.exps[new.1] = Some(slot.ids);
         t.loaded += 1;
-        // With a host cache the file is mapped and read past the page cache.
-        if host.is_none() && self.free_ram {
-            for (f, b) in slot.freed.iter_mut().zip(stack.held(new.1, self.n_expert)) {
-                *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+        Ok(())
+    }
+
+    /// Free the RAM of experts that are likely to stay in VRAM. With a host cache the file is mapped and read past the
+    /// page cache, so there is nothing to free. At the `start` the experts have the counts of earlier runs.
+    pub(super) fn free_proven(&mut self, lut: &Usage, start: bool) {
+        if !self.free_ram { return; }
+        let (round, stacks, n) = (self.round, &self.stacks, self.n_expert);
+        let mut left = if start { usize::MAX } else { FREED };
+        for class in self.cards.iter_mut().flat_map(|c| &mut c.classes) {
+            let mut used: Vec<f32> = class.blocks.iter().flatten().filter_map(|s| s.owner).map(|(il, e)| lut.score(il, e)).collect();
+            if used.is_empty() { continue; }
+            let half = used.len() / 2;
+            let middle = used.select_nth_unstable_by(half, f32::total_cmp).1.max(2.0);
+            for slot in class.blocks.iter_mut().flatten() {
+                let Some((il, e)) = slot.owner.filter(|_| slot.freed[0].is_none()) else { continue };
+                let age = round - slot.since;
+                if left == 0 || !(age >= KEPT || (start || age >= PROVEN) && lut.score(il, e) >= middle) { continue; }
+                for (f, b) in slot.freed.iter_mut().zip(stacks[il].as_ref().unwrap().held(e, n)) {
+                    *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+                }
+                // Nothing to free: do not ask again soon.
+                if slot.freed[0].is_none() { slot.since = round; }
+                left -= 1;
             }
         }
-        Ok(())
     }
 
     /// Allocate a block for class `k`. False when the GPU has no room after all.
     fn grow(&mut self, dev: &mut dev::Dev, ci: usize, k: usize) -> bool {
         let c = &mut self.cards[ci];
         let Some(ids) = dev.add_slots(c.card, c.classes[k].block, &c.classes[k].shape) else { return false };
-        c.classes[k].blocks.push(ids.into_iter().map(|ids| Slot { ids, owner: None, freed: [None; 3] }).collect());
+        c.classes[k].blocks.push(ids.into_iter().map(|ids| Slot { ids, owner: None, since: 0, freed: [None; 3] }).collect());
         true
     }
 
@@ -299,6 +327,7 @@ impl Vram {
     pub(super) fn place(&mut self, dev: &mut dev::Dev, lut: &Usage, host: Option<&HostCache>, swaps: usize, grow: usize) -> Result<()> {
         let (mut left, mut fills) = (swaps, swaps.max(within(FILLS, self.largest)));
         let any = swaps == usize::MAX && host.is_none();
+        self.round += 1;
         for ci in 0..self.cards.len() {
             let card = self.cards[ci].card;
             let mut grown = 0;
@@ -327,7 +356,7 @@ impl Vram {
                 slots.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 let empty = slots.iter().take_while(|x| x.0 < 0.0).count().min(fills);
                 let new = wanted(c, &self.stacks, lut, slots.len().min(left.saturating_add(empty)), any);
-                moves.extend(new.into_iter().zip(slots).take_while(|((n, _), (o, ..))| *o < 0.0 || *n > MARGIN * o)
+                moves.extend(new.into_iter().zip(slots).take_while(|((n, _), (o, ..))| *o < 0.0 || beats(*n, *o))
                     .map(|((n, id), (o, b, s))| (n - o.max(0.0), k, b, s, id)));
             }
             moves.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -347,10 +376,14 @@ impl Vram {
 
 #[cfg(test)]
 impl Vram {
-    /// Free the RAM again that a test read back.
-    pub(crate) fn free_again(&self) {
-        for (p, n) in self.cards.iter().flat_map(|c| &c.classes).flat_map(|c| c.blocks.iter().flatten()).flat_map(|s| s.freed.iter().flatten()) {
-            assert!(crate::weights::give_back(unsafe { std::slice::from_raw_parts(*p as *const u8, *n) }));
+    /// Free the RAM of every expert in a slot, also what a test read back.
+    pub(crate) fn free_again(&mut self) {
+        let (stacks, n) = (&self.stacks, self.n_expert);
+        for s in self.cards.iter_mut().flat_map(|c| &mut c.classes).flat_map(|c| c.blocks.iter_mut().flatten()) {
+            let Some((il, e)) = s.owner else { continue };
+            for (f, b) in s.freed.iter_mut().zip(stacks[il].as_ref().unwrap().held(e, n)) {
+                *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+            }
         }
         crate::weights::moved();
     }

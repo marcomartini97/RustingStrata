@@ -88,9 +88,7 @@ impl<'a> Seq<'a> {
         // SAFETY: `model` lives until `Core` drops it, after `run`.
         let m: &'a model::Model<'a> = unsafe { &*model };
         let run = match flags.runner(m, &o.model) {
-            Ok(Loaded::Gpu(mut g)) => {
-                // A server decodes a reply after a (usually cached) prompt: the cache follows the reply's routing, not the prompt's.
-                g.set_decode_only(o.serving);
+            Ok(Loaded::Gpu(g)) => {
                 Run::Gpu(Mutex::new(Gpu::new(g)))
             }
             Ok(Loaded::Cpu(st, c)) => Run::Cpu(Mutex::new((st, c))),

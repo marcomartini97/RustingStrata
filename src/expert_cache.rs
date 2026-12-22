@@ -1,15 +1,12 @@
 //! Per-expert VRAM cache for routed experts. Experts of equal byte size share a pool of slots; each slot holds one
 //! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
-//! Routing counts decay over time; `adapt` swaps the coldest resident experts for the hottest missed ones.
+//! `adapt` swaps the coldest resident experts for the hottest missed ones, as the shared `Usage` table ranks them.
 
 use crate::backend::{Backend, Buf};
+use crate::experts::usage::{Usage, beats};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use std::path::PathBuf;
-
-/// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
-const KEEP: f32 = 0.95;
-const LONG_KEEP: f32 = 0.999;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
@@ -143,18 +140,8 @@ pub struct ExpertCache {
     layers: Vec<Option<LayerExperts>>,
     n_expert: usize,
     evict: Option<Evicted>,
-    /// Decayed routing counts, [layer * n_expert + expert]: they forget in a few hundred tokens, for `adapt`.
-    counts: Vec<f32>,
-    /// The same counts with a memory of some ten thousand tokens: the saved profile and the initial placement. A
-    /// profile of the last reply alone made the next run's placement fit that reply only, and where the placement
-    /// changes the greedy text (CPU and GPU experts round differently), runs alternated between two placements.
-    long: Vec<f32>,
-    /// Routing of the prompt being prefilled, until `settle` folds it into `counts`. Not part of `long`: a prompt has
-    /// thousands of tokens for a reply's hundreds, and a profile made of prompts placed the prompt's experts while
-    /// decode, the only phase that pays for a miss, routed elsewhere (issue #44).
-    prompt: Vec<f32>,
-    /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
-    steady: f32,
+    /// How much each expert is used, and by the prompt being read. Its history is the saved profile.
+    usage: Usage,
     /// None under `--fixed-experts`: placement ignores and keeps the saved profile and never adapts.
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
@@ -308,10 +295,7 @@ impl ExpertCache {
         }
         let mut long = counts;
         long.resize(n_layers * n, 0.0);
-        // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
-        // adapt every 8 tokens), so the first tokens of a run do not move the placement more than later ones.
-        let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
-        let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+        let usage = Usage::from_history(n, &long, c.n_expert_used);
 
         let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
@@ -347,8 +331,7 @@ impl ExpertCache {
                 }
             });
         }
-        let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, usage, profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped,
             arena_end: None };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -362,7 +345,7 @@ impl ExpertCache {
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| self.usage.score(b / n, b % n).total_cmp(&self.usage.score(a / n, a % n)).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -463,7 +446,7 @@ impl ExpertCache {
             let mut ids: Vec<_> = (0..self.layers.len() * n)
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0))
                 .collect();
-            let hot = |i: usize| if self.profile.is_some() { self.prompt[i] + self.counts[i] } else { 0.0 };
+            let hot = |i: usize| if self.profile.is_some() { self.usage.score(i / n, i % n) } else { 0.0 };
             smallest(&mut ids, slots - old, |&a, &b| hot(b).total_cmp(&hot(a)));
             debug_assert_eq!(ids.len(), slots - old);
             for i in ids {
@@ -580,8 +563,7 @@ impl ExpertCache {
     }
 
     fn coldest_slot(&self, p: usize) -> Option<usize> {
-        let n = self.n_expert;
-        let score = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.counts[il * n + e] + 0.01 * self.long[il * n + e] };
+        let score = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.usage.score(il, e) };
         (0..self.pools[p].owner.len()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
     }
 
@@ -605,7 +587,7 @@ impl ExpertCache {
         let n = self.n_expert;
         let layers = &self.layers;
         let off_card = |il: usize, e: usize| layers[il].as_ref().is_some_and(|l| l.pool == p && l.table[e] < 0);
-        let hot = |il: usize, e: usize| self.counts[il * n + e] + 0.01 * self.long[il * n + e];
+        let hot = |il: usize, e: usize| self.usage.score(il, e);
         let best = |it: &mut dyn Iterator<Item = (usize, usize)>| it.filter(|&(il, e)| off_card(il, e))
             .max_by(|a, b| hot(a.0, a.1).total_cmp(&hot(b.0, b.1)).then(b.cmp(a)));
         let parked = self.evict.as_ref().and_then(|ev| best(&mut ev.at.keys().copied()));
@@ -728,77 +710,42 @@ impl ExpertCache {
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
-        for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
-        }
+        self.usage.observe(il, 1, ids.iter().map(|&e| e as usize));
     }
 
-    /// Routing of a prefill chunk, for `settle`.
-    pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
-        for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
+    /// Routing of a prefill chunk of `nt` tokens, for `settle`.
+    pub fn record_prompt(&mut self, il: usize, nt: usize, ids: &[i32]) {
+        self.usage.observe_prompt(il, nt, ids.iter().map(|&e| e as usize));
     }
 
-    /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
-    /// follows. A long prompt still decides the placement the reply starts with.
-    ///
-    /// `keep_decode` (serve): the prompt blends in gently (25% of steady state) and swaps at most 10% of each pool's
-    /// slots, then `counts` go back to what decode had learned, so a turn's tool output neither flushes the last
-    /// reply's hot set nor erases its counts (#139). Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt,
-    /// 128-token reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
-    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
-        if self.mapped { self.prompt.fill(0.0); return Ok(()); }
-        if self.profile.is_some() {
-            let protect = keep_decode;
-            let kept = keep_decode.then(|| self.counts.clone());
-            self.blend_prompt(protect);
-            let max_swaps = if protect {
-                let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
-                (min_pool / 10).max(1)
-            } else {
-                usize::MAX
-            };
-            self.swap(m, gpu, max_swaps)?;
-            if let Some(k) = kept { self.counts = k; }
+    /// After a prefill the placement follows the prompt for the start of the reply, a tenth of each pool at most: a
+    /// turn's tool output does not flush the last reply's hot set (#139).
+    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if !self.mapped && self.profile.is_some() {
+            let least = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
+            self.swap(m, gpu, (least / 10).max(1))?;
         }
-        self.prompt.fill(0.0);
+        self.usage.forget_prompt();
         Ok(())
-    }
-
-    /// `settle`'s blend: per layer, add the prompt's routing (capped at 25% of steady state when `protect`) to
-    /// `counts` and scale the layer back to steady-state size.
-    fn blend_prompt(&mut self, protect: bool) {
-        let n = self.n_expert;
-        let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
-        for il in 0..self.layers.len() {
-            let r = il * n..(il + 1) * n;
-            let psum: f32 = self.prompt[r.clone()].iter().sum();
-            let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
-            for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
-            let sum = self.counts[r.clone()].iter().sum::<f32>();
-            if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
-        }
     }
 
     pub fn cold_experts(&self, il: usize) -> Vec<usize> {
         let Some(lx) = self.layer(il) else { return Vec::new(); };
-        let base = il * self.n_expert;
-        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        let score = |e: usize| self.usage.score(il, e);
         let mut ids: Vec<_> = (0..self.n_expert).filter(|&e| lx.table[e] < 0).collect();
         ids.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
         ids
     }
 
-    /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
+    /// Top `top_k` hottest non-resident experts of `next_il` (by `Usage`),
     /// returned as `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer
     /// `il` computes on the GPU.
     pub fn cold_ranges_for_next(&self, m: &Model, next_il: usize, top_k: usize) -> Vec<(usize, usize)> {
         let Some(lx) = self.layers.get(next_il).and_then(|l| l.as_ref()) else { return Vec::new() };
         let n = self.n_expert;
-        let base = next_il * n;
         let mut cands: Vec<usize> = (0..n).filter(|&e| lx.table[e] < 0).collect();
         if cands.is_empty() { return Vec::new(); }
-        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        let score = |e: usize| self.usage.score(next_il, e);
         smallest(&mut cands, top_k, |&a, &b| score(b).total_cmp(&score(a)));
         let mut rs = Vec::with_capacity(cands.len() * 3);
         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -814,8 +761,7 @@ impl ExpertCache {
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.mapped { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
-        for c in &mut self.counts { *c *= KEEP; }
-        for c in &mut self.long { *c *= LONG_KEEP; }
+        self.usage.fade();
         self.swap(m, gpu, max_swaps)?;
         self.checkpoint();
         Ok(())
@@ -832,15 +778,15 @@ impl ExpertCache {
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
         for p in 0..self.pools.len() {
-            let mut hot: Vec<usize> = (0..self.counts.len())
+            let mut hot: Vec<usize> = (0..self.layers.len() * n)
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
-            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
+            smallest(&mut hot, max_swaps, |&a, &b| self.usage.score(b / n, b % n).total_cmp(&self.usage.score(a / n, a % n)));
             let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.usage.score(il, e) };
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                if !beats(self.usage.score(h / n, h % n), cnt(slot, self)) { break; }
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
@@ -858,12 +804,12 @@ impl ExpertCache {
     /// (layer, expert) of the experts outside VRAM that the saved profile routed to, the most used first: what the
     /// host expert cache reads while idle (`Model::host_cache`).
     pub fn host_warm_order(&self) -> Vec<(usize, usize)> {
-        let n = self.n_expert;
+        let (n, long) = (self.n_expert, self.usage.history());
         let mut order = (0..self.layers.len()).filter(|&il| self.layers[il].is_some())
             .flat_map(|il| (0..n).map(move |e| (il, e)))
-            .filter(|&(il, e)| !self.resident(il, e) && self.long.get(il * n + e).is_some_and(|&c| c > 0.0))
+            .filter(|&(il, e)| !self.resident(il, e) && long.get(il * n + e).is_some_and(|&c| c > 0.0))
             .collect::<Vec<_>>();
-        order.sort_by(|&(a, x), &(b, y)| self.long[b * n + y].total_cmp(&self.long[a * n + x]).then((a, x).cmp(&(b, y))));
+        order.sort_by(|&(a, x), &(b, y)| long[b * n + y].total_cmp(&long[a * n + x]).then((a, x).cmp(&(b, y))));
         order
     }
 
@@ -877,7 +823,7 @@ impl ExpertCache {
         let existing: Vec<f32> = std::fs::read(profile).unwrap_or_default().chunks_exact(4)
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
-        let all = profile_update(&existing, self.n_expert, &self.long, &moe);
+        let all = profile_update(&existing, self.n_expert, &self.usage.history(), &moe);
         // Through a new file: a run stopped mid-write leaves the old profile, not a torn one.
         let tmp = profile.with_extension("tmp");
         std::fs::write(&tmp, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -1166,7 +1112,7 @@ pub(crate) mod tests {
         }
         let nl = m.cfg.n_layer;
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
-            counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
+            usage: Usage::from_history(n, &vec![0.0; nl * n], 1), profile: None,
             recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: false, arena_end: Some(at) }
     }
 
@@ -1233,8 +1179,8 @@ pub(crate) mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
             host: None,
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: false, arena_end: None };
+        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, usage: Usage::from_history(n, &vec![0.0; layers * n], 1),
+            profile, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: false, arena_end: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1267,8 +1213,8 @@ pub(crate) mod tests {
             host: Some(*h),
         })).collect();
         let mut c = ExpertCache {
-            pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: true, evict: None, arena_end: None,
+            pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, usage: Usage::from_history(4, &[0.0; 8], 1),
+            profile: None, recorded: false, saved: std::time::Instant::now(), swaps: 0, mapped: true, evict: None, arena_end: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1283,7 +1229,7 @@ pub(crate) mod tests {
         assert_eq!(c.active_set_bytes(0, 2), 2 * 3 * 128);
         assert_eq!(c.token_bytes(2), 2 * 2 * 3 * 128);
         // No expert is ever cold, so nothing is prefetched or swapped.
-        c.record_prompt(0, &[1, 1]);
+        c.record_prompt(0, 2, &[1, 1]);
         assert_eq!(c.cold_experts(0), Vec::<usize>::new(), "every expert is already read in place");
     }
 
@@ -1348,18 +1294,5 @@ pub(crate) mod tests {
         assert!((retry_frac(0.5, Some(5 << 30), 1 << 30, total) - 0.49).abs() < 1e-9);
         // No figure from the backend: the 2% step.
         assert!((retry_frac(0.5, None, 1 << 30, total) - 0.49).abs() < 1e-9);
-    }
-
-    #[test]
-    fn prefill_protect_blends_gently_and_preserves_hot_decode_counts() {
-        let mut c = fake(1, 4, 2, None);
-        // Hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
-        c.counts = vec![40.0, 40.0, 0.0, 0.0];
-        c.steady = 80.0;
-        c.record_prompt(0, &[2, 2, 2, 2, 3, 3, 3, 3]);
-        // Protected, the prompt adds at most 0.25 * steady; the layer is scaled back to steady, the decode set stays hotter.
-        c.blend_prompt(true);
-        let s: f32 = c.counts.iter().sum();
-        assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
 }

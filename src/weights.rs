@@ -1153,7 +1153,7 @@ mod mover {
     static STATE: Mutex<State> = Mutex::new(State { jobs: VecDeque::new(), busy: false });
     static WORK: Condvar = Condvar::new();
     static IDLE: Condvar = Condvar::new();
-    /// Copies waiting at most: more would hold the RAM they are to save.
+    /// Copies waiting at most: more would hold the RAM they are to save. Pages to free may queue without end.
     const WAITING: usize = 64;
 
     fn state() -> std::sync::MutexGuard<'static, State> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -1162,7 +1162,7 @@ mod mover {
         static START: Once = Once::new();
         START.call_once(|| { std::thread::Builder::new().name("weights-mover".into()).spawn(run).expect("weights thread"); });
         let mut st = state();
-        while st.jobs.len() >= WAITING { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
+        while matches!(job, Job::Fill(..)) && st.jobs.len() >= WAITING { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
         st.jobs.push_back(job);
         drop(st);
         WORK.notify_one();

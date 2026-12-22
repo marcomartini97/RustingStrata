@@ -130,6 +130,7 @@ impl Cache {
             let (mut v, mut d, mut u) = (lock(v), lock(d), lock(&self.usage));
             d.expert_cache = Arc::downgrade(self);
             if let Err(e) = v.place(&mut d, &u, self.host.as_deref(), usize::MAX, usize::MAX) { crate::say!("{}: experts in VRAM: {e:#}", self.name); }
+            if self.host.is_none() { v.free_proven(&u, true); }
             let (count, bytes) = v.usage();
             u.set_vram(bytes);
             crate::say!("{}: {} MiB of VRAM for routed experts, {count} of the most used loaded in {:.1} s", self.name, bytes >> 20, t.elapsed().as_secs_f64());
@@ -202,6 +203,11 @@ impl Cache {
     /// Whether the expert belongs in RAM.
     pub(crate) fn hot(&self, il: usize, e: usize) -> bool { lock(&self.usage).hot(il, e) }
     pub(crate) fn stack(&self, il: usize) -> Option<&Stack<'static>> { self.stacks[il].as_ref() }
+    /// After a reply: free the RAM of experts that stay in VRAM, and save the routing statistics for the next start.
+    pub(crate) fn rest(&self) {
+        if let (Some(v), None) = (&self.vram, &self.host) { lock(v).free_proven(&lock(&self.usage), false); }
+        self.save();
+    }
     /// Save the routing statistics for the next start.
     pub(crate) fn save(&self) { lock(&self.usage).save(); }
     /// Hold this while the GPU works with the slots.

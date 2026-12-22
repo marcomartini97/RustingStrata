@@ -163,7 +163,7 @@ pub trait Model: Send + Sized {
     /// Returns the logits of those it read, none if it reads none: `toks` tells what a sequence still holds then.
     fn read_batch(_slots: &mut [&mut Self], _wants: &[Want]) -> Result<Vec<Vec<f32>>> { Ok(vec![]) }
     /// A reply of `n` tokens ended, `by_model` with its end token: the moment to keep its state and save statistics.
-    fn finished(&mut self, _n: usize, _by_model: bool) { if let Some(c) = crate::experts::served() { c.save(); } }
+    fn finished(&mut self, _n: usize, _by_model: bool) { if let Some(c) = crate::experts::served() { c.rest(); } }
     /// The request's effort, for models that take it outside the prompt.
     fn set_effort(&mut self, _effort: Option<&str>, _think: bool) {}
     /// Layers with experts, experts a layer and experts in slabs that the expert cache does not count, for `bench`.

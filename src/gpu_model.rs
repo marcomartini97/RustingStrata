@@ -873,9 +873,6 @@ pub struct GpuModel<'a> {
     pub adapt_every: usize,
     /// Experts one `adapt` may swap per pool.
     pub adapt_swaps: usize,
-    /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
-    /// turn starts with the last reply's hot set.
-    pub keep_decode_set: bool,
     pub hits: usize,
     pub misses: usize,
     /// Forwards this part ran (decode tokens): the base of the per-token stats `Runner::finish` prints.
@@ -2036,13 +2033,13 @@ impl<'a> GpuModel<'a> {
                 mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1));
         }
         let mtp = mtp_head;
-        let adapt_every = 8;
-        let adapt_swaps = 64;
-        let keep_decode_set = false;
+        // 64 swaps every 8 tokens hit 2% more, but spend as much on the copies as the hits return.
+        let adapt_every = 16;
+        let adapt_swaps = 16;
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: false, rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, fixed_cpu_frac: m.w.g.moe.cpu_frac.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)), cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -2689,7 +2686,6 @@ impl<'a> GpuModel<'a> {
         });
         let every = self.adapt_every;
         let swaps = self.adapt_swaps;
-        let reset = self.keep_decode_set;
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             q.rows.clear();
@@ -2698,7 +2694,6 @@ impl<'a> GpuModel<'a> {
                 q.row_tokens += nt;
                 q.adapt_every = every;
                 q.adapt_swaps = swaps;
-                q.keep_decode_set = reset;
                 q.after_experts(nt, q.row_tokens)?;
             }
             p = q.next.as_deref_mut();
@@ -5708,17 +5703,6 @@ impl<'a> GpuModel<'a> {
         self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional()
     }
 
-    /// Serve policy: keep the reply's hot experts and routing counts across prompts (see `keep_decode_set`). `serve` turns it on;
-    /// a split model's other parts follow through `next`.
-    pub fn set_decode_only(&mut self, on: bool) {
-        self.keep_decode_set = on;
-        // Fewer, larger swaps than a benchmark run: the reply's hot set is learned in a few steps, while 64 swaps
-        // every 8 tokens spend more on uploads and page-cache churn than the extra hits return.
-        self.adapt_every = 16;
-        self.adapt_swaps = 16;
-        if let Some(n) = self.next.as_mut() { n.set_decode_only(on); }
-    }
-
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
@@ -5832,7 +5816,6 @@ impl<'a> GpuModel<'a> {
         if let Some(n) = self.next.as_mut() {
             n.adapt_every = self.adapt_every;
             n.adapt_swaps = self.adapt_swaps;
-            n.keep_decode_set = self.keep_decode_set;
             n.after_forward(nt)?;
         }
         Ok(())

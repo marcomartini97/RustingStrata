@@ -255,7 +255,7 @@ impl Pool {
                 None if swaps < SWAPS => {
                     let Some((s, (vip, ve))) = self.slots[g].owner.iter().enumerate().filter_map(|(s, o)| o.map(|o| (s, o)))
                         .min_by(|a, b| score(&self.usage, a.1).total_cmp(&score(&self.usage, b.1))) else { continue };
-                    if score(&self.usage, (ip, e)) <= crate::experts::vram::MARGIN * score(&self.usage, (vip, ve)) { continue; }
+                    if !crate::experts::usage::beats(score(&self.usage, (ip, e)), score(&self.usage, (vip, ve))) { continue; }
                     let vl = self.layers[vip].as_mut().unwrap();
                     vl.table[ve] = -1;
                     d.unpin(vl.host.gate_up.expert_host(ve, ne).data);

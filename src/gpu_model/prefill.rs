@@ -537,12 +537,12 @@ impl GpuModel<'_> {
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
     pub(super) fn adapt_experts(&mut self) -> anyhow::Result<()> {
-        let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
+        let adapt = self.adapt_every > 0;
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -1281,7 +1281,7 @@ impl GpuModel<'_> {
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
-                    cache.record_prompt(il, &ids);
+                    cache.record_prompt(il, t, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
                     for &e in &ids { off[e as usize + 1] += 1; }
