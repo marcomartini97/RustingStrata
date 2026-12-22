@@ -250,6 +250,9 @@ impl Scratch {
     }
 }
 
+/// Reads the n-gram rows of a stretch ahead while it lives (`GpuModel::stretch_open`).
+pub struct Ahead(#[allow(dead_code)] Option<crate::weights::Prefetch>);
+
 impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
@@ -282,56 +285,76 @@ impl GpuModel<'_> {
         Ok(r)
     }
 
-    /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
-    /// make another slot current, and the prompt's slot is made current again after it).
+    /// `prefill`, calling `between` between two chunks (another slot may decode there; the prompt's slot is made current
+    /// again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
-        if self.pf_missing() {
-            if let Some((min, _)) = self.pf_chunk_bounds() {
-                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+        let ahead = match self.stretch_open(tokens)? { Some(a) => a, None => return self.stretch_steps(tokens) };
+        let chunk = self.stretch_chunk();
+        if self.pipe_ok(0, tokens.len().div_ceil(chunk)) {
+            self.prefill_pipelined(tokens, chunk)?;
+        } else {
+            for (i, ch) in tokens.chunks(chunk).enumerate() {
+                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                self.stretch_read(ch)?;
             }
         }
-        let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
-        if tokens.len() < self.short { return short(self); }
+        drop(ahead);
+        self.stretch_close()
+    }
+
+    /// The tokens of a stretch one at a time, where the batched prefill does not pay or fit.
+    pub fn stretch_steps(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let r = self.step_all(tokens);
+        crate::term::prefilled(tokens.len());
+        r
+    }
+
+    /// Tokens `stretch_read` takes at once. (With a layer split, `prefill_with` on the whole stretch is faster: it
+    /// overlaps the chunks on the cards.)
+    pub fn stretch_chunk(&self) -> usize {
+        match self.pf_chunk_min() { 0 => self.pf.as_ref().map_or(1, |p| p.chunk), c => c }
+    }
+
+    /// Prepare to read `tokens`, the next stretch of a prompt, in chunks: buffers and K/V for all of it. Hold what it
+    /// returns until the last chunk. `None`: read them with `stretch_steps`.
+    pub fn stretch_open(&mut self, tokens: &[u32]) -> anyhow::Result<Option<Ahead>> {
+        let min = |s: &mut Self| if s.pf_missing() && let Some((min, _)) = s.pf_chunk_bounds() && let Err(e) = s.pf_set(min) {
+            crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step");
+        };
+        min(self);
+        if self.pf.is_none() || tokens.len() < self.short { return Ok(None); }
         if let Err(e) = self.pf_grow(tokens.len()) {
             let now = self.pf.as_ref().map_or(0, |p| p.chunk);
             crate::say!("prefill buffer: {e:#}; the prompt takes {now} tokens a pass");
         }
-        if self.pf_missing() {
-            if let Some((min, _)) = self.pf_chunk_bounds() {
-                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
-            }
-            if self.pf_missing() { return short(self); }
-        }
-        let chunk = match self.pf_chunk_min() { 0 => chunk, c => c };
+        min(self);
+        if self.pf_missing() { return Ok(None); }
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
-        // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
+        // The whole stretch's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
-        let every = 0;
-        let nchunks = tokens.len().div_ceil(chunk);
-        // The n-gram (PLE) table is not preloaded, so each prompt reads its rows from the drive. Queue the whole
-        // prompt's rows on a `Prefetch` thread, `PLE_AHEAD_BATCH` tokens a batch in order, so they arrive while the chunks run
-        // instead of one page fault per row at the start of each chunk.
-        let ple_pre = (self.ple_ring.is_some()).then(|| {
+        // The n-gram (PLE) table is not preloaded, so each prompt reads its rows from the drive. Queue all of them on a
+        // `Prefetch` thread, `PLE_AHEAD_BATCH` tokens a batch in order, so they arrive while the chunks run instead of one
+        // page fault per row at the start of each chunk.
+        Ok(Some(Ahead(self.ple_ring.is_some().then(|| {
             let pre = crate::weights::Prefetch::start();
             for rs in self.m.ple_page_batches(self.ple_prev, tokens) {
                 if rs.is_empty() { break; }
                 pre.send(rs);
             }
             pre
-        });
-        if self.pipe_ok(every, nchunks) {
-            self.prefill_pipelined(tokens, chunk)?;
-        } else {
-            for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-                self.kv_room(ch.len())?;
-                self.prefill_chunk(ch, None, None)?;
-                crate::term::prefilled(ch.len());
-                if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
-            }
-        }
-        drop(ple_pre);
+        }))))
+    }
+
+    /// The next chunk of a stretch, at most `stretch_chunk` tokens.
+    pub fn stretch_read(&mut self, chunk: &[u32]) -> anyhow::Result<()> {
+        self.kv_room(chunk.len())?;
+        self.prefill_chunk(chunk, None, None)?;
+        crate::term::prefilled(chunk.len());
+        Ok(())
+    }
+
+    /// The logits after the last chunk of a stretch, before anything else runs.
+    pub fn stretch_close(&mut self) -> anyhow::Result<Vec<f32>> {
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
         let s = self.tail();
