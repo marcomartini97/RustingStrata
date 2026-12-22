@@ -37,8 +37,7 @@ fn transpose(src: &[f32], dst: &mut [f32], to_gpu: bool) {
 }
 
 fn is_quant_gemv_ty(ty: crate::quant::GgmlType) -> bool {
-    use crate::quant::GgmlType;
-    !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7)
+    !ty.float_x() && !matches!(ty, crate::quant::GgmlType::F16 | crate::quant::GgmlType::EXL3)
 }
 
 fn delta_scratch(n: usize) -> [usize; 6] {
@@ -46,6 +45,12 @@ fn delta_scratch(n: usize) -> [usize; 6] {
 }
 
 impl Resident {
+    // One projection window swaps these buffers exactly once, including
+    // the convolution history. No additional recurrent checkpoint is needed.
+    pub(super) fn undo_window(&mut self) {
+        std::mem::swap(&mut self.current, &mut self.next);
+    }
+
     fn new(part: usize, be: &dyn Backend, d: &Delta) -> Result<Self> {
         let current = be.alloc(4 * (STATE + HISTORY))?;
         let next = be.alloc(current.len())?;
@@ -516,6 +521,15 @@ pub(super) struct Prefix {
 }
 
 impl Attention<'_> {
+    pub(super) fn truncate(&mut self, tokens: usize) {
+        self.index.truncate(tokens * K);
+        self.keys.truncate(tokens);
+        self.values.truncate(tokens);
+        if let Some(p) = &mut self.prefix {
+            p.len = p.len.min(tokens);
+        }
+    }
+
     pub(super) fn staged(&self, n: usize, top: usize) -> bool {
         self.index.len() / K + n > top
             || matches!(self.keys, kv::Cache::Turbo(_))
@@ -1043,6 +1057,20 @@ impl GpuPipe {
             head: head_off,
             parts,
         })
+    }
+
+    pub(super) fn moe_verify_bufs(
+        &mut self,
+        dev: &dev::Dev,
+        card: usize,
+        work_floats: usize,
+    ) -> Result<(&Buf, &Buf)> {
+        let pp = self.parts[card].as_mut().unwrap();
+        let be = &*dev.parts[card].be;
+        if work_floats > 0 && pp.exp_work.len() < 4 * work_floats {
+            pp.exp_work = be.alloc(4 * work_floats.next_multiple_of(1024))?;
+        }
+        Ok((&pp.io, &pp.exp_work))
     }
 
     pub(super) fn card_of(&self, il: usize) -> usize {
@@ -1603,7 +1631,11 @@ impl GpuPipe {
         let be = &*dev.parts[card].be;
         let hc = self.layers[il];
         let fhc = hc.ffn.unwrap();
-        be.put(routed_latent, &pp.io, 0)?;
+        if !routed_latent.is_empty() {
+            be.put(routed_latent, &pp.io, 0)?;
+        } else {
+            debug_assert_eq!(gpu_combine_norm, Some(false));
+        }
         if let Some(has_gpu_y) = gpu_combine_norm {
             let norm_addr = pp.hc_addr(hc.moe_norm.unwrap());
             let res = if has_gpu_y { pp.exp_work.addr() } else { 0 };

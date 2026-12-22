@@ -117,7 +117,7 @@ struct Engine {
     #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
     /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; sampling keeps its distribution, greedy output can differ at a near tie)
-    /// [default: calibrated, else 0].
+    /// [default: 0 for NemoChonk, otherwise calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
     mtp: Option<usize>,
     /// Standalone MTP draft head GGUF (e.g. ~/models-local/mtp-Q8_0.gguf).
@@ -779,6 +779,14 @@ impl Engine {
             arena: self.arena.enabled(), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
+            nemo_drafts: if self.parallel > 1 { 0 } else { self.mtp.unwrap_or(0).min(3) },
+            exl3_dense: match std::env::var("STRATA_EXL3_DENSE").as_deref() {
+                Ok("native") => true,
+                Ok("q8_0") => false,
+                Ok(v) => anyhow::bail!("STRATA_EXL3_DENSE={v}: expected native or q8_0"),
+                // Without `--backend`, the first of CUDA and Vulkan that loads.
+                Err(_) => self.gpu && self.backend.as_deref().map_or_else(rusting_strata::cuda::present, |b| b == "cuda"),
+            },
         })?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
@@ -1393,6 +1401,15 @@ impl Engine {
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        if arch == rusting_strata::nemochonk::ARCH && g.tensors.contains_key("mtp.eh_proj") {
+            if self.parallel > 1 || self.mtp.is_some_and(|n| n > 3) {
+                say!("NemoChonk: using {} drafts (up to 3, single slot only)", g.moe.nemo_drafts);
+            }
+            if self.aux_model_path().is_some() || self.spec_type != "none" {
+                say!("NemoChonk uses only the inline MTP head, ignoring external drafts and --spec-type");
+            }
+            return;
+        }
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
             rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
@@ -4554,7 +4571,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: ($chunk)(&m),
         kv: &engine.kv,
-        mtp: $mtp,
+        mtp: if nemo && backend == "cuda" && g.tensors.contains_key("mtp.eh_proj") { g.moe.nemo_drafts } else { $mtp },
         tg,
         reps,
     };
@@ -4563,7 +4580,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     };
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::Model, chunk = rusting_strata::nemochonk::Model::chunk_size);
+bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::Model, |m: &mut rusting_strata::nemochonk::Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let count = decode_greedy_big(&mut |t| m.step(t), logits, eos, tg);
+    if let Some((_, proposed, accepted)) = m.draft_stats() {
+        say!("MTP drafts accepted {accepted}/{proposed}");
+    }
+    count
+}, 0, rusting_strata::nemochonk::Model::chunk_size);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;

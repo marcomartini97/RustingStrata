@@ -9,6 +9,74 @@ Benchmark and calibration results for `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL
 - GPU: NVIDIA GeForce RTX 2080 SUPER 8 GiB VRAM (`sm_75`, Turing `m16n8k8`, weight budget 6,067 MiB)
 - Settings: `--threads 16 --pin --kv q8` (chunk 1,024 on CUDA, 512 on Vulkan)
 
+## EXL3 Basalt and speculative decoding
+
+For `~/LLM/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt`, run
+
+```sh
+NEMO_MODEL=basalt ./run-nemochonk.sh
+```
+
+NemoChonk uses ordinary decoding by default. To enable the inline Mistral 5 MTP head, pass `--mtp 1`, `--mtp 2` or `--mtp 3`. This requires a single CUDA slot and target layers that fit the GPU pipeline. `--mtp 0` explicitly disables drafting.
+
+On CUDA, MTP uses a 2-bit draft head shortlist with 64-row rescore against the full head (EXL3, or Q8_0 with `STRATA_EXL3_DENSE=q8_0`) by default, while EXL3 expert verification runs on the CPU by default. Opt in to GPU EXL3 verification with `STRATA_NEMO_MTP_GPU_EXPERTS=hybrid` (or `=1`) for CPU+GPU hybrid splitting, or `=all` for all-GPU verification. On this RTX 2080 SUPER (PCIe 3.0 x16) paired with the 16-core AVX-512 Ryzen 9 7945HX, streaming EXL3 experts through the pageable staging ring (~7 GB/s effective) is slower than CPU EXL3 decode (~14 GB/s from DDR5) at depths 1–2 and only breaks even in hybrid mode at depth 3.
+
+The target sampler selects every token. A mismatch discards the remaining drafts and replays the committed prefix of that window. This can cost more than ordinary decoding, especially when consecutive drafts rarely match. Compare `timings.predicted_per_second`, `timings.draft_n` and `timings.draft_n_accepted` on the same request. The launcher skips the initial 512-token warm-up for EXL3 packs unless you set `STRATA_WARMUP=1`.
+
+### Native EXL3 products
+
+CUDA multiplies by the 257 dense EXL3 projections, the output head among them, straight from the trellis
+(`src/cuda/exl3.cu`). Before, they were converted to Q8_0 at load. The weights take 2,727 MiB of VRAM instead of 4,414.
+A Q8_0 product is still quicker for one token, so `STRATA_EXL3_DENSE=q8_0` brings the conversion back for when the
+VRAM is not needed. The routed experts run on the CPU either way, now with int16 AVX-512 kernels and, in prompt chunks,
+one expert at a time from up projection to down projection.
+
+`bench` with the launcher's settings (Turbo4 KV, 16 pinned threads, CPU fraction 0.62, chunk 2,048, 70% weight budget,
+200,000-token context), prose prompt. Rows with several numbers are separate runs of two repetitions.
+
+| Build | Prompt | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Before (Q8_0 projections, f32 experts) | 256 | 28.0 | 37.2 |
+| Native projections, f32 experts | 256 | 28.1 / 28.2 | 35.5 / 35.4 |
+| Native projections, int16 experts | 256 | 352.8 / 354.1 | 46.9 / 47.0 |
+| Native projections, int16 experts | 2,048 | 381.8 / 382.2 | 45.7 / 46.0 |
+| The same with each expert fused | 2,048 | 666.6 / 664.1 | 45.6 / 45.5 |
+
+Projections compared with int16 experts, before the fusion, prompt of 1,024:
+
+| Projections | `--mtp` | Decode (tok/s) |
+|---|---:|---:|
+| Q8_0 | 0 | 50.2 / 50.2 |
+| Native | 0 | 46.6 / 46.5 |
+| Q8_0 | 2 | 61.1 |
+| Native | 2 | 57.9 |
+
+Teacher-forced over 701 tokens of English documentation (`score`), the top token is the text's own 438 times before,
+439 with native and 438 with Q8_0 projections. The new builds agree with the old one on 688 of the 701 top tokens.
+
+The bench prompt repeats, so MTP drafts are accepted far more often there (82 of 86) than in a chat. The chat
+comparison below predates these kernels.
+
+### Short chat comparison
+
+Two clean, non-overlapping requests per setting, temperature 0, prompt “What is two plus two?”, 21 input tokens and 52 generated tokens. All 18 replies matched `--mtp 0` identically in both `content` and `reasoning_content`. The server used CUDA, Turbo4 KV, 16 pinned threads, CPU fraction 0.62, chunk size 2,048, 70% GPU weight budget and a 200,000-token context. All MTP runs used the 2-bit draft head shortlist with 64-row Q8 rescore.
+
+| Drafts | Verification (`STRATA_NEMO_MTP_GPU_EXPERTS`) | Accepted per request | Decode run 1 (tok/s) | Decode run 2 (tok/s) |
+|---:|---|---:|---:|---:|
+| 0 | — | — | 37.02 | 37.01 |
+| 1 | CPU (default, `0`) | 17/26 | 30.56 | 30.30 |
+| 2 | CPU (default, `0`) | 19/40 | 24.29 | 24.15 |
+| 3 | CPU (default, `0`) | 19/54 | 20.12 | 20.02 |
+| 1 | Hybrid (`hybrid` / `1`) | 17/26 | 25.91 | 25.84 |
+| 2 | Hybrid (`hybrid` / `1`) | 19/40 | 22.65 | 22.74 |
+| 3 | Hybrid (`hybrid` / `1`) | 20/54 | 20.33 | 20.38 |
+| 1 | All-GPU (`all`) | 17/26 | 14.52 | 14.53 |
+| 3 | All-GPU (`all`) | 20/54 | 11.27 | 11.27 |
+
+For comparison, prior runs without the 2-bit draft head (with background CUDA compilation tests) reached 35.18/35.35 tok/s (`--mtp 0`), 29.24/29.18 tok/s (`--mtp 1`), 23.13/22.97 tok/s (`--mtp 2`) and 19.27/19.23 tok/s (`--mtp 3`). With the 2-bit draft head, `STRATA_NEMO_PROF=1` showed why hybrid still trails CPU-only at shallow depths: on `n=2` windows, hybrid took 48–56 ms (`cpu=35–40 ms`, `gpu=15–19 ms`, `prep=9–13 ms`) versus 42–43 ms CPU-only (`moe_wall=36 ms`, `prep=4 ms`), as the ring-buffer `htod` copies contend with the 16 pinned Rayon workers. On `n=4` windows, hybrid (`71–86 ms`) broke even with CPU-only (`81 ms`) and cut all-GPU (`133–163 ms`) roughly in half.
+
+For this workload, ordinary decoding (`NEMO_MODEL=basalt ./run-nemochonk.sh`, `--mtp 0` default) gave the highest throughput.
+
 ## Pre-pull baseline (branch `qwen4-2080s-256k`, before pulling `origin/main`)
 
 ### `bench` throughput (default repeating prose prompt)

@@ -17,9 +17,9 @@ mod host_share;
 pub(crate) mod kv_pages;
 mod nvrtc;
 
-pub(crate) const QTYPES: [GgmlType; 31] = {
+pub(crate) const QTYPES: [GgmlType; 32] = {
     use GgmlType::*;
-    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
+    [F32, BF16, F8E4M3, MXFP8, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
 pub(crate) const KERNELS: [&str; 115] = [
     "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next", "nemo_attn_turbo4_tc", "tq_wht_128",
@@ -192,6 +192,8 @@ pub struct Gpu {
     qsa_half: bool,
     /// Dense Qwen4 projections use a fixed workspace on the main stream only.
     dense_tc: std::sync::OnceLock<Option<dense_turing::Dense>>,
+    /// Products of dense EXL3 matrices, compiled on the first upload of one (the error, if they do not load).
+    exl3: std::sync::OnceLock<Result<exl3::Exl3, String>>,
     /// sm_61 (Pascal): the CUDA-core path of the GTX 16 cards, and 48 KB of shared memory a block.
     pascal: bool,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
@@ -879,7 +881,7 @@ fn cached_or_publish(dir: &Path, path: &Path, bytes: Vec<u8>) -> Vec<u8> {
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version + options)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache
 /// entry is no longer reusable and the run reports the missing library instead of silently reusing a cubin.
-fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
+pub(crate) fn ptx(src: &str, arch: &str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     let nvrtc = nvrtc::version();
     // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
     if let Some(nv) = nvrtc {
@@ -1000,6 +1002,10 @@ fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
 
 mod dense_turing;
+mod exl3;
+
+/// Whether CUDA loads and has a device. No context is created.
+pub fn present() -> bool { !device_uuids().is_empty() }
 
 /// The UUID of every CUDA device in CUDA's order, the order `Gpu::new` counts in: `None` for a device the driver
 /// gives none for, empty when CUDA does not load. No context is created. NVIDIA's Vulkan driver reports the same 16
@@ -1145,7 +1151,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1803,6 +1809,7 @@ impl DeviceTimer for CudaTimer {
 }
 
 impl Backend for Gpu {
+    fn cuda_gpu(&self) -> Option<&Gpu> { Some(self) }
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
@@ -1843,6 +1850,7 @@ impl Backend for Gpu {
             qsa_tc: self.qsa_tc,
             qsa_half: self.qsa_half,
             dense_tc: Default::default(),
+            exl3: Default::default(),
             pascal: self.pascal,
             max_smem: self.max_smem,
             am,
@@ -1884,6 +1892,19 @@ impl Backend for Gpu {
         self.check_floor(bytes)?;
         let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
         Ok(Buf::new(self.ptr(&s), s.len(), s))
+    }
+
+    fn upload(&self, t: &crate::weights::Tensor) -> anyhow::Result<GpuTensor> {
+        if t.ty != GgmlType::EXL3 { return self.upload_plain(t); }
+        let s = crate::gguf::exl3_slice(t.data).context("EXL3 matrix without a slice descriptor")?;
+        anyhow::ensure!(s.trellis_off == 0 && t.data.len() == s.svh_off + 2 * t.rows && t.rows % 128 == 0 && t.cols % 128 == 0,
+            "EXL3 matrix {}x{} is not a whole dense one", t.rows, t.cols);
+        exl3::Exl3::get(self)?;
+        let b = self.alloc(t.data.len())?;
+        self.htod(t.data, &b, 0)?;
+        let mut w = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
+        w.exl3 = Some(s);
+        Ok(w)
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, Relaxed) }
@@ -2264,6 +2285,10 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if w.ty == GgmlType::EXL3 {
+            anyhow::ensure!(act & 3 == 0, "EXL3 product with activation {act}");
+            return exl3::Exl3::get(self)?.mul(self, w, n, x, x_stride, y, y_stride);
+        }
         if let Some(Some(dense)) = self.dense_tc.get()
             && dense.supports(self, w, n, x, x_stride, y_stride, act) {
             return dense.run(self, w, n, x, x_stride, y, y_stride, act);
@@ -2280,6 +2305,7 @@ impl Backend for Gpu {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+        if w.ty == GgmlType::EXL3 { return exl3::Exl3::get(self)?.mul(self, w, 1, x, w.cols, y, w.rows); }
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
@@ -2291,6 +2317,7 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        if w.ty == GgmlType::EXL3 { return exl3::Exl3::get(self)?.mul(self, w, nt, x, x_stride, y, y_stride); }
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
@@ -2306,7 +2333,7 @@ impl Backend for Gpu {
 
     // One launch for both matrices.
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        if a.ty != b.ty || a.cols != b.cols {
+        if a.ty != b.ty || a.cols != b.cols || a.ty == GgmlType::EXL3 {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
@@ -2354,6 +2381,7 @@ impl Backend for Gpu {
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
+        if w.ty == GgmlType::EXL3 { return exl3::Exl3::get(self)?.mul_ids(self, w, x, x_stride, ids, n_rows, y, nt); }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
@@ -3926,9 +3954,9 @@ mod tests {
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
         // Include the fixed kernels plus the architecture-specific generated names.
-        assert_eq!(sm80.len(), super::KERNELS.len() + 515);
+        assert_eq!(sm80.len(), super::KERNELS.len() + 527);
         assert_eq!(sm80.iter().collect::<std::collections::HashSet<_>>().len(), sm80.len());
-        assert_eq!(sm70.len(), super::KERNELS.len() + 440);
+        assert_eq!(sm70.len(), super::KERNELS.len() + 452);
         for name in ["nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next"] { assert!(sm70.iter().any(|n| n == name)); }
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
@@ -3944,7 +3972,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), super::KERNELS.len() + 490);
+        assert_eq!(tu11x.len(), super::KERNELS.len() + 502);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

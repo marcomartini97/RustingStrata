@@ -69,14 +69,18 @@ pub struct GpuTensor {
     pub cols: usize,
     pub ptr: u64,
     pub scale: f32,
+    /// Where an EXL3 matrix keeps its trellis and vectors, and at which rate.
+    pub(crate) exl3: Option<crate::exl3::Exl3Slice>,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, exl3: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
-    pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
+    pub fn bytes(&self) -> usize {
+        self.exl3.map_or_else(|| self.ty.row_bytes(self.cols as u64) * self.rows, |s| s.trellis_len + 2 * (self.rows + self.cols))
+    }
 }
 
 /// Values copied to and from device memory as raw bytes.
@@ -253,6 +257,8 @@ impl HostSignal {
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
 pub trait Backend: Send {
+    /// Optional access for separately compiled CUDA model extensions.
+    fn cuda_gpu(&self) -> Option<&crate::cuda::Gpu> { None }
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
     /// Check before allocating a persistent index cache or transferring any rows.
@@ -409,7 +415,9 @@ pub trait Backend: Send {
     /// shared-memory limit have nothing to check.
     fn preflight(&self, _types: &[GgmlType], _verbose: bool) -> anyhow::Result<()> { Ok(()) }
 
-    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
+    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> { self.upload_plain(t) }
+    /// `upload` of every type whose rows stand alone, which is all but EXL3.
+    fn upload_plain(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
         let gt = match upload_type(t.ty) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
                 let f = f16_to_f32(t.data, t.rows * t.cols);
@@ -419,6 +427,7 @@ pub trait Backend: Send {
                 self.htod(unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), 4 * f.len()) }, &b, 0)?;
                 GpuTensor::new(GgmlType::F32, t.rows, t.cols, b)
             }
+            GgmlType::EXL3 => anyhow::bail!("{}: no kernels for EXL3 matrices", self.name()),
             ty => {
                 let b = self.alloc(t.data.len())?;
                 self.htod(t.data, &b, 0)?;

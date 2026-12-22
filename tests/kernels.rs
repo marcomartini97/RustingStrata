@@ -3595,3 +3595,58 @@ fn mxfp4_scale_exponents_match_cpu() {
         }
     }
 }
+
+/// CUDA's MXFP8 decode gives the CPU's bits for every E4M3 code (-0, the subnormals and the NaN codes included) under
+/// every E8M0 scale but its NaN (255), at every byte alignment.
+#[test]
+fn mxfp8_codes_and_scales_match_cpu() {
+    let Some((_, gpu)) = common::backends().into_iter().find(|b| b.0 == "cuda") else { eprintln!("SKIP: no CUDA GPU"); return };
+    let gpu = &*gpu;
+    // A row is the 256 codes in 8 blocks under one scale, shifted from row to row.
+    let rows = 255;
+    let mut data = Vec::with_capacity(rows * 264);
+    for e in 0..rows { for b in 0..8 { data.push(e as u8); data.extend((0..32).map(|i| (32 * b + i + 37 * e) as u8)); } }
+    let wb = gpu.alloc(data.len()).unwrap();
+    gpu.htod(&data, &wb, 0).unwrap();
+    let wt = GpuTensor::new(GgmlType::MXFP8, rows, 256, wb);
+    let out = gpu.zeros::<f32>(rows * 256).unwrap();
+    gpu.dequant(&wt, rows, out.addr()).unwrap();
+    let got: Vec<f32> = down(gpu, &out);
+    let mut want = vec![0f32; rows * 256];
+    rusting_strata::quant::dequant_row(GgmlType::MXFP8, &data, &mut want);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert!(g.to_bits() == w.to_bits(), "scale {} code {:#04x}: GPU {g:e} ({:#x}), CPU {w:e} ({:#x})",
+            i / 256, data[i / 256 * 264 + (i % 256) / 32 * 33 + 1 + i % 32], g.to_bits(), w.to_bits());
+    }
+}
+
+/// MXFP8 against BF16 of the same values on the first CUDA GPU, at NemoChonk's dense shapes: us a GEMV and TFLOP/s of a
+/// 1024-row GEMM. Run with --ignored --nocapture.
+#[test]
+#[ignore]
+fn mxfp8_speed() {
+    let Some((_, gpu)) = common::backends().into_iter().find(|b| b.0 == "cuda") else { eprintln!("SKIP: no CUDA GPU"); return };
+    let gpu = &*gpu;
+    let time = |n: usize, f: &dyn Fn()| {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < 300 { f(); gpu.sync().unwrap(); }
+        let t0 = std::time::Instant::now();
+        for _ in 0..n { f(); }
+        gpu.sync().unwrap();
+        t0.elapsed().as_secs_f64() / n as f64
+    };
+    for (rows, cols) in [(4096, 3072), (3072, 4096), (4608, 3072), (3072, 6144), (12288, 3072)] {
+        for ty in [GgmlType::BF16, GgmlType::MXFP8] {
+            let data = random_tensor(ty, rows, cols, 7);
+            let wb = gpu.alloc(data.len()).unwrap();
+            gpu.htod(&data, &wb, 0).unwrap();
+            let wt = GpuTensor::new(ty, rows, cols, wb);
+            let m = 1024;
+            let (x, y) = (up(gpu, &xs(m * cols)), gpu.zeros::<f32>(m * rows).unwrap());
+            let s = time(200, &|| gpu.gemv(&wt, x.addr(), y.addr()).unwrap());
+            let g = time(5, &|| gpu.gemm_dense(&wt, m, x.addr(), cols, y.addr(), rows, 0).unwrap());
+            eprintln!("{:6} {rows:6} x {cols:5}: gemv {:7.1} us {:6.1} GB/s | gemm x {m}: {:7.2} ms {:5.2} TFLOP/s", ty.name(), s * 1e6,
+                data.len() as f64 / s / 1e9, g * 1e3, 2.0 * (m * rows * cols) as f64 / g / 1e12);
+        }
+    }
+}

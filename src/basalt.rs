@@ -369,6 +369,15 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
 
     // 1. Register tensors listed in `meta["tensors"]`.
     let mut exl3_dense_count = 0usize;
+    // The adapter cuts these out of one matrix by rows, which a Hadamard band does not allow.
+    let sliced = ["gdp_in", "gdp_ab", "attn_qkv", "idx_kw"];
+    let native_exl3 = |name: &str, dims: &[u64]| {
+        moe.exl3_dense
+            && meta.get("general.architecture").and_then(Value::as_str) == Some("mistral5")
+            && (name == "output" || name.starts_with("blk."))
+            && !sliced.iter().any(|s| name.ends_with(s))
+            && dims.len() == 2
+    };
     if let Some(tmap) = meta_json.get("tensors").and_then(|v| v.as_object()) {
         for (name, val) in tmap {
             if vision_only && !name.starts_with("v.") {
@@ -427,6 +436,16 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
                         nvfp4_scale_off: None,
                     });
                 }
+            } else if crate::exl3::k2_from_type_id(raw_ty).is_some() && native_exl3(name, &dims) {
+                tensors.insert(name.clone(), TensorInfo {
+                    name: name.clone(),
+                    dims,
+                    ty: GGML_TYPE_EXL3,
+                    offset: if head_only { 0 } else { sec.offset + rel_off },
+                    file: if head_only { 0 } else { sec.part as usize },
+                    expert_stride: byte_len as usize,
+                    nvfp4_scale_off: None,
+                });
             } else if let Some(k2) = crate::exl3::k2_from_type_id(raw_ty) {
                 if head_only {
                     tensors.insert(name.clone(), TensorInfo {
@@ -498,6 +517,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
     };
 
     let mut exl3_tables: Vec<(String, Vec<crate::exl3::Exl3ExpertSlot>)> = Vec::new();
+    let mut exl3_groups: BTreeMap<String, [u32; 2]> = BTreeMap::new();
     let is_mistral5 = meta.get("general.architecture").and_then(Value::as_str) == Some("mistral5");
     if is_mistral5 {
         adapt_mistral5_to_nemochonk(
@@ -508,6 +528,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
             base_file_count,
             expert_layout.as_ref().map(|(s, l)| (**s, l)),
             &mut exl3_tables,
+            &mut exl3_groups,
             head_only,
             vision_only,
             path,
@@ -546,6 +567,7 @@ fn open_basalt_inner(path: &Path, moe: MoeOptions, head_only: bool, vision_only:
 
     let mut g = Gguf::from_foreign(moe, meta, tensors, backings, hf_tokenizer_json, embedded_mmproj, embedded_drafter);
     g.register_exl3_experts(exl3_tables);
+    if !head_only { g.register_exl3_dense(&exl3_groups)?; }
     if !head_only && !vision_only {
         g.finish_open_preloads(path);
     }
@@ -820,6 +842,7 @@ fn register_exl3_expert_layer(
                     trellis_len: up_tr,
                     suh_off: suh_u,
                     svh_off: svh_u,
+                    groups: [1, 1],
                 },
             });
             // `down`'s layer base is shifted by `first_up_tr` so its `(base_ptr, len)` is disjoint from `up`'s!
@@ -833,6 +856,7 @@ fn register_exl3_expert_layer(
                     trellis_len: dn_tr,
                     suh_off: suh_d - up_tr,
                     svh_off: svh_d - up_tr,
+                    groups: [1, 1],
                 },
             });
         } else {
@@ -865,6 +889,7 @@ fn register_exl3_expert_layer(
                     trellis_len: g_tr,
                     suh_off: suh_g,
                     svh_off: svh_g,
+                    groups: [1, 1],
                 },
             });
             let u_base = (cum_off + g_tr) - first_gate_tr;
@@ -877,6 +902,7 @@ fn register_exl3_expert_layer(
                     trellis_len: up_tr,
                     suh_off: suh_u - g_tr,
                     svh_off: svh_u - g_tr,
+                    groups: [1, 1],
                 },
             });
             let d_base = (cum_off + g_tr + up_tr) - first_up_tr;
@@ -889,6 +915,7 @@ fn register_exl3_expert_layer(
                     trellis_len: dn_tr,
                     suh_off: suh_d - g_tr - up_tr,
                     svh_off: svh_d - g_tr - up_tr,
+                    groups: [1, 1],
                 },
             });
         }
@@ -1157,6 +1184,7 @@ fn adapt_mistral5_to_nemochonk(
     base_file_count: usize,
     expert_layout: Option<(&SectionEntry, &ExpertsLayout)>,
     exl3_tables: &mut Vec<(String, Vec<crate::exl3::Exl3ExpertSlot>)>,
+    exl3_groups: &mut BTreeMap<String, [u32; 2]>,
     head_only: bool,
     vision_only: bool,
     path: &Path,
@@ -1373,6 +1401,67 @@ fn adapt_mistral5_to_nemochonk(
     let gdp_out = gdp_h * gdp_v;
     let q_rows = n_head * head_dim;
 
+    let mut register_experts = |out: &mut BTreeMap<String, TensorInfo>, k: usize, mi: usize| -> anyhow::Result<()> {
+        // Zero-copy strided (MXFP4) or mixed-width EXL3 2-role [up | down] routed experts for this MoE layer.
+        if let Some((exp_sec, lay)) = expert_layout
+            && let Some(l) = lay.layers.iter().find(|l| l.layer == mi)
+        {
+            if l.is_exl3() {
+                register_exl3_expert_layer(l, exp_sec, k, latent, ff_exp, n_expert, true, head_only, out, exl3_tables)?;
+            } else {
+                let up_ty = GgmlType::from_u32(l.up_type)?;
+                let up_bytes = up_ty.row_bytes(latent as u64) * ff_exp;
+                let base_off = if head_only { 0 } else { exp_sec.offset + l.offset };
+                let file = if head_only { 0 } else { exp_sec.part as usize };
+                out.insert(format!("blk.{k}.ffn_up_exps.weight"), TensorInfo {
+                    name: format!("blk.{k}.ffn_up_exps.weight"),
+                    dims: vec![latent as u64, ff_exp as u64, n_expert as u64],
+                    ty: l.up_type,
+                    offset: base_off,
+                    file,
+                    expert_stride: l.blob_bytes,
+                    nvfp4_scale_off: None,
+                });
+                out.insert(format!("blk.{k}.ffn_down_exps.weight"), TensorInfo {
+                    name: format!("blk.{k}.ffn_down_exps.weight"),
+                    dims: vec![ff_exp as u64, latent as u64, n_expert as u64],
+                    ty: l.d_type,
+                    offset: if head_only { 0 } else { base_off + up_bytes as u64 },
+                    file,
+                    expert_stride: l.blob_bytes,
+                    nvfp4_scale_off: None,
+                });
+            }
+        }
+        Ok(())
+    };
+
+    // Mistral 5 stores its drafter inline. Its routed experts follow the
+    // target's expert groups, but it is not another target mixer.
+    if orig.contains_key("mtp.eh_proj") {
+        for (name, t) in &orig {
+            if name.starts_with("mtp.") {
+                out.insert(name.clone(), t.clone());
+            }
+        }
+        let qkv = orig.get("mtp.attn_qkv").context("missing mtp.attn_qkv")?;
+        let kw = orig.get("mtp.idx_kw").context("missing mtp.idx_kw")?;
+        ensure!(qkv.dims == [n_embd as u64, (q_rows + 2 * head_dim) as u64]
+            && kw.dims.first() == Some(&(n_embd as u64))
+            && kw.dims.get(1).is_some_and(|&n| n >= (idx_dim + idx_heads) as u64),
+            "invalid MTP attention dimensions");
+        for (name, src, start, count) in [
+            ("mtp.q", qkv, 0, q_rows),
+            ("mtp.k", qkv, q_rows, head_dim),
+            ("mtp.v", qkv, q_rows + head_dim, head_dim),
+            ("mtp.ik", kw, 0, idx_dim),
+            ("mtp.proj", kw, idx_dim, idx_heads),
+        ] {
+            out.insert(name.into(), slice_rows(src, start, count, name.into())?);
+        }
+        register_experts(&mut out, blocks.len(), moe_counter)?;
+    }
+
     for (k, b) in blocks.iter().enumerate() {
         let sub = b.sub;
         rename(&mut out, &format!("blk.{sub}.attn_norm"), format!("blk.{k}.attn_norm.weight"))?;
@@ -1390,7 +1479,15 @@ fn adapt_mistral5_to_nemochonk(
                 let mut gt = g_t.clone();
                 gt.name = format!("blk.{k}.attn_gate.weight");
                 out.insert(gt.name.clone(), gt);
-                if head_only {
+                if k_t.ty == GGML_TYPE_EXL3 && v_t.ty == GGML_TYPE_EXL3 {
+                    // The rows stay as stored: `Exl3Slice::groups` puts the products in (3, H, K / V) order.
+                    for (t, dst) in [(k_t, "attn_k"), (v_t, "attn_v")] {
+                        let mut t = t.clone();
+                        t.name = format!("blk.{k}.{dst}.weight");
+                        exl3_groups.insert(t.name.clone(), [gdp_h as u32, gdp_n as u32]);
+                        out.insert(t.name.clone(), t);
+                    }
+                } else if head_only {
                     let mut kt = k_t.clone();
                     kt.name = format!("blk.{k}.attn_k.weight");
                     out.insert(kt.name.clone(), kt);
@@ -1575,37 +1672,8 @@ fn adapt_mistral5_to_nemochonk(
             rename(&mut out, &format!("blk.{sub}.shexp_up"), format!("blk.{k}.ffn_up_shexp.weight"))?;
             rename(&mut out, &format!("blk.{sub}.shexp_down"), format!("blk.{k}.ffn_down_shexp.weight"))?;
 
-            // Zero-copy strided (MXFP4) or mixed-width EXL3 2-role [up | down] routed experts for this MoE layer.
-            if let Some((exp_sec, lay)) = expert_layout
-                && let Some(l) = lay.layers.iter().find(|l| l.layer == mi)
-            {
-                if l.is_exl3() {
-                    register_exl3_expert_layer(l, exp_sec, k, latent, ff_exp, n_expert, true, head_only, &mut out, exl3_tables)?;
-                } else {
-                    let up_ty = GgmlType::from_u32(l.up_type)?;
-                    let up_bytes = up_ty.row_bytes(latent as u64) * ff_exp;
-                    let base_off = if head_only { 0 } else { exp_sec.offset + l.offset };
-                    let file = if head_only { 0 } else { exp_sec.part as usize };
-                    out.insert(format!("blk.{k}.ffn_up_exps.weight"), TensorInfo {
-                        name: format!("blk.{k}.ffn_up_exps.weight"),
-                        dims: vec![latent as u64, ff_exp as u64, n_expert as u64],
-                        ty: l.up_type,
-                        offset: base_off,
-                        file,
-                        expert_stride: l.blob_bytes,
-                        nvfp4_scale_off: None,
-                    });
-                    out.insert(format!("blk.{k}.ffn_down_exps.weight"), TensorInfo {
-                        name: format!("blk.{k}.ffn_down_exps.weight"),
-                        dims: vec![ff_exp as u64, latent as u64, n_expert as u64],
-                        ty: l.d_type,
-                        offset: if head_only { 0 } else { base_off + up_bytes as u64 },
-                        file,
-                        expert_stride: l.blob_bytes,
-                        nvfp4_scale_off: None,
-                    });
-                }
-            }
+            register_experts(&mut out, k, mi)?;
+
         }
     }
 
@@ -2460,6 +2528,14 @@ mod tests {
             lay_text.push('\n');
         }
 
+        // A uniform-width MTP group follows the mixed-width target.
+        let slot = ref_up_blobs[0].1.len() + ref_dn_blobs[0].1.len();
+        lay_text.push_str(&format!("1 164 164 {} {slot} 164\n", exp_sec.len()));
+        for _ in 0..n_expert { exp_sec.extend_from_within(..slot); }
+        gs.add_raw("mtp.eh_proj", "MXFP8", 46, vec![2*h, h], &vec![0; 2*h*h/128*132]);
+        gs.add_bf16("mtp.attn_qkv", vec![h, 4*h], &vec![1.; 4*h*h]);
+        gs.add_bf16("mtp.idx_kw", vec![h, 16], &vec![1.; 16*h]);
+
         let meta = serde_json::json!({
             "format": "basalt",
             "version": 2,
@@ -2522,6 +2598,13 @@ mod tests {
         assert_eq!(g.tensors.get("blk.1.ffn_up_exps.weight").unwrap().ty, GGML_TYPE_EXL3);
         assert_eq!(g.tensors.get("blk.1.ffn_down_exps.weight").unwrap().ty, GGML_TYPE_EXL3);
 
+        assert_eq!(g.tensors["mtp.eh_proj"].ty, GGML_TYPE_MXFP8);
+        assert_eq!(g.tensors["mtp.q"].dims, [128, 256]);
+        assert_eq!(g.tensors["mtp.proj"].dims, [128, 2]);
+        assert_eq!(g.tensors["mtp.v"].offset - g.tensors["mtp.k"].offset, 128 * 128 * 2);
+        let draft = crate::deepseek::mat::Mat::load_host(&g, "blk.2.ffn_up_exps.weight").unwrap();
+        assert_eq!(crate::gguf::exl3_slice(draft.expert_host(2, n_expert).data).unwrap().k2, 4);
+
         let ue = crate::deepseek::mat::Mat::load_host(&g, "blk.1.ffn_up_exps.weight").unwrap();
         let de = crate::deepseek::mat::Mat::load_host(&g, "blk.1.ffn_down_exps.weight").unwrap();
         let x: Vec<f32> = (0..latent).map(|i| ((i as f32) * 0.23).sin()).collect();
@@ -2545,8 +2628,10 @@ mod tests {
             let yd_ref: Vec<f32> = (0..latent).map(|r| (0..ff_exp).map(|c| wd[r * ff_exp + c] * yu_ref[c]).sum()).collect();
             let err_u = yu.iter().zip(&yu_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             let err_d = yd.iter().zip(&yd_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(err_u < 1e-4, "expert {e} up max_err={err_u}");
-            assert!(err_d < 1e-4, "expert {e} down max_err={err_d}");
+            // The CPU kernels leave out the codebook's rounding to fp16.
+            let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(err_u < 1e-3 * peak(&yu_ref), "expert {e} up max_err={err_u}");
+            assert!(err_d < 1e-3 * peak(&yd_ref), "expert {e} down max_err={err_d}");
             batch_up.push(mu);
             batch_in.push(x.as_slice());
         }
@@ -2558,6 +2643,30 @@ mod tests {
             let err = batched[e * ff_exp..(e + 1) * ff_exp].iter().zip(&single).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(err < 1e-5, "batched EXL3 expert {e} err={err}");
         }
+
+        // The dense projections kept as stored: the same products up to Q8_0's rounding, k and v in the adapted row order.
+        let n = Gguf::open_with_moe_options(&path, crate::gguf::MoeOptions { exl3_dense: true, ..Default::default() }).unwrap();
+        let mut native = 0;
+        for (name, t) in g.tensors.iter().filter(|(_, t)| t.ty == GGML_TYPE_Q8_0) {
+            let nt = &n.tensors[name];
+            assert_eq!(nt.dims, t.dims, "{name}");
+            if nt.ty != GGML_TYPE_EXL3 { continue; }
+            native += 1;
+            let (a, b) = (crate::deepseek::mat::Mat::load_host(&g, name).unwrap(), crate::deepseek::mat::Mat::load_host(&n, name).unwrap());
+            let x: Vec<f32> = (0..a.cols).map(|i| (i as f32 * 0.37).cos()).collect();
+            let (mut ya, mut yb) = (vec![0f32; a.rows], vec![0f32; a.rows]);
+            a.matvec(&x, &mut ya);
+            b.matvec(&x, &mut yb);
+            let err = ya.iter().zip(&yb).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / yb.iter().map(|b| b * b).sum::<f32>();
+            assert!(err.sqrt() < 0.02, "{name}: native product differs by {}", err.sqrt());
+            let rows = crate::deepseek::mat::matvec_rows(&b, &[&x, &x]);
+            assert!(rows.iter().zip(yb.iter().chain(&yb)).all(|(a, b)| (a - b).abs() < 1e-4), "{name}: batch");
+        }
+        for name in ["output", "blk.0.attn_q", "blk.0.attn_k", "blk.0.attn_v", "blk.0.attn_gate", "blk.0.attn_output", "blk.1.attn_q"] {
+            assert_eq!(n.tensors[&format!("{name}.weight")].ty, GGML_TYPE_EXL3, "{name}");
+        }
+        assert!(native >= 7);
+        drop(n);
 
         // 2. Verify embedded Pixtral vision opens fast via ClipModel::open (vision_only path) with all mapped tensors!
         assert_eq!(crate::vision::embedded(&path), Some(path.clone()));

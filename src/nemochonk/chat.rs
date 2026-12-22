@@ -55,22 +55,24 @@ fn dump(j: &Json) -> String {
 /// `[/TOOL_RESULTS]` directly. An assistant message last is a start of the reply the model continues (llama.cpp's
 /// continuation: its thinking block, empty or not, then its text, no `</s>`; with reasoning and no text the thinking
 /// block stays open, so the model goes on reasoning). Content given as parts is joined without a separator, as the
-/// template loops over them. An effort the template does not know, a system message after the first and images are
-/// refused, as the template raises on them.
+/// template loops over them. A system message after the first is written where it stands, as Mistral's instruct
+/// tokenizer does and Basalt with it (the GGUF's template refuses one); those before the first other message all precede
+/// the tools and settings. An effort the template does not know is refused, as the template raises on it.
 // ponytail: the template's role-alternation check is not enforced.
 pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     ensure!(EFFORTS.contains(&effort), "reasoning_effort should be one of low, high, max, got {effort:?}");
     let text = msg_text;
     let think = |m: &Msg| m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
     let mut s = String::from("<s>");
-    let sys = msgs.first().filter(|m| m.role == "system");
-    if let Some(m) = sys {
+    let system = |m: &Msg| -> Result<String> {
         ensure!(m.images.is_empty(), "images are not supported in system messages for nemochonk");
-        s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m));
-    }
+        Ok(format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m)))
+    };
+    let lead = msgs.iter().take_while(|m| m.role == "system").count();
+    for m in &msgs[..lead] { s += &system(m)?; }
     if !tools.is_empty() { s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", dump(&Json::Arr(tools.to_vec()))); }
     s += &settings(effort);
-    let rest = &msgs[sys.is_some() as usize..];
+    let rest = &msgs[lead..];
     for (i, m) in rest.iter().enumerate() {
         match m.role.as_str() {
             "user" => s += &format!("[INST]{}[/INST]", msg_media_text(m, true)),
@@ -89,7 +91,8 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
                 s += EOS_TEXT;
             }
             "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", msg_media_text(m, false)),
-            role => bail!("expected user, assistant, tool or initial system messages, got {role:?}"),
+            "system" => s += &system(m)?,
+            role => bail!("expected user, assistant, tool or system messages, got {role:?}"),
         }
     }
     Ok(s)
@@ -106,6 +109,16 @@ pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<
         (known(name) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
     }).collect();
     calls.filter(|c| !c.is_empty())
+}
+
+/// `parse_calls` of a finished reply. `capped`: the token limit ended it, so a last call that is not whole is dropped
+/// from `bodies` instead of voiding the finished calls before it or going out as text (as Basalt's Mistral 5 parser).
+/// The bool says so: such a reply finishes with "length", as the main engine's does.
+fn reply_calls(bodies: &mut Vec<String>, tools: &[Json], parallel: bool, capped: bool) -> (Option<Vec<(String, String)>>, bool) {
+    let whole = |b: &String| b.split_once(ARGS).is_some_and(|(_, a)| serde_json::from_str::<serde_json::Value>(a.trim()).is_ok_and(|v| v.is_object()));
+    let cut = capped && bodies.last().is_some_and(|b| !whole(b));
+    if cut { bodies.pop(); }
+    (parse_calls(bodies, tools, parallel), cut)
 }
 
 /// A message's text as the template sees it: its text parts joined without a separator, else its content.
@@ -1074,6 +1087,7 @@ pub fn workers<'a>(
             let mut alive = std::time::Instant::now();
             let tools = q.tool_calls && !q.tools.is_empty();
             let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
+            let before = m.draft_stats().unwrap_or(("MTP", 0, 0));
             let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(&*stats), |p, s| match p {
                 Part::Think => {
                     reasoning += s;
@@ -1096,11 +1110,11 @@ pub fn workers<'a>(
                     slot.n_ctx_processed = m.toks.len();
                 }
             }
-            let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+            let (calls, cut) = if tools { reply_calls(&mut bodies, &q.tools, q.parallel_tool_calls, !stopped && !hold.stopped) } else { (None, false) };
             let mut tail = String::new();
             if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
             tail += hold.rest();
-            let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+            let done = if calls.is_some() && !cut { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
             let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
                 calls.iter().enumerate().map(|(k, (f, a))| {
                     let mut c = json!({"id": format!("call_{seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
@@ -1108,7 +1122,7 @@ pub fn workers<'a>(
                     c
                 }).collect()
             };
-            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: m.draft_stats().map(|(kind, p, a)| (kind, p - before.1, a - before.2)) };
             let timings = d.timings(t);
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
             if q.stream {
@@ -1306,13 +1320,13 @@ pub fn workers<'a>(
                     anyhow::bail!("{e}");
                 }
 
-                let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+                let (calls, cut) = if tools { reply_calls(&mut bodies, &q.tools, q.parallel_tool_calls, !stopped && !hold.stopped) } else { (None, false) };
                 let mut tail = String::new();
                 if calls.is_none() && !bodies.is_empty() {
                     tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>());
                 }
                 tail += hold.rest();
-                let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+                let done = if calls.is_some() && !cut { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
                 let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
                     calls.iter().enumerate().map(|(k, (f, a))| {
                         let mut c = json!({"id": format!("call_{seq_num}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
@@ -1369,7 +1383,8 @@ mod tests {
         for e in ["medium", "none", "xhigh", ""] {
             assert!(render(&[m("user", "hi")], &[], e).is_err(), "{e:?}");
         }
-        assert!(render(&[m("user", "a"), m("system", "b")], &[], "low").is_err());
+        // Here the template raises too; `render` follows Mistral's instruct tokenizer (see its doc).
+        assert!(r(&[m("user", "a"), m("system", "b")], "low").ends_with("[INST]a[/INST][SYSTEM_PROMPT]b[/SYSTEM_PROMPT]"));
         let mut img = m("user", "a");
         img.images.push("x".into());
         assert_eq!(render(&[img], &[], "low").unwrap(),
@@ -1496,6 +1511,9 @@ mod tests {
         assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK]r[/THINK]a") && !continues_thinking(&m));
         let m = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"a"}]"#);
         assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK][/THINK]a"));
+        // system messages after the first: the leading ones before the settings, a later one where it stands
+        let m = msgs(r#"[{"role":"system","content":"A"},{"role":"system","content":"B"},{"role":"user","content":"q"},{"role":"system","content":"C"}]"#);
+        assert_eq!(render(&m, &[], "high").unwrap(), r#"<s>[SYSTEM_PROMPT]A[/SYSTEM_PROMPT][SYSTEM_PROMPT]B[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]q[/INST][SYSTEM_PROMPT]C[/SYSTEM_PROMPT]"#);
         // the calls of a Msg built in code
         let mut a = Msg::new("assistant", "");
         a.calls = vec![crate::chat::Call { name: "f".into(), args: serde_json::from_str("{}").unwrap() }];
@@ -1541,6 +1559,17 @@ mod tests {
         assert_eq!(parse_calls(&b(&["[ARGS]{}"]), &tools, true), None);
         assert_eq!(parse_calls(&b(&["get_weather{}"]), &tools, true), None);
         assert_eq!(parse_calls(&[], &tools, true), None);
+        // The token limit inside a call drops that call alone; the same text at a stop is the model's own and stays.
+        let whole = r#"g[ARGS]{"x": 1}"#;
+        for cut in ["", "get_wea", "get_weather[ARGS]", r#"get_weather[ARGS]{"city": "Ber"#] {
+            let mut one = b(&[cut]);
+            assert_eq!((reply_calls(&mut one, &tools, true, true), one.len()), ((None, true), 0), "{cut:?}");
+            let mut two = b(&[whole, cut]);
+            assert_eq!(reply_calls(&mut two, &tools, true, true), (Some(vec![("g".into(), r#"{"x": 1}"#.into())]), true), "{cut:?}");
+            let mut stop = b(&[whole, cut]);
+            assert_eq!((reply_calls(&mut stop, &tools, true, false), stop.len()), ((None, false), 2), "{cut:?}");
+        }
+        assert!(matches!(reply_calls(&mut b(&[whole]), &tools, true, true), (Some(_), false)), "a call that is whole at the limit stays");
     }
 
     /// `decode`'s forcing without a model: the "model" prefers `script[i]` at step i (logit 10, the rest 0).

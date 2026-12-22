@@ -5,6 +5,8 @@ pub mod forward {
     pub use super::{IMAGE, Model as NemoModel, N_EMBD};
 }
 mod kv;
+mod mtp;
+mod mtp_cuda;
 use crate::{
     deepseek::forward::HostLookup,
     deepseek::mat::{self, Mat},
@@ -113,6 +115,7 @@ struct Layer<'a> {
     ffn: Option<Ffn<'a>>,
 }
 pub struct Model<'a> {
+    mtp: Option<mtp::Drafter<'a>>,
     pub cfg: Config,
     pub toks: Vec<u32>,
     emb: Mat<'a>,
@@ -535,7 +538,13 @@ impl<'a> Model<'a> {
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or_else(|| env_cpu_frac("STRATA_CPU_FRAC"))
             .or_else(|| env_cpu_frac("STRATA_DS_CPU_SHARE"));
+        let mtp = if g.moe.nemo_drafts > 0 && pipe.is_some() && g.tensors.contains_key("mtp.eh_proj") {
+            let d = mtp::Drafter::load(g, &cfg, last_card, &output, &layers)?;
+            crate::say!("NemoChonk: inline MTP enabled (up to {} drafts)", g.moe.nemo_drafts);
+            Some(d)
+        } else { None };
         Ok(Self {
+            mtp,
             pool,
             pipe,
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1507,6 +1516,62 @@ impl<'a> Moe<'a> {
         }
     }
 
+    /// `grouped` for EXL3 experts: a job is an expert with some of its tokens, so that the activations between its
+    /// matrices stay in one core's cache. Short batches have too few jobs for that and split every matrix instead.
+    fn grouped_exl3(
+        &self,
+        latent: &[f32],
+        routes: &[(usize, f32)],
+        order: &[usize],
+        cfg: &Config,
+        cached: bool,
+        out_buf: &mut Vec<f32>,
+    ) -> bool {
+        use crate::exl3::{ExpertScratch, expert};
+        // More tokens a job decode a tile less often; 48 rows of FF floats are what an L2 of 1 MB holds.
+        const TOKENS: usize = 48;
+        if cached || latent.len() < 16 * LAT || std::env::var("STRATA_NEMO_GROUPED").as_deref() == Ok("0") {
+            return false;
+        }
+        let need = order.len() * LAT;
+        if out_buf.len() < need {
+            out_buf.resize(need, 0.);
+        }
+        let mut rest = &mut out_buf[..need];
+        let mut jobs = Vec::new();
+        for run in order.chunk_by(|&a, &b| routes[a].0 == routes[b].0) {
+            let len = run.len().div_ceil(run.len().div_ceil(TOKENS)).next_multiple_of(12).min(TOKENS);
+            for ids in run.chunks(len) {
+                let (dst, tail) = rest.split_at_mut(ids.len() * LAT);
+                rest = tail;
+                jobs.push((ids, dst));
+            }
+        }
+        jobs.sort_unstable_by_key(|(ids, _)| std::cmp::Reverse(ids.len()));
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<ExpertScratch> = std::cell::RefCell::default();
+        }
+        let next = std::sync::Mutex::new(jobs.into_iter());
+        rayon::broadcast(|_| {
+            SCRATCH.with_borrow_mut(|scratch| {
+                loop {
+                    let Some((ids, dst)) = next.lock().unwrap().next() else { return true };
+                    let e = routes[ids[0]].0;
+                    let (up, down) = (self.up.expert_host(e, cfg.n_expert), self.down.expert_host(e, cfg.n_expert));
+                    let (Some(u), Some(d)) = (crate::gguf::exl3_slice(up.data), crate::gguf::exl3_slice(down.data)) else {
+                        return false;
+                    };
+                    let xs: Vec<_> = ids.iter().map(|&i| &latent[(i / cfg.n_used) * LAT..][..LAT]).collect();
+                    if !expert((u, up.data, up.scale), (d, down.data, down.scale), LAT, FF, &xs, activate, scratch, dst) {
+                        return false;
+                    }
+                }
+            })
+        })
+        .into_iter()
+        .all(|ok| ok)
+    }
+
     // When the model fits in RAM, a task owns one tile of tokens of one expert.
     // Finish both projections while that expert and its activations are hot.
     fn grouped(
@@ -1518,6 +1583,9 @@ impl<'a> Moe<'a> {
         cached: bool,
         out_buf: &mut Vec<f32>,
     ) -> bool {
+        if self.up.ty == crate::quant::GgmlType::EXL3 && self.down.ty == self.up.ty {
+            return self.grouped_exl3(latent, routes, order, cfg, cached, out_buf);
+        }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
             let _ = (latent, routes, order, cfg, cached, out_buf);
@@ -2008,6 +2076,7 @@ impl<'a> Model<'a> {
             pipe: self.pipe.clone(),
             gpu_guard: std::sync::Arc::clone(&self.gpu_guard),
             expert_out: Vec::new(),
+            mtp: None,
             cpu_frac: self.cpu_frac,
         }
     }
@@ -2059,6 +2128,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn reset(&mut self) {
+        if let Some(d) = &mut self.mtp { d.reset(); }
         self.toks.clear();
         for l in &mut self.layers {
             match &mut l.mixer {
@@ -2077,6 +2147,13 @@ impl<'a> Model<'a> {
         }
     }
     pub fn step(&mut self, id: u32) -> Vec<f32> {
+        if self.mtp.is_some() {
+            return if let Some(pool) = self.pool.clone() {
+                pool.install(|| self.speculative_step(id))
+            } else {
+                self.speculative_step(id)
+            };
+        }
         self.toks.push(id);
         if let Some(pool) = self.pool.clone() {
             pool.install(|| self.forward(&[id], &[], false))
@@ -2571,6 +2648,7 @@ impl<'a> Model<'a> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
+        self.settle();
         self.toks.extend_from_slice(ids);
         let logits = if let Some(pool) = self.pool.clone() {
             pool.install(|| self.forward(ids, images, true))
@@ -2617,14 +2695,19 @@ impl<'a> Model<'a> {
             // and `GpuPipe` buffers stay race-free while concurrent requests interleave per chunk
             // during prefill and per token during decode.
             let _slot_lock = shared_slots.then(|| gpu_guard.lock().unwrap());
-            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n) {
+            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, false) {
                 if let Some(table) = &mut self.lookup {
                     table.advance(n);
                 }
                 if report_prefill {
                     crate::term::prefilled(n);
                 }
-                last = got;
+                if let Some(d) = &mut self.mtp {
+                    d.history(&emb_flat, &got);
+                    last = got[got.len()-D..].to_vec();
+                } else {
+                    last = got;
+                }
                 continue;
             }
             let _busy = self.host.as_ref().map(|h| h.busy());
@@ -2716,7 +2799,13 @@ impl<'a> Model<'a> {
             if report_prefill {
                 crate::term::prefilled(n);
             }
-            last = self.head.apply(&s[s.len() - D..]);
+            if let Some(d) = &mut self.mtp {
+                let hidden = self.head.apply(&s);
+                d.history(&emb_flat, &hidden);
+                last = hidden[hidden.len()-D..].to_vec();
+            } else {
+                last = self.head.apply(&s[s.len() - D..]);
+            }
         }
         let t_out = nemo_prof_enabled().then(std::time::Instant::now);
         let out = rows(&self.output, &last);
@@ -2733,7 +2822,7 @@ impl<'a> Model<'a> {
         out
     }
 
-    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize) -> Option<Vec<f32>> {
+    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize, verifying: bool) -> Option<Vec<f32>> {
         let prof = nemo_prof_enabled();
         let t_all = prof.then(std::time::Instant::now);
         let mut p_prep = 0.0f64;
@@ -2876,15 +2965,238 @@ impl<'a> Model<'a> {
                 let mut gpu_combine_norm: Option<bool> = None;
                 let routed_owned: Vec<f32>;
                 let t_moe = prof.then(std::time::Instant::now);
-                let routed_latent: &[f32] = if use_hybrid_chunk {
-                    let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                let exl_mode = self
+                    .mtp
+                    .as_ref()
+                    .and_then(|d| d.cards.get(card))
+                    .and_then(Option::as_ref)
+                    .map_or(mtp_cuda::VerifyMode::Off, |a| a.verify_mode());
+                let max_pairs = self
+                    .mtp
+                    .as_ref()
+                    .and_then(|d| d.cards.get(card))
+                    .and_then(Option::as_ref)
+                    .map_or(0, |a| a.max_pairs());
+                let verify_exl = (verifying || self.mtp.is_some())
+                    && n >= 2
+                    && exl_mode != mtp_cuda::VerifyMode::Off
+                    && n * self.cfg.n_used <= max_pairs
+                    && m.up.ty == crate::quant::GgmlType::EXL3
+                    && m.down.ty == m.up.ty
+                    && m.up.scale == 1.0
+                    && m.down.scale == 1.0;
+                if use_hybrid_chunk || verify_exl {
                     routes_buf.resize(n * self.cfg.n_used, (0usize, 0f32));
-                    let routes = &mut routes_buf[..n * self.cfg.n_used];
-                    routes
+                    routes_buf
                         .par_chunks_exact_mut(self.cfg.n_used)
                         .zip(logits.par_chunks_exact(self.cfg.n_expert))
                         .with_min_len(8)
                         .for_each(|(dst, row)| route_into(row, &m.bias, &self.cfg, dst));
+                }
+                let routed_latent: &[f32] = if verify_exl {
+                    let routes = &routes_buf[..n * self.cfg.n_used];
+                    let mut count = [0usize; 512];
+                    let count_slice = &mut count[..self.cfg.n_expert];
+                    for &(e, _) in routes {
+                        count_slice[e] += 1;
+                    }
+                    let mut active: Vec<(usize, usize)> = count_slice
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(e, &c)| (c > 0).then_some((e, c)))
+                        .collect();
+                    active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                    let gpu_n = if exl_mode == mtp_cuda::VerifyMode::All {
+                        active.len()
+                    } else {
+                        let cpu_f = self.cpu_frac.unwrap_or(0.62);
+                        (((1.0 - cpu_f) * active.len() as f64).round() as usize)
+                            .min(active.len())
+                    };
+                    let mut on_gpu = [false; 512];
+                    for &(e, _) in &active[..gpu_n] {
+                        on_gpu[e] = true;
+                    }
+                    let mut gpu_routes: Vec<(usize, usize, f32)> = Vec::new();
+                    let mut cpu_order: Vec<usize> = Vec::new();
+                    for (i, &(e, w)) in routes.iter().enumerate() {
+                        if on_gpu[e] {
+                            gpu_routes.push((i / self.cfg.n_used, e, w));
+                        } else {
+                            cpu_order.push(i);
+                        }
+                    }
+                    cpu_order.sort_unstable_by_key(|&i| routes[i].0);
+                    let cfg_ref = &self.cfg;
+                    let m_ref = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                    let accel = self
+                        .mtp
+                        .as_mut()
+                        .and_then(|d| d.cards.get_mut(card))
+                        .and_then(Option::as_mut)
+                        .unwrap();
+                    if gpu_routes.is_empty() {
+                        routed_owned = m_ref.run_cpu(
+                            &logits,
+                            &latent,
+                            cfg_ref,
+                            self.host.as_deref(),
+                            il,
+                            self.lookup.as_mut(),
+                            &mut self.expert_out,
+                        );
+                        &routed_owned
+                    } else if cpu_order.is_empty() {
+                        let ok = {
+                            let dev = dev_mtx.lock().unwrap();
+                            let (io, _) = pipe
+                                .moe_verify_bufs(&dev, card, 0)
+                                .expect("NemoChonk GPU moe_verify_bufs");
+                            accel.verify(
+                                &*dev.parts[card].be,
+                                m_ref,
+                                io,
+                                io,
+                                n,
+                                &gpu_routes,
+                                cfg_ref,
+                            )
+                        };
+                        if ok {
+                            p_gpu_hits += gpu_routes.len();
+                            gpu_combine_norm = Some(false);
+                            &[]
+                        } else {
+                            routed_owned = m_ref.run_cpu(
+                                &logits,
+                                &latent,
+                                cfg_ref,
+                                self.host.as_deref(),
+                                il,
+                                self.lookup.as_mut(),
+                                &mut self.expert_out,
+                            );
+                            &routed_owned
+                        }
+                    } else {
+                        let (io_buf, out_buf) = {
+                            let dev = dev_mtx.lock().unwrap();
+                            pipe.moe_verify_bufs(&dev, card, n * LAT)
+                                .expect("NemoChonk GPU moe_verify_bufs")
+                        };
+                        let exp_out = &mut self.expert_out;
+                        cpu_y.resize(n * LAT, 0.0);
+                        cpu_y.fill(0.0);
+                        inverse_buf.resize(routes.len(), usize::MAX);
+                        inverse_buf.fill(usize::MAX);
+                        let mut run_gpu_verify = || -> (bool, f64) {
+                            let t0 = prof.then(std::time::Instant::now);
+                            let dev = dev_mtx.lock().unwrap();
+                            let ok = accel.verify(
+                                &*dev.parts[card].be,
+                                m_ref,
+                                io_buf,
+                                out_buf,
+                                n,
+                                &gpu_routes,
+                                cfg_ref,
+                            );
+                            let ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                            (ok, ms)
+                        };
+                        let mut run_cpu_verify = || -> f64 {
+                            let t0 = prof.then(std::time::Instant::now);
+                            let fallback_b;
+                            let b: &[f32] = if m_ref.grouped(
+                                &latent,
+                                routes,
+                                &cpu_order,
+                                cfg_ref,
+                                false,
+                                exp_out,
+                            ) {
+                                &exp_out[..cpu_order.len() * LAT]
+                            } else {
+                                let up: Vec<_> = cpu_order
+                                    .iter()
+                                    .map(|&i| m_ref.up.expert_host(routes[i].0, cfg_ref.n_expert))
+                                    .collect();
+                                let inputs: Vec<_> = cpu_order
+                                    .iter()
+                                    .map(|&i| &latent[(i / cfg_ref.n_used) * LAT..][..LAT])
+                                    .collect();
+                                let mut a =
+                                    mat::matvec_many_cpu(&up, &inputs).unwrap_or_else(|| {
+                                        up.iter()
+                                            .zip(inputs)
+                                            .flat_map(|(w, x)| rows(w, x))
+                                            .collect()
+                                    });
+                                a.par_chunks_mut(FF).for_each(activate);
+                                let down: Vec<_> = cpu_order
+                                    .iter()
+                                    .map(|&i| m_ref.down.expert_host(routes[i].0, cfg_ref.n_expert))
+                                    .collect();
+                                let dinputs: Vec<_> = a.chunks_exact(FF).collect();
+                                fallback_b = mat::matvec_many_cpu(&down, &dinputs)
+                                    .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
+                                &fallback_b
+                            };
+                            let inverse = &mut inverse_buf[..routes.len()];
+                            for (j, &i) in cpu_order.iter().enumerate() {
+                                inverse[i] = j;
+                            }
+                            cpu_y
+                                .par_chunks_exact_mut(LAT)
+                                .enumerate()
+                                .with_min_len(4)
+                                .for_each(|(t, o)| {
+                                    for i in t * cfg_ref.n_used..(t + 1) * cfg_ref.n_used {
+                                        let j = inverse[i];
+                                        if j != usize::MAX {
+                                            let w = routes[i].1;
+                                            for (v, a) in o.iter_mut().zip(&b[j * LAT..]) {
+                                                *v += w * a;
+                                            }
+                                        }
+                                    }
+                                });
+                            t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)
+                        };
+                        let ((ok, gms), cms) = if self.overlap {
+                            std::thread::scope(|s| {
+                                let gh = s.spawn(run_gpu_verify);
+                                let cms = run_cpu_verify();
+                                (gh.join().expect("GPU EXL3 verify thread"), cms)
+                            })
+                        } else {
+                            let g = run_gpu_verify();
+                            let cms = run_cpu_verify();
+                            (g, cms)
+                        };
+                        p_moe_gpu += gms;
+                        p_moe_cpu += cms;
+                        if ok {
+                            p_gpu_hits += gpu_routes.len();
+                            p_cpu_misses += cpu_order.len();
+                            gpu_combine_norm = Some(true);
+                            &cpu_y[..n * LAT]
+                        } else {
+                            routed_owned = m_ref.run_cpu(
+                                &logits,
+                                &latent,
+                                cfg_ref,
+                                self.host.as_deref(),
+                                il,
+                                self.lookup.as_mut(),
+                                &mut self.expert_out,
+                            );
+                            &routed_owned
+                        }
+                    }
+                } else if use_hybrid_chunk {
+                    let routes = &mut routes_buf[..n * self.cfg.n_used];
                     let mut count = [0usize; 512];
                     let count_slice = &mut count[..self.cfg.n_expert];
                     for &(e, _) in routes.iter() {
@@ -3275,9 +3587,11 @@ impl<'a> Model<'a> {
             }
         }
         let dev = dev_mtx.lock().unwrap();
-        let last = pipe
-            .finish_last(&dev, n)
-            .expect("NemoChonk GPU finish_last");
+        let last = if self.mtp.is_some() {
+            pipe.finish_all(&dev, n)
+        } else {
+            pipe.finish_last(&dev, n)
+        }.expect("NemoChonk GPU head");
         if let Some(t) = t_all {
             static DEC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let show = n > 1 || DEC_COUNT.fetch_add(1, Ordering::Relaxed) % 32 == 15;
@@ -3674,6 +3988,7 @@ mod tests {
             pipe: None,
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: vec![5.; 16],
+            mtp: None,
             cpu_frac: Some(0.6),
         };
 

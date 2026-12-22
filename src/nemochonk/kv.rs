@@ -22,6 +22,13 @@ impl Cache {
             _ => anyhow::bail!("unsupported NemoChonk KV type {mode}, choose f16, q8 or turbo4"),
         })
     }
+    pub fn truncate(&mut self, tokens: usize) {
+        match self {
+            Self::Half(a) => a.truncate(tokens * 256),
+            Self::Q8(a) => a.truncate(tokens * 8),
+            Self::Turbo(a) => a.truncate(tokens * 2),
+        }
+    }
     pub fn clear(&mut self) {
         match self {
             Self::Half(a) => a.clear(),

@@ -120,6 +120,11 @@ pub(crate) enum Backing {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeOptions {
+    /// Inline NemoChonk prediction head, zero for ordinary tokenwise decode.
+    pub nemo_drafts: usize,
+    /// Keep a Mistral 5 pack's dense EXL3 projections as stored, for a backend that multiplies them natively (CUDA).
+    /// Otherwise they are unpacked to Q8_0 at load.
+    pub exl3_dense: bool,
     pub arena: bool,
     pub pin: bool,
     pub prefill_cpu: bool,
@@ -668,6 +673,20 @@ impl Gguf {
             exp_reg.insert(layer_key, std::sync::Arc::new(slots));
             self.exl3_expert_keys.push(layer_key);
         }
+    }
+
+    /// Register the dense EXL3 matrices, whose `TensorInfo::expert_stride` is their byte length; `groups` names the ones
+    /// with reordered rows (`Exl3Slice::groups`). Like `register_exl3_experts`, only once the backings are in place.
+    pub(crate) fn register_exl3_dense(&mut self, groups: &BTreeMap<String, [u32; 2]>) -> anyhow::Result<()> {
+        for t in self.tensors.values().filter(|t| t.ty == 160 && t.dims.len() == 2) {
+            let data = self.bytes(t);
+            let spec = crate::exl3::Exl3Slice::dense(t.dims[0] as usize, t.dims[1] as usize, data.len(), groups.get(&t.name).copied().unwrap_or([1, 1]))
+                .with_context(|| format!("tensor {}", t.name))?;
+            let key = (data.as_ptr() as usize, data.len());
+            EXL3_SLICES.write().unwrap_or_else(|e| e.into_inner()).insert(key, spec);
+            self.exl3_slice_keys.push(key);
+        }
+        Ok(())
     }
 
     /// Start background page-cache preloading / `mlock_experts` for a foreign container opened with `!head_only`.

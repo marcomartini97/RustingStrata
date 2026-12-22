@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Concise NemoChonk-Nano-95B-A7B-Derisked GSQ-RCO-IQ3_XXS on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
+# Serve NemoChonk Nano on the RTX 2080 SUPER (see docs/nemochonk-2080s-results.md).
+# Run the EXL3 Basalt model with NEMO_MODEL=basalt ./run-nemochonk.sh
 # Override the model with NEMO_MODEL, projector with NEMO_MMPROJ (unset auto-discovers sibling mmproj*.gguf),
 # backend with NEMO_BACKEND, threads with NEMO_THREADS, KV format with NEMO_KV, or fixed CPU/GPU expert split
 # with NEMO_CPU_FRAC (auto uses calibration). Override the context with NEMO_CTX.
@@ -8,9 +9,12 @@
 # Extra arguments go to `serve`, e.g. ./run-nemochonk.sh --addr 0.0.0.0:8080
 set -euo pipefail
 cd "$(dirname "$0")"
-derisked=$HOME/LLM/Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf
+derisked=$HOME/LLM/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf
 model=${NEMO_MODEL:-$derisked}
 if [[ $model == concise ]]; then model=$derisked; fi
+if [[ $model == basalt ]]; then
+    model=$HOME/LLM/nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt
+fi
 shards=("$model")
 if [[ $model == *-00001-of-00002* ]]; then
     shards+=("${model/-00001-of-00002/-00002-of-00002}")
@@ -22,6 +26,11 @@ for shard in "${shards[@]}"; do
     fi
 done
 cargo build --quiet --release --locked --bin rustingstrata
+if [[ $model == *-exl3-*.basalt ]]; then
+    # The 512-token prefill adds about 20 seconds on the 2080 SUPER.
+    export STRATA_WARMUP=${STRATA_WARMUP:-0}
+    echo "Loading EXL3 weights into memory (STRATA_WARMUP=$STRATA_WARMUP). Wait for the loaded message." >&2
+fi
 args=()
 if [[ ${NEMO_PIN:-1} != 0 ]]; then args+=(--pin); fi
 kv=q8

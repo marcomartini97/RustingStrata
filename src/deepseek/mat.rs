@@ -2674,6 +2674,11 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     if m.ty == GgmlType::MXFP4 && m.gpu.is_none() && m.int_dot().is_some()
         && let Some(y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { return y; }
     let (n, mut y) = (xs.len(), vec![0f32; xs.len() * m.rows]);
+    if m.ty == GgmlType::EXL3 && n > 1 && (m.gpu.is_none() || dev::get().is_none()) {
+        let spec = crate::gguf::exl3_slice(m.data).expect("EXL3 matrix missing slice descriptor");
+        crate::exl3::matmul(spec, m.data, m.cols, m.rows, &xs.concat(), n, &mut y, m.scale);
+        return y;
+    }
     // On the CPU each weight row is read once for all the activations: the dots of `matvec`, in another order.
     if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)) {
         let rb = m.ty.row_bytes(m.cols as u64);
@@ -3120,13 +3125,13 @@ impl<'a> Mat<'a> {
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
+            return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
+        }
         if self.ty == GgmlType::EXL3 {
             let spec = crate::gguf::exl3_slice(self.data).expect("EXL3 matrix missing slice descriptor");
             crate::exl3::matvec(spec, self.data, self.cols, self.rows, x, y, self.scale);
             return;
-        }
-        if let (Some(i), Some(d)) = (self.gpu, dev::get()) {
-            return d.lock().unwrap().gemv(i, x, y, (i == dev::STAGED).then_some((self.data, self.ty, self.rows, self.cols, self.scale)));
         }
         let rb = self.ty.row_bytes(self.cols as u64);
         let sc = self.scale;

@@ -46,11 +46,11 @@ impl GgmlType {
         }
     }
     /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
-    /// it to F32, which holds its values exactly. MXFP4 runs on every GPU backend; MXFP8 on Vulkan only.
+    /// it to F32, which holds its values exactly. MXFP4 runs on every GPU backend; MXFP8 on CUDA and Vulkan.
     pub fn gpu(self, backend: &str) -> bool {
         match self {
             F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K | EXL3 => false,
-            MXFP8 => backend == "vulkan",
+            MXFP8 => matches!(backend, "cuda" | "vulkan"),
             _ => true,
         }
     }
