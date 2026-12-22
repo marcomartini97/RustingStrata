@@ -79,7 +79,7 @@ With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2, Pixtral / NemoChonk) ru
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).
 - RTX 20 cards run the encoder's attention on their tensor cores too: a 2048x1536 image with NemoChonk's Pixtral
-  mmproj took 28 s on an RTX 2080 SUPER with the scalar kernel, and an 899x1599 photo takes 1.9 s now (`STRATA_VIT_SCALAR=1`).
+  mmproj took 28 s on an RTX 2080 SUPER with the scalar kernel (`STRATA_VIT_SCALAR=1`); an 899x1599 photo takes 1.9 s now.
 - When GPU 0 has less free VRAM than the encoder needs (for example with `--vram-margin 0`), an MoE model's expert
   cache is temporarily shrunk while images encode and restored afterward.
 - An operation that fails on the GPU for an unsupported shape or kernel is reported once and stays on the CPU for the
