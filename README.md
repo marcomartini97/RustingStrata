@@ -156,7 +156,7 @@ know. The ones that matter most:
 | `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |
 | `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM; `0` runs all of them on the GPU. It adapts by itself. |
 | `--mtp N`, `--mtp-model FILE`, `--draft-model FILE`, `--spec-type` | Speculative decoding. |
-| `--vram-margin MB`, `--expert-mb MB`, `--cache-ram MB` | VRAM left free; most VRAM for experts (all that is free by default); RAM for parked conversations. |
+| `--vram-margin MB`, `--expert-mb MB`, `--cache-ram MB` | VRAM left free; most VRAM for experts (all that is free by default; the Qwen family needs a fixed `--chunk` with it); RAM for parked conversations. |
 | `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |
 | `--lora FILE:SCALE` | LoRA adapter, Qwen family only. |
 | `--preset FILE` | Read options from a file of `name = value` lines. Options given on the command line win. |
