@@ -71,40 +71,66 @@ fn dequant_and_gemv_match_reference_for_every_type() {
     }
 }
 
+/// The kernels of ada_blackwell.cu are plain CUDA: any card runs both widths, so this does not need an Ada or a Blackwell.
 #[test]
 fn modern_cuda_parity() {
-    for (bk, gpu) in common::backends() {
-        if bk != "cuda" { continue; }
-        let gpu = &*gpu;
-        for n in [2048, 4096, 8192] {
-            let rows = 3;
-            let x = up(gpu, &xs(rows * n));
-            let y = up(gpu, &xs(rows * n));
-            let w = up(gpu, &xs(n));
-            let r = up(gpu, &xs(rows * n + 3)[3..]);
-            let q = gpu.zeros::<u8>(rows * n * 9 / 8).unwrap();
-            // Quantized output forces the original 512-thread kernel.
-            for (buf, xq) in [(&x, 0), (&y, q.addr())] {
-                gpu.rms_norm_q(buf.addr(), n, w.addr(), buf.addr(), n, n, rows, 1e-6, xq, r.addr()).unwrap();
+    if std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| !v.trim().is_empty() && !v.to_ascii_lowercase().contains("cuda")) { return; }
+    let open = |width| match rusting_strata::cuda::Gpu::with_vector_width(0, Some(width)) {
+        Ok(g) => Some(g),
+        Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: cuda: {e:#}"); None }
+        Err(e) => panic!("{e:#}"),
+    };
+    let Some(generic) = open(1) else { return };
+    let new = [open(2).unwrap(), open(4).unwrap()];
+    let rms = |gpu: &dyn Backend, n: usize, rows: usize, res: bool| {
+        let x = up(gpu, &xs(rows * n));
+        let w = up(gpu, &xs(n));
+        let r = up(gpu, &xs(rows * n + 3)[3..]);
+        gpu.rms_norm_q(x.addr(), n, w.addr(), x.addr(), n, n, rows, 1e-6, 0, if res { r.addr() } else { 0 }).unwrap();
+        down::<f32>(gpu, &x)
+    };
+    let streams = |gpu: &dyn Backend, n: usize| {
+        let (x, w, o) = (up(gpu, &xs(8 * n)), up(gpu, &xs(4 * n)), gpu.zeros::<f32>(8 * n).unwrap());
+        gpu.rms_norm_streams(x.addr(), w.addr(), o.addr(), n, 4, 2, 1e-6, 0).unwrap();
+        down::<f32>(gpu, &o)
+    };
+    // A partial last block, and one value past the end that has to stay.
+    let n = 16388;
+    let point = |gpu: &dyn Backend, op: usize| {
+        let (x, u) = (up(gpu, &xs(n + 1)), up(gpu, &xs(n + 4)[3..]));
+        match op {
+            0 => gpu.add(x.addr(), u.addr(), n),
+            1 => gpu.swiglu(x.addr(), u.addr(), n),
+            _ => gpu.swiglu_clamp(x.addr(), u.addr(), n, 0.5),
+        }.unwrap();
+        down::<f32>(gpu, &x)
+    };
+    let nemo = |gpu: &dyn Backend, op: usize, n: usize| {
+        let x: Vec<f32> = xs(3 * n + 1).iter().map(|v| v * 20.).collect();
+        let (x, y, z, m) = (up(gpu, &x), up(gpu, &xs(n + 4)[4..]), up(gpu, &xs(n)), up(gpu, &xs(12)));
+        match op {
+            0 => gpu.nemo_act(x.addr(), n),
+            _ => gpu.nemo_hc_add(x.addr(), y.addr(), if op == 1 { 0 } else { z.addr() }, m.addr(), m.addr() + 36, n),
+        }.unwrap();
+        down::<f32>(gpu, &x)
+    };
+    for (gpu, width) in new.iter().zip([2, 4]) {
+        for n in [768, 2048, 4096, 8192] {
+            for (rows, res) in [(1, false), (3, true), (128, false), (128, true)] {
+                assert!(rms(gpu, n, rows, res) == rms(&generic, n, rows, res), "width {width}: rms_norm n {n} rows {rows} res {res}");
             }
-            assert_eq!(down::<f32>(gpu, &x), down::<f32>(gpu, &y));
+            assert!(streams(gpu, n) == streams(&generic, n), "width {width}: rms_norm_streams n {n}");
         }
-        // Compare a partial final vector block with a scalar launch on the same prefix.
-        let n = 16388;
-        let u = up(gpu, &xs(n + 4)[3..]);
         for op in 0..3 {
-            let run = |len| {
-                let x = up(gpu, &xs(n + 1));
-                match op {
-                    0 => gpu.add(x.addr(), u.addr(), len),
-                    1 => gpu.swiglu(x.addr(), u.addr(), len),
-                    _ => gpu.swiglu_clamp(x.addr(), u.addr(), len, 0.5),
-                }.unwrap();
-                down::<f32>(gpu, &x)
-            };
-            let got = run(n);
-            assert_eq!(got[..n], run(n + 1)[..n]);
+            let got = point(gpu, op);
+            assert!(got == point(&generic, op), "width {width}: pointwise op {op}");
             assert_eq!(got[n], xs(n + 1)[n]);
+        }
+        // One token of NemoChonk's streams, and a chunk.
+        for n in [3072, 8 * 3072] {
+            for op in 0..3 {
+                assert!(nemo(gpu, op, n) == nemo(&generic, op, n), "width {width}: nemo op {op} n {n}");
+            }
         }
     }
 }

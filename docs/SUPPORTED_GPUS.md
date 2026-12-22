@@ -101,6 +101,7 @@ tile. The diagnostic `--llama-numerics` prefill path uses the full `64×32` tile
 
 | GPU class | Arch | Backend | What is checked |
 | --- | --- | --- | --- |
+| Blackwell | sm_100, sm_120 | CUDA | `modern_cubins` compiles the whole source with an NVRTC 12.8 or newer. `modern_cuda_parity` compares its own kernels (`ada_blackwell.cu`) with the generic ones on any CUDA card. Speed not measured. |
 | Turing | sm_75 | CUDA | `cargo test` compiles the whole source with NVRTC for sm_75, with and without `MMA_FMA`. |
 | Volta | sm_70 | CUDA | Same with an NVRTC 12.x. Skipped on CUDA 13. |
 | Pascal | sm_61 | CUDA | `nvrtc_compiles_full_source_for_sm61` with an NVRTC 12.x (`MMA_FMA`, f16 and kv_q8). Skipped on CUDA 13. |

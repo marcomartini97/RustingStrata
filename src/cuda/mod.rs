@@ -597,6 +597,11 @@ pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
 /// `invalid value for --gpu-architecture` from being the first thing the user sees.
 fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
+    if cc.0 >= 10 && nvrtc < (12, 8) {
+        return Some(format!(
+            "NVRTC {}.{} cannot compile for sm_{}{}: Blackwell needs CUDA toolkit/NVRTC 12.8 or newer; \
+             STRATA_NVRTC names another library", nvrtc.0, nvrtc.1, cc.0, cc.1));
+    }
     (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
         "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x",
         nvrtc.0, nvrtc.1, cc.0, cc.1))
@@ -671,9 +676,18 @@ fn vector_width(cc: (i32, i32)) -> usize {
     }
 }
 
+/// Blackwell takes every aligned size, Ada from 16384 elements.
 fn vector_eligible(width: usize, x: u64, y: u64, n: usize) -> bool {
-    width > 1 && n >= 16384 && n % width == 0 && (x | y) % (4 * width as u64) == 0
+    (width == 4 || width > 1 && n >= 16384) && n % width == 0 && (x | y) % (4 * width as u64) == 0
 }
+
+/// Whether rms_cached normalizes `rows` rows of `n`: always on Blackwell, from RMS_ROWS rows on Ada. Its block has half
+/// the threads of rms_norm's: an RTX 2080 SUPER was slower with it below 128 rows (4.9 against 3.6 us for one of 4096),
+/// and faster or even above. Neither an Ada nor a Blackwell was measured.
+fn rms_eligible(width: usize, n: usize, rows: usize) -> bool {
+    matches!(n, 768 | 2048 | 4096 | 8192) && (width == 4 || width > 1 && rows >= RMS_ROWS)
+}
+const RMS_ROWS: usize = 128;
 
 fn append_modern(src: &mut String, width: usize) {
     if width > 1 {
@@ -1028,11 +1042,16 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 }
 
 impl Gpu {
-    pub fn new(device: usize) -> anyhow::Result<Gpu> {
-        Self::with_kv_modes(device, kv_k_mode(), kv_v_mode())
+    pub fn new(device: usize) -> anyhow::Result<Gpu> { Self::with_vector_width(device, None) }
+
+    /// `width` picks the kernels of ada_blackwell.cu for any card (1: generic, 2: Ada, 4: Blackwell), so that tests
+    /// can compare them; `None` goes by the card and `STRATA_CUDA_MODERN`.
+    pub fn with_vector_width(device: usize, width: Option<usize>) -> anyhow::Result<Gpu> {
+        anyhow::ensure!(matches!(width, None | Some(1 | 2 | 4)), "vector width {width:?}");
+        Self::with_modes(device, kv_k_mode(), kv_v_mode(), width)
     }
 
-    fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
+    fn with_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32, width: Option<usize>) -> anyhow::Result<Gpu> {
         // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
         let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
             std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
@@ -1069,10 +1088,14 @@ impl Gpu {
         let src = if qsa_half { format!("#define QSA_HALF 1\n{src}") } else { src };
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
-        let vec_width = if std::env::var("STRATA_CUDA_MODERN").as_deref() == Ok("0") {
-            1
-        } else {
-            vector_width((maj, min))
+        let vec_width = match width {
+            Some(w) => w,
+            None => match std::env::var("STRATA_CUDA_MODERN").as_deref() {
+                Ok("0") => 1,
+                Ok("2") => 2,
+                Ok("4") => 4,
+                _ => vector_width((maj, min)),
+            },
         };
         let mut src = src;
         append_modern(&mut src, vec_width);
@@ -1098,7 +1121,7 @@ impl Gpu {
             "minicpm5_moe_route", "minicpm5_router_topk", "minicpm5_sigmoid_mul",
         ].map(String::from));
         if vec_width > 1 {
-            names.extend(["rms_cached", "add_vec", "swiglu_vec"].map(String::from));
+            names.extend(["rms_cached", "add_vec", "swiglu_vec", "nemo_act_vec", "nemo_hc_add_vec"].map(String::from));
             crate::detail!("cuda device {device}: cached RMSNorm and float{vec_width} pointwise kernels");
         }
         if qsa_tc {
@@ -2485,7 +2508,7 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        if self.vec_width > 1 && xq == 0 && matches!(n, 2048 | 4096 | 8192) {
+        if xq == 0 && rms_eligible(self.vec_width, n, rows) {
             launch!(self, "rms_cached", cfg((rows as u32, 1), 256, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, res, 1 as i32);
             return Ok(());
         }
@@ -2494,7 +2517,7 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
-        if self.vec_width > 1 && xq == 0 && matches!(n, 2048 | 4096 | 8192) {
+        if xq == 0 && rms_eligible(self.vec_width, n, nt * hc) {
             launch!(self, "rms_cached", cfg(((nt * hc) as u32, 1), 256, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, hc as i32);
             return Ok(());
         }
@@ -2709,6 +2732,10 @@ impl Backend for Gpu {
         Ok(())
     }
     fn nemo_act(&self, x: u64, n: usize) -> anyhow::Result<()> {
+        if vector_eligible(self.vec_width, x, 0, n) {
+            launch!(self, "nemo_act_vec", Self::grid(n / self.vec_width), x, n as i32);
+            return Ok(());
+        }
         launch!(self, "nemo_act", Self::grid(n), x, n as i32);
         Ok(())
     }
@@ -2733,6 +2760,10 @@ impl Backend for Gpu {
         Ok(())
     }
     fn nemo_hc_add(&self, s: u64, y: u64, z: u64, mix: u64, write: u64, n: usize) -> anyhow::Result<()> {
+        if vector_eligible(self.vec_width, s, y | z, n) {
+            launch!(self, "nemo_hc_add_vec", Self::grid(n / self.vec_width), s, y, z, mix, write, n as i32);
+            return Ok(());
+        }
         launch!(self, "nemo_hc_add", Self::grid(n), s, y, z, mix, write, n as i32);
         Ok(())
     }
@@ -3568,7 +3599,7 @@ mod tests {
         }
         for (k_name, v_name) in [("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
             let (k, v) = (super::parse_kv_mode(k_name), super::parse_kv_mode(v_name));
-            let gpu = Gpu::with_kv_modes(0, k, v).expect("CUDA QSA gather turbo test: kernel compile/init");
+            let gpu = Gpu::with_modes(0, k, v, None).expect("CUDA QSA gather turbo test: kernel compile/init");
             let g: &dyn Backend = &gpu;
             // Sparse four-token cells plus the causal tail, as in the q8 test; 127 and 4095 are context boundaries.
             for step0 in [127usize, 4095usize] {
@@ -3712,6 +3743,12 @@ mod tests {
         assert!(!super::vector_eligible(4, 16, 16, 16385));
         assert!(!super::vector_eligible(2, 16, 16, 1024));
         assert!(!super::vector_eligible(1, 16, 16, 16384));
+        assert!(super::vector_eligible(4, 16, 0, 3072));
+        for n in [768, 2048, 4096, 8192] {
+            assert!(super::rms_eligible(4, n, 1) && super::rms_eligible(2, n, 128));
+            assert!(!super::rms_eligible(2, n, 127) && !super::rms_eligible(1, n, 512));
+        }
+        assert!(!super::rms_eligible(4, 1024, 512));
     }
 
     #[test]
@@ -3869,6 +3906,16 @@ mod tests {
         for cc in [(7, 5), (8, 0), (8, 6), (9, 0)] {
             assert_eq!(super::arch_support_error(cc, (13, 1)), None, "sm_{}{}", cc.0, cc.1);
         }
+    }
+
+    #[test]
+    fn arch_support_error_names_the_toolkit_for_blackwell() {
+        for (cc, old) in [((12, 0), (12, 6)), ((10, 0), (12, 7)), ((12, 0), (11, 8))] {
+            let msg = super::arch_support_error(cc, old).expect("too old for Blackwell");
+            assert!(msg.contains("12.8") && msg.contains(&format!("sm_{}{}", cc.0, cc.1)), "{msg}");
+        }
+        for nvrtc in [(12, 8), (13, 0)] { assert_eq!(super::arch_support_error((12, 0), nvrtc), None); }
+        assert_eq!(super::arch_support_error((8, 9), (12, 0)), None);
     }
 
     #[test]
