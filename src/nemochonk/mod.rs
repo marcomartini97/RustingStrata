@@ -482,7 +482,7 @@ impl<'a> Model<'a> {
         // Routed experts take the VRAM that is left (CUDA only), see `vram`.
         let per_layer = std::env::var("STRATA_NEMO_GPU_EXPS").ok().and_then(|s| s.parse::<usize>().ok());
         let vram = (pipe.is_some() && per_layer != Some(0))
-            .then(|| vram::Vram::new(&layers, &layer_card, cfg.n_expert, per_layer))
+            .then(|| vram::Vram::new(&layers, &layer_card, cfg.n_expert, per_layer, pipe.as_ref().is_some_and(|p| p.lock().unwrap().runs_exl3())))
             .flatten()
             .map(|v| std::sync::Arc::new(std::sync::Mutex::new(v)));
         let env_cpu_frac = |k: &str| {
@@ -535,12 +535,25 @@ fn gpu_expert_ty(ty: crate::quant::GgmlType) -> bool {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Q8_0
+            | GgmlType::EXL3
     )
 }
 
 fn nemo_prof_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("STRATA_NEMO_PROF").as_deref() == Ok("1"))
+}
+
+/// The product with the weights as stored, in f32: the reference for the quantized kernels.
+#[cfg(test)]
+fn exact(w: &Mat, x: &[f32]) -> Vec<f32> {
+    if let Some(s) = crate::gguf::exl3_slice(w.data) {
+        let mut y = vec![0.; w.rows];
+        crate::exl3::matmul_scalar(s, w.data, w.cols, w.rows, x, 1, &mut y, w.scale, |_| {});
+        return y;
+    }
+    let mut row = vec![0.; w.cols];
+    (0..w.rows).map(|i| { w.row_into(i, &mut row); dot(&row, x) }).collect()
 }
 
 fn rows(m: &Mat, x: &[f32]) -> Vec<f32> {
@@ -2467,7 +2480,7 @@ impl<'a> Model<'a> {
                         Some((cap, _)) => cap > 0,
                         None => cpu_frac.is_none_or(|f| f < 1.0),
                     };
-                let stream_enabled = stream_enabled && host.is_none();
+                let stream_enabled = stream_enabled && host.is_none() && m_ref.up.ty != crate::quant::GgmlType::EXL3;
                 let use_gpu_hybrid = (exp_loaded > 0 || stream_enabled)
                     && gpu_expert_ty(m_ref.up.ty)
                     && gpu_expert_ty(m_ref.down.ty)
@@ -2962,7 +2975,9 @@ impl<'a> Model<'a> {
                     None => self.cpu_frac.is_none_or(|f| f < 1.0),
                 };
                 // Streaming an expert reads it from the mapping, past the host cache; and few rows do not pay for a copy.
-                let stream_enabled = stream_enabled && self.host.is_none() && n >= 32;
+                // EXL3 experts are not streamed: the CPU is done with one before its copy arrives.
+                let exl3 = l.ffn.as_ref().unwrap().moe.as_ref().unwrap().up.ty == crate::quant::GgmlType::EXL3;
+                let stream_enabled = stream_enabled && self.host.is_none() && n >= 32 && !exl3;
                 let exp_loaded = l.ffn.as_ref().unwrap().moe.as_ref().unwrap().gpu_exps.lock().unwrap().loaded;
                 let use_hybrid_chunk = n >= 2 && {
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
@@ -3917,15 +3932,11 @@ mod tests {
                 if held.is_empty() { continue; }
                 let latent: Vec<f32> = (0..LAT).map(|i| ((i * 37 + il * 11) % 101) as f32 / 50. - 1.).collect();
                 let routes: Vec<(usize, f32)> = held.iter().enumerate().map(|(j, h)| (h.0, 0.05 + 0.02 * j as f32)).collect();
-                let exact = |w: Mat, v: &[f32]| -> Vec<f32> {
-                    let mut row = vec![0.; w.cols];
-                    (0..w.rows).map(|i| { w.row_into(i, &mut row); dot(&row, v) }).collect()
-                };
                 let mut want = vec![0f32; LAT];
                 for &(e, w) in &routes {
-                    let mut a = exact(x.up.expert_host(e, m.cfg.n_expert), &latent);
+                    let mut a = exact(&x.up.expert_host(e, m.cfg.n_expert), &latent);
                     activate(&mut a);
-                    for (o, v) in want.iter_mut().zip(exact(x.down.expert_host(e, m.cfg.n_expert), &a)) { *o += w * v; }
+                    for (o, v) in want.iter_mut().zip(exact(&x.down.expert_host(e, m.cfg.n_expert), &a)) { *o += w * v; }
                 }
                 let order: Vec<usize> = (0..routes.len()).collect();
                 let mut out = vec![];
@@ -3950,6 +3961,17 @@ mod tests {
         for at in START..ids.len() {
             m.reset();
             noise = noise.max(err(&m.prefill(&ids[..=at]), &cold[at - START]));
+        }
+        if m.layers.iter().filter_map(|l| l.ffn.as_ref()?.moe.as_ref()).any(|x| x.up.ty == crate::quant::GgmlType::EXL3) {
+            // The CPU rounds these experts far more than the GPU does, which `noise` does not show: both against exact ones.
+            crate::exl3::EXACT.store(true, Ordering::Relaxed);
+            let want = run(&mut m, false)?;
+            crate::exl3::EXACT.store(false, Ordering::Relaxed);
+            let off = |r: &[Vec<f32>]| r.iter().zip(&want).map(|(x, w)| err(x, w)).sum::<f32>() / want.len() as f32;
+            let (on, cpu) = ([off(&hot[0]), off(&hot[1])], off(&cold));
+            eprintln!("mean relative RMS from exact experts: in VRAM {on:?}, on the CPU {cpu}");
+            ensure!(on.iter().all(|e| *e <= 1.1 * cpu), "VRAM experts change the logits by more than rounding");
+            return Ok(());
         }
         for h in &hot {
             let e: Vec<f32> = h.iter().zip(&cold).map(|(x, w)| err(x, w)).collect();

@@ -76,6 +76,8 @@ pub struct GpuTensor {
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
+    /// Bytes from `ptr` that belong to this tensor.
+    pub(crate) fn room(&self) -> usize { self._buf.len() }
     pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, exl3: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn bytes(&self) -> usize {

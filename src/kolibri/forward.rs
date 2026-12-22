@@ -407,6 +407,7 @@ impl<'a> KolibriModel<'a> {
                 };
                 let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed { crate::deepseek::mat::follow_routing(&on_cpu.iter().map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>()); }
                 let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !apart { return mix; }
                 self.tr("ffn_moe_out", il as i32, &mix);

@@ -624,6 +624,7 @@ impl<'a> Hy4Model<'a> {
                 let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, || timed(&on_cpu));
                 let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed { crate::deepseek::mat::follow_routing(&on_cpu.iter().map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>()); }
                 self.tr("ffn_moe_out", il as i32, &mix);
                 let a: Vec<f32> = (0..gate_sh.rows).map(|i| silu(sh[i]) * sh[gate_sh.rows + i]).collect();
                 let y = matvec_many(&[*routed_up, *down_sh], &[mix, a].concat(), nl.max(gate_sh.rows));

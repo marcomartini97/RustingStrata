@@ -4,6 +4,7 @@
 //! transform in place. Few activations use fp32 inputs and `__dp4a` decoding; a prompt uses fp16 tensor cores, as the
 //! other weight types do, with one power of two a row so that no transformed activation leaves fp16's range.
 use super::*;
+use cudarc::driver::CudaModule;
 
 /// Activations a `exl3_gemm` launch takes, which bounds the scratch buffer.
 const CHUNK: usize = 512;
@@ -19,6 +20,9 @@ pub(super) struct Exl3 {
     out_ids: CudaFunction,
     /// By rate; none before sm_75.
     gemm: [Option<CudaFunction>; 17],
+    module: Arc<CudaModule>,
+    tensor_cores: bool,
+    experts: std::sync::OnceLock<Result<experts::Kernels, String>>,
     /// The transformed activations, one buffer a stream (`Gpu::st` alternates between two inside `batch`).
     scratch: std::sync::Mutex<[Option<Buf>; 2]>,
 }
@@ -32,23 +36,30 @@ macro_rules! run {
     }};
 }
 
+pub(crate) mod experts; // after `run!`
+
+/// The kernels `name_K2` by rate.
+fn rates(m: &Arc<CudaModule>, name: &str) -> anyhow::Result<[Option<CudaFunction>; 17]> {
+    let mut f = std::array::from_fn(|_| None);
+    for k in (2..=16).filter(|&k| crate::exl3::is_valid_k2(k)) { f[k as usize] = Some(m.load_function(&format!("{name}_{k}"))?); }
+    Ok(f)
+}
+
 impl Exl3 {
     fn new(g: &Gpu) -> anyhow::Result<Self> {
         let cc = g.ctx.compute_capability()?;
         anyhow::ensure!(cc >= (6, 1), "native EXL3 needs dp4a (sm_61)");
         let m = g.ctx.load_module(ptx(include_str!("exl3.cu"), &format!("sm_{}{}", cc.0, cc.1), cc)?)?;
-        let rates = |name: &str| -> anyhow::Result<[Option<CudaFunction>; 17]> {
-            let mut f = std::array::from_fn(|_| None);
-            for k in (2..=16).filter(|&k| crate::exl3::is_valid_k2(k)) { f[k as usize] = Some(m.load_function(&format!("{name}_{k}"))?); }
-            Ok(f)
-        };
         Ok(Self {
             scale: m.load_function("exl3_scale")?,
             input: m.load_function("exl3_in")?,
-            rows: rates("exl3_rows")?,
+            rows: rates(&m, "exl3_rows")?,
             out: m.load_function("exl3_out")?,
             out_ids: m.load_function("exl3_out_ids")?,
-            gemm: if cc >= (7, 5) { rates("exl3_gemm")? } else { std::array::from_fn(|_| None) },
+            gemm: if cc >= (7, 5) { rates(&m, "exl3_gemm")? } else { std::array::from_fn(|_| None) },
+            tensor_cores: cc >= (7, 5),
+            module: m,
+            experts: Default::default(),
             scratch: Default::default(),
         })
     }
@@ -59,6 +70,11 @@ impl Exl3 {
             format!("{e:#}")
         }));
         r.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn experts(&self) -> anyhow::Result<&experts::Kernels> {
+        self.experts.get_or_init(|| experts::Kernels::new(&self.module, self.tensor_cores).map_err(|e| format!("{e:#}")))
+            .as_ref().map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// The stream of one whole product and its scratch buffer of at least `bytes`.

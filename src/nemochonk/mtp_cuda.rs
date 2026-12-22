@@ -7,6 +7,7 @@ use crate::{
     quant::GgmlType,
 };
 use cudarc::driver::{CudaFunction, PushKernelArg};
+use crate::cuda::exl3::experts;
 
 macro_rules! launch {
     ($gpu:expr, $f:expr, $x:expr, $y:expr, $nt:expr, $($arg:expr),+ $(,)?) => {{
@@ -142,15 +143,9 @@ pub(super) enum VerifyMode {
 }
 
 struct Verify {
-    input: CudaFunction,
-    project: CudaFunction,
-    mid: CudaFunction,
-    reduce: CudaFunction,
     weights: Buf,
-    groups: Buf,
-    pairs: Buf,
-    x: Buf,
-    y: Buf,
+    meta: Buf,
+    work: Buf,
     max_pairs: usize,
     mode: VerifyMode,
 }
@@ -165,11 +160,7 @@ impl Card {
         let cc = gpu.ctx.compute_capability()?;
         ensure!(cc >= (6, 1), "MTP CUDA requires dp4a");
         let arch = format!("sm_{}{}", cc.0, cc.1);
-        let module = gpu.ctx.load_module(crate::cuda::ptx(
-            include_str!("../cuda/nemo_mtp.cu"),
-            &arch,
-            cc,
-        )?)?;
+        let module = gpu.ctx.load_module(crate::cuda::ptx(include_str!("../cuda/nemo_mtp.cu"), &arch, cc)?)?;
         let screen = head
             .map(|(head, host)| {
                 Screen::new(
@@ -192,16 +183,11 @@ impl Card {
             // grow this staging buffer only if their actual selection needs it.
             let bytes = 2 * crate::exl3::dense_bytes(LAT, FF, 6) * pairs;
             let make = || -> Result<Verify> {
+                experts::prepare(gpu)?;
                 Ok(Verify {
-                    input: module.load_function("exl_input")?,
-                    project: module.load_function("exl_project")?,
-                    mid: module.load_function("exl_mid")?,
-                    reduce: module.load_function("exl_reduce")?,
                     weights: gpu.alloc(bytes)?,
-                    groups: gpu.alloc(24 * pairs)?,
-                    pairs: gpu.alloc(12 * pairs)?,
-                    x: gpu.alloc(4 * pairs * LAT)?,
-                    y: gpu.alloc(4 * pairs * FF)?,
+                    meta: Buf::new(0, 0, ()),
+                    work: gpu.alloc(4 * pairs * experts::SCRATCH)?,
                     max_pairs: pairs,
                     mode,
                 })
@@ -339,10 +325,9 @@ impl Verify {
                 && out.len() >= 4 * n * LAT,
             "invalid EXL3 window"
         );
-        // Group active routes by unique expert so each trellis tile is loaded and
-        // decoded once across all token pairs sharing that expert (up to 4 per group).
+        // Each expert is copied once and decoded once for all tokens that use it.
         let mut by_exp: Vec<Option<usize>> = vec![None; cfg.n_expert];
-        let mut staged: Vec<(u32, u32, u32, Vec<(usize, f32)>)> = Vec::new();
+        let mut jobs: Vec<experts::Job> = Vec::new();
         let mut copies: Vec<(usize, &[u8])> = Vec::new();
         let mut bytes = 0usize;
         for &(tok, e, weight) in routes {
@@ -350,101 +335,29 @@ impl Verify {
             let idx = if let Some(idx) = by_exp[e] {
                 idx
             } else {
-                let u = m.up.expert_host(e, cfg.n_expert);
-                let d = m.down.expert_host(e, cfg.n_expert);
-                let a = crate::gguf::exl3_slice(u.data).context("up descriptor")?;
-                let b = crate::gguf::exl3_slice(d.data).context("down descriptor")?;
-                // Up contains both trellises followed by up's scales. Down
-                // ends with the remaining scales. Copy each unique blob once,
-                // merging into one transfer when contiguous in memory.
-                ensure!(
-                    a.trellis_off == 0
-                        && b.trellis_off == 0
-                        && a.trellis_len == crate::exl3::trellis_bytes(LAT, FF, a.k2)
-                        && b.trellis_len == crate::exl3::trellis_bytes(FF, LAT, b.k2)
-                        && a.suh_off == a.trellis_len + b.trellis_len
-                        && a.svh_off == a.suh_off + 2 * LAT
-                        && b.suh_off == b.trellis_len + 2 * (LAT + FF)
-                        && b.svh_off == b.suh_off + 2 * FF
-                        && u.data.len() == a.svh_off + 2 * FF
-                        && d.data.len() == b.svh_off + 2 * LAT,
-                    "invalid EXL3 expert layout"
-                );
-                let off = u32::try_from(bytes)?;
-                let d_tail = &d.data[b.suh_off..];
-                if std::ptr::eq(u.data.as_ptr().wrapping_add(u.data.len()), d_tail.as_ptr()) {
-                    // SAFETY: both slices lie within the same contiguous mapped/arena expert slab.
-                    let combined = unsafe {
-                        std::slice::from_raw_parts(u.data.as_ptr(), u.data.len() + d_tail.len())
-                    };
-                    copies.push((bytes, combined));
-                    bytes += combined.len();
-                } else {
-                    copies.push((bytes, u.data));
-                    bytes += u.data.len();
-                    copies.push((bytes, d_tail));
-                    bytes += d_tail.len();
+                let (u, d) = (m.up.expert_host(e, cfg.n_expert), m.down.expert_host(e, cfg.n_expert));
+                let [a, b] = experts::layout(u.data, d.data).context("invalid EXL3 expert layout")?;
+                jobs.push(experts::Job { at: bytes as u64, k2: [a.k2, b.k2], pairs: Vec::with_capacity(n) });
+                for part in [u.data, &d.data[b.suh_off..]] {
+                    copies.push((bytes, part));
+                    bytes += part.len();
                 }
-                let idx = staged.len();
-                staged.push((off, a.k2 as u32, b.k2 as u32, Vec::with_capacity(n)));
-                by_exp[e] = Some(idx);
-                idx
+                bytes = bytes.next_multiple_of(256);
+                by_exp[e] = Some(jobs.len() - 1);
+                jobs.len() - 1
             };
-            staged[idx].3.push((tok, weight));
-        }
-
-        let mut groups_u32 = Vec::with_capacity(staged.len() * 6);
-        let mut pairs_u32 = Vec::with_capacity(p * 3);
-        let mut first = 0u32;
-        let mut n_groups = 0usize;
-        for (off, ku, kd, members) in staged {
-            for chunk in members.chunks(4) {
-                let g_idx = n_groups as u32;
-                let count = chunk.len() as u32;
-                groups_u32.extend([off, ku, kd, first, count, 0u32]);
-                for &(tok, weight) in chunk {
-                    pairs_u32.extend([g_idx, tok as u32, weight.to_bits()]);
-                }
-                first += count;
-                n_groups += 1;
-            }
-        }
-        if groups_u32.len() * 4 > self.groups.len() {
-            self.groups = gpu.alloc(groups_u32.len() * 4)?;
+            jobs[idx].pairs.push((tok, weight));
         }
         if self.weights.len() < bytes {
             self.weights = gpu.alloc(bytes)?;
         }
+        for j in &mut jobs { j.at += self.weights.addr(); }
         let be: &dyn Backend = gpu;
         for (off, slice) in copies {
             be.htod(slice, &self.weights, off)?;
         }
-        be.put(&groups_u32, &self.groups, 0)?;
-        be.put(&pairs_u32, &self.pairs, 0)?;
-        let w = self.weights.addr();
-        let g = self.groups.addr();
-        let pr = self.pairs.addr();
-        let x = self.x.addr();
-        let y = self.y.addr();
         let latent = io.addr() + (4 * n * cfg.n_expert) as u64;
-        launch!(gpu, self.input, LAT / 128, p, 128, w, g, pr, latent, x);
-        launch!(gpu, self.project, FF / 16, n_groups, 128, w, g, x, y, 0i32);
-        launch!(gpu, self.mid, FF / 128, p, 128, w, g, pr, y);
-        launch!(gpu, self.project, LAT / 16, n_groups, 128, w, g, y, x, 1i32);
-        launch!(
-            gpu,
-            self.reduce,
-            LAT / 128,
-            n,
-            128,
-            w,
-            g,
-            pr,
-            x,
-            out.addr(),
-            p as i32
-        );
-        Ok(())
+        experts::run(gpu, &mut self.meta, self.work.addr(), latent, out.addr(), n, &mut jobs, self.max_pairs)
     }
 }
 
@@ -503,9 +416,9 @@ pub(super) fn check_checkpoint(model: &mut Model<'_>) -> Result<()> {
             let mut want = vec![0.; 2 * LAT];
             for &(tok, e, w) in routes {
                 let base = tok * LAT;
-                let mut a = rows(&m.up.expert_host(e, cfg.n_expert), &x[base..base + LAT]);
+                let mut a = exact(&m.up.expert_host(e, cfg.n_expert), &x[base..base + LAT]);
                 activate(&mut a);
-                let b = rows(&m.down.expert_host(e, cfg.n_expert), &a);
+                let b = exact(&m.down.expert_host(e, cfg.n_expert), &a);
                 for j in 0..LAT {
                     want[base + j] += b[j] * w;
                 }
@@ -535,9 +448,9 @@ pub(super) fn check_checkpoint(model: &mut Model<'_>) -> Result<()> {
     let got_partial = be.get::<f32>(&out, 0, 2 * LAT)?;
     let mut want0 = vec![0.; LAT];
     for &(_, e, w) in &partial_routes {
-        let mut a = rows(&m.up.expert_host(e, cfg.n_expert), &x[..LAT]);
+        let mut a = exact(&m.up.expert_host(e, cfg.n_expert), &x[..LAT]);
         activate(&mut a);
-        let b = rows(&m.down.expert_host(e, cfg.n_expert), &a);
+        let b = exact(&m.down.expert_host(e, cfg.n_expert), &a);
         for j in 0..LAT {
             want0[j] += b[j] * w;
         }

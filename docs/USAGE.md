@@ -350,7 +350,7 @@ flags work with the Qwen-family models only.
 | `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
 | `--no-fused` | off | Uses the two-pass CPU expert path. |
 | `--overlap on` or `--overlap off` | on | Run independent CPU and GPU branches concurrently or sequentially during prefill and decode. The flag leaves placement and thread counts unchanged. Models with no split work are unaffected. |
-| `--exl3-dense native` or `--exl3-dense q8_0` | `native` on CUDA, else `q8_0` | How a NemoChonk Nano `.basalt` pack's dense EXL3 projections are held: as stored (less VRAM; CUDA or CPU) or converted to Q8_0 at load (faster decode) |
+| `--exl3-dense native` or `--exl3-dense q8_0` | `native` on CUDA, else `q8_0` | How a NemoChonk Nano `.basalt` pack's dense EXL3 projections are held: as stored (less VRAM and faster prompts; CUDA or CPU) or converted to Q8_0 at load (faster decode) |
 | `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
 | `--llama-numerics` | off | Matches llama.cpp's numerics for parity runs. Slower. |
 

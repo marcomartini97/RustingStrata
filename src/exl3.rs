@@ -45,7 +45,7 @@ pub const fn dense_bytes(n_in: usize, n_out: usize, k2: u8) -> usize {
 }
 
 /// Descriptor for one zero-copy EXL3 matrix slice embedded inside a larger mmapped blob.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exl3Slice {
     pub k2: u8,
     /// Offset of `trellis` relative to the start of the `Mat::data` slice (always 0 for direct slices).
@@ -276,6 +276,8 @@ mod simd {
     });
 
     pub(super) fn available() -> bool {
+        #[cfg(test)]
+        if super::EXACT.load(std::sync::atomic::Ordering::Relaxed) { return false; }
         is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vbmi2")
     }
@@ -489,6 +491,10 @@ pub fn matmul(
     }
     matmul_scalar(spec, data, cols, rows, x, n_tokens, out, scale, |_| {})
 }
+
+/// Makes the CPU use `matmul_scalar`, as the reference of a test that runs alone.
+#[cfg(test)]
+pub(crate) static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Buffers of `expert`, one per thread.
 #[derive(Default)]

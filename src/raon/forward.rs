@@ -760,6 +760,8 @@ impl<'a> RaonModel<'a> {
                     list.push((*sg, *su, *sd, 1.0));
                 }
                 let mut y = run_experts(&list, cur, gb, vb, n);
+                crate::deepseek::mat::follow_routing(&list.iter().filter(|e| e.0.gpu.is_none() || e.1.gpu.is_none() || e.2.gpu.is_none())
+                    .map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>());
                 if !fold_shared && let Some((sg, _, sd)) = shared {
                     let nf = sg.rows;
                     let gu = shared_gu.unwrap();

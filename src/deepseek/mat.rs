@@ -193,6 +193,22 @@ pub(crate) mod dev {
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
     #[allow(dead_code)]
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
+    /// One matrix of an expert slot (`Dev::add_slots`).
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) struct SlotMat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub len: usize, pub exl3: Option<crate::exl3::Exl3Slice> }
+
+    /// An expert slot: the matrices behind each other. Those of an EXL3 expert overlap as in the file: the first one's
+    /// scales follow the second one's trellis.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) struct SlotShape { pub mats: [SlotMat; 2] }
+
+    impl SlotShape {
+        fn at(&self, k: usize) -> usize {
+            if k == 0 { 0 } else { self.mats[0].exl3.map_or(self.mats[0].len.next_multiple_of(CHUNK_ALIGN), |e| e.trellis_len) }
+        }
+        pub fn bytes(&self) -> usize { (self.at(1) + self.mats[1].len).next_multiple_of(CHUNK_ALIGN) }
+    }
+
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -617,6 +633,41 @@ pub(crate) mod dev {
         let mut p = [0usize; 2];
         for _ in 0..8 { let d = least_promised(&p, &[40 * gb, 40 * gb]).unwrap(); p[d] += gb; }
         assert_eq!(p, [4 * gb, 4 * gb]);
+    }
+    /// Experts of three matrices fill the budget first come, first served; ones used more then take the slots of
+    /// ones that are not, whole, and the slots hold their bytes.
+    #[test]
+    #[ignore = "run alone with STRATA_DS_GPU=1"]
+    fn missed_experts_take_the_slots_of_unused_ones() {
+        let (rows, cols, n) = (64usize, 256usize, 60usize);
+        let bytes: Vec<u8> = (0..3 * n * rows * cols * 4).map(|i| (i * 31 + i / 977) as u8 & 0x3f).collect();
+        let len = rows * cols * 4;
+        let stack = |k: usize| Mat { data: &bytes[k * n * len..(k + 1) * n * len], ty: GgmlType::F32, rows: rows * n, cols, scale: 1.0, cpu: false, gpu: None, expert_stride: 0, nvfp4_scale_off: None };
+        let all = [stack(0), stack(1), stack(2)];
+        const ROOM: usize = 20;
+        {
+            let mut d = get().expect("a GPU").lock().unwrap();
+            d.parts.truncate(1);
+            d.parts[0].budget = d.parts[0].bytes + 3 * ROOM * len;
+        }
+        let pick = |e: usize| -> Vec<Mat> { all.iter().map(|m| m.expert_opt(e, n, false)).collect() };
+        let missed = |e: usize| { let m = pick(e); if m.iter().any(|m| m.gpu.is_none()) { vec![m] } else { vec![] } };
+        for e in 0..n { super::follow_routing(&missed(e)); }
+        assert!((0..n).all(|e| missed(e).is_empty() == (e < ROOM)));
+        // The text moves on to the last ten.
+        for _ in 0..40 { for e in n - 10..n { super::follow_routing(&missed(e)); } }
+        assert!((n - 10..n).all(|e| missed(e).is_empty()), "used experts did not get slots");
+        assert_eq!((0..n).filter(|&e| pick(e).iter().all(|m| m.gpu.is_some())).count(), ROOM, "experts lost only part of their slots");
+        let d = get().unwrap().lock().unwrap();
+        for e in 0..n {
+            for m in &all {
+                let m = m.expert_host(e, n);
+                let Some(&p) = d.ex.get(&(m.data.as_ptr() as usize)) else { continue };
+                let t = d.tensor(d.exs[p].0);
+                let got: Vec<u8> = d.parts[0].be.get(&Buf::new(t.ptr, len, ()), 0, len).unwrap();
+                assert!(got == m.data, "expert {e}: the slot holds other bytes");
+            }
+        }
     }
     #[test]
     fn admit_victims_stay_on_one_gpu() {
@@ -1120,25 +1171,25 @@ pub(crate) mod dev {
         }
         /// `n` slots on GPU `d`, each for two matrices given as (type, rows, columns, bytes): the ids of each slot's
         /// tensors, empty until `write_slot`. The slots are one allocation, freed by `drop_slots`.
-        pub(crate) fn add_slots(&mut self, d: usize, n: usize, mats: [(GgmlType, usize, usize, usize); 2]) -> Option<Vec<[u32; 2]>> {
-            let at = mats[0].3.next_multiple_of(CHUNK_ALIGN);
-            let stride = at + mats[1].3.next_multiple_of(CHUNK_ALIGN);
+        pub(crate) fn add_slots(&mut self, d: usize, n: usize, slot: &SlotShape) -> Option<Vec<[u32; 2]>> {
             let p = &mut self.parts[d];
-            let b = p.be.alloc(n * stride).ok()?;
+            let b = p.be.alloc(n * slot.bytes()).ok()?;
             Some((0..n).map(|i| {
-                let mut o = i * stride;
-                mats.map(|(ty, rows, cols, len)| {
-                    let view = Buf::new(b.addr() + o as u64, len, b.clone());
-                    o += at;
-                    (d as u32) << SHIFT | take_ts(&mut p.ts, &mut p.free_ts, GpuTensor::new(ty, rows, cols, view)) as u32
+                let mut k = 0;
+                slot.mats.map(|m| {
+                    let view = Buf::new(b.addr() + (i * slot.bytes() + slot.at(k)) as u64, m.len, b.clone());
+                    k += 1;
+                    let mut t = GpuTensor::new(m.ty, m.rows, m.cols, view);
+                    t.exl3 = m.exl3;
+                    (d as u32) << SHIFT | take_ts(&mut p.ts, &mut p.free_ts, t) as u32
                 })
             }).collect())
         }
-        /// Replace the matrix in a slot. The copy follows the work already queued.
-        pub(crate) fn write_slot(&self, id: u32, data: &[u8]) -> anyhow::Result<()> {
+        /// Replace the matrix in a slot, from byte `from` on. The copy follows the work already queued.
+        pub(crate) fn write_slot(&self, id: u32, data: &[u8], from: usize) -> anyhow::Result<()> {
             let t = self.tensor(id);
-            anyhow::ensure!(t.bytes() == data.len(), "expert slot of {} bytes, matrix of {}", t.bytes(), data.len());
-            self.parts[gpu_of(id)].be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0)
+            anyhow::ensure!(t.room() == data.len(), "expert slot of {} bytes, matrix of {}", t.room(), data.len());
+            self.parts[gpu_of(id)].be.htod(&data[from..], &Buf::new(t.ptr, data.len(), ()), from)
         }
         /// Free all slots of one `add_slots` call. Nothing queued later may use them.
         pub(crate) fn drop_slots(&mut self, d: usize, slots: &[[u32; 2]]) -> anyhow::Result<()> {
@@ -1420,34 +1471,35 @@ pub(crate) mod dev {
         /// as much as the CPU takes for several experts, so a slot changes hands only for a lasting difference.
         /// The victim's slots were not touched in the last 96 lookups and the caller has synchronised the queue, so no
         /// kernel still reads them. Returns the index of the candidate that now is resident.
-        pub fn admit(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<usize> {
+        pub fn admit<'a, C: AsRef<[(&'a [u8], GgmlType, usize, usize, f32)]>>(&mut self, cands: &[C]) -> Option<usize> {
             self.reclaim();
             let mut best: Option<(usize, f32)> = None;
             for (i, c) in cands.iter().enumerate() {
-                let n = self.seen.entry(c[0].0.as_ptr() as usize).or_insert(0.0);
+                let n = self.seen.entry(c.as_ref()[0].0.as_ptr() as usize).or_insert(0.0);
                 *n += 1.0;
                 if best.is_none_or(|b| *n > b.1) { best = Some((i, *n)); }
             }
             let (i, count) = best?;
+            let cand = cands[i].as_ref();
             // Even a zero-frequency victim needs a lead of more than one.
             if count <= 1.0 { return None; }
             let now = self.now;
             // The coldest slot of each matrix's shape that is free to overwrite, on `gpu`: with several GPUs all the
             // matrices of the candidate end up on the GPU of the first one placed (resident or victim), so an expert's
             // GEMVs stay on one card.
-            let victim = |s: &Self, ty: GgmlType, rows: usize, cols: usize, not: Option<usize>, gpu: Option<usize>| {
+            let victim = |s: &Self, ty: GgmlType, rows: usize, cols: usize, not: &[(usize, &[u8])], gpu: Option<usize>| {
                 coldest(s.exs.iter().enumerate().map(|(p, e)| (p, gpu_of(e.0), e.3)), gpu, count, |p| {
                     let (id, key, time, _) = s.exs[p];
-                    if time + 96 > now || Some(p) == not { return false; }
+                    if time + 96 > now || not.iter().any(|n| n.0 == p) { return false; }
                     let t = s.tensor(id);
                     t.ty == ty && t.rows == rows && t.cols == cols && !s.pinned.contains(&key)
                 })
             };
-            let mut gpu = cands[i].iter().find_map(|m| self.ex.get(&(m.0.as_ptr() as usize)).map(|&p| gpu_of(self.exs[p].0)));
-            let mut plan = vec![];
-            for &(data, ty, rows, cols, _) in &cands[i] {
+            let mut gpu = cand.iter().find_map(|m| self.ex.get(&(m.0.as_ptr() as usize)).map(|&p| gpu_of(self.exs[p].0)));
+            let mut plan: Vec<(usize, &[u8])> = vec![];
+            for &(data, ty, rows, cols, _) in cand {
                 if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
-                let (p, d, _) = victim(self, ty, rows, cols, plan.first().map(|&(p, _)| p), gpu)?;
+                let (p, d, _) = victim(self, ty, rows, cols, &plan, gpu)?;
                 gpu = Some(d);
                 plan.push((p, data));
             }
@@ -1455,7 +1507,7 @@ pub(crate) mod dev {
                 let (id, old, _, c) = self.exs[p];
                 let (be, t) = (&self.parts[gpu_of(id)].be, self.tensor(id));
                 if data.len() > t.bytes() || be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return None; }
-                let scale = cands[i].iter().find(|m| std::ptr::eq(m.0, data)).unwrap().4;
+                let scale = cand.iter().find(|m| std::ptr::eq(m.0, data)).unwrap().4;
                 self.parts[gpu_of(id)].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
                 self.ex.remove(&old);
                 self.seen.insert(old, c);
@@ -2802,6 +2854,18 @@ pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
+/// The experts of a layer that ran on the CPU for want of a VRAM slot, each with all its matrices: the most used one
+/// takes the slots of an expert used less (`Dev::admit`), so the ones in VRAM follow the routing. Call it with the
+/// layer's results read back. `STRATA_DS_LUT=0` and `--fixed-experts` keep the experts where they are.
+pub fn follow_routing(missed: &[Vec<Mat>]) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if missed.is_empty() || *OFF.get_or_init(|| std::env::var("STRATA_DS_LUT").as_deref() == Ok("0")
+        || std::env::var_os("STRATA_FIXED_EXPERTS").is_some()) { return; }
+    let Some(d) = dev::get() else { return };
+    let cands: Vec<Vec<_>> = missed.iter().map(|e| e.iter().map(|m| (m.data, m.ty, m.rows, m.cols, m.scale)).collect()).collect();
+    d.lock().unwrap().admit(&cands);
+}
+
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
 /// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged

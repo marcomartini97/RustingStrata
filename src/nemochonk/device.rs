@@ -1,5 +1,6 @@
 //! Keep Nano's recurrent state on CUDA or Vulkan when every projection of the layer is resident.
 //! Only the normalized input and projected output cross PCIe per layer.
+use crate::cuda::exl3::experts;
 use super::*;
 use crate::{
     backend::{Backend, Buf},
@@ -941,6 +942,8 @@ struct PipePart {
     exp_stage_slot: usize,
     exp_work: Buf,
     exp_meta: Buf,
+    /// The model has routed EXL3 experts and this GPU runs them.
+    exl3: bool,
 }
 
 impl PipePart {
@@ -962,6 +965,11 @@ pub(super) struct GpuPipe {
 
 /// Hidden rows of GPU experts computed at once in a prompt chunk (64 MiB).
 const ACT_ROWS: usize = 4096;
+
+fn exl3_job(dev: &dev::Dev, (up, down): (u32, u32), pairs: Vec<(usize, f32)>) -> experts::Job {
+    let t = dev.tensor(up);
+    experts::Job { at: t.ptr, k2: [t, dev.tensor(down)].map(|t| t.exl3.map_or(0, |e| e.k2)), pairs }
+}
 
 /// One expert assigned to the GPU for a prompt chunk.
 pub(super) struct GpuExpertJob<'a> {
@@ -1032,6 +1040,8 @@ impl GpuPipe {
             });
         }
         let head_off = push_read(&mut flat, head);
+        let has_exl3 = layers.iter().filter_map(|l| l.ffn.as_ref()?.moe.as_ref())
+            .any(|m| m.up.ty == crate::quant::GgmlType::EXL3);
         let empty = Buf::new(0, 0, ());
         let mut parts = Vec::with_capacity(n_parts);
         for (card, &used) in active.iter().enumerate() {
@@ -1042,6 +1052,9 @@ impl GpuPipe {
             let be = &*dev.parts[card].be;
             let hc = be.alloc(4 * flat.len()).ok()?;
             be.put(&flat, &hc, 0).ok()?;
+            let exl3 = has_exl3 && be.cuda_gpu().is_some_and(|gpu| {
+                experts::prepare(gpu).map_err(|e| crate::say!("NemoChonk: EXL3 experts stay on the CPU ({e:#})")).is_ok()
+            });
             parts.push(Some(PipePart {
                 hc,
                 cap: 0,
@@ -1055,6 +1068,7 @@ impl GpuPipe {
                 exp_stage_slot: 0,
                 exp_work: empty.clone(),
                 exp_meta: empty.clone(),
+                exl3,
             }));
         }
         Some(Self {
@@ -1164,7 +1178,9 @@ impl GpuPipe {
     pub(super) fn reserve_experts(&mut self, dev: &dev::Dev, n: usize, k: usize) -> Result<()> {
         for (card, slot) in self.parts.iter_mut().enumerate() {
             let Some(pp) = slot.as_mut() else { continue };
-            let need = 4 * (n * LAT + ACT_ROWS.min(n * k) * FF + n * k * LAT).next_multiple_of(1024);
+            let rows = ACT_ROWS.min(n * k);
+            let work = if pp.exl3 { rows * experts::SCRATCH } else { rows * FF + n * k * LAT };
+            let need = 4 * (n * LAT + work).next_multiple_of(1024);
             if pp.exp_work.len() < need {
                 pp.exp_work = Buf::new(0, 0, ());
                 pp.exp_work = dev.parts[card].be.alloc(need)?;
@@ -1923,6 +1939,14 @@ impl GpuPipe {
         if jobs.is_empty() {
             return Ok(false);
         }
+        if up_ty == crate::quant::GgmlType::EXL3 {
+            let jobs = jobs.iter().map(|j| {
+                let ids = j.resident.context("EXL3 experts are not streamed")?;
+                Ok(exl3_job(dev, ids, j.pairs.iter().map(|&(t, _, w)| (t, w)).collect()))
+            }).collect::<Result<Vec<_>>>()?;
+            self.launch_exl3(dev, il, jobs, n, n_expert)?;
+            return Ok(true);
+        }
         let card = self.layer_card[il];
         let pp = self.parts[card].as_mut().unwrap();
         let be = &*dev.parts[card].be;
@@ -2145,6 +2169,24 @@ impl GpuPipe {
         be.get(&self.parts[card].as_ref().unwrap().exp_work, 0, LAT)
     }
 
+    /// Whether every GPU of the model runs routed EXL3 experts.
+    pub(super) fn runs_exl3(&self) -> bool { self.parts.iter().flatten().all(|p| p.exl3) }
+
+    /// Queue EXL3 experts in VRAM for `n` tokens. The weighted sums start `exp_work`, as for the other types.
+    fn launch_exl3(&mut self, dev: &dev::Dev, il: usize, mut jobs: Vec<experts::Job>, n: usize, n_expert: usize) -> Result<()> {
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_mut().unwrap();
+        let gpu = dev.parts[card].be.cuda_gpu().context("EXL3 experts need CUDA")?;
+        // [sum | scratch of the pairs]
+        let need = 4 * (n * LAT + experts::scratch_rows(&jobs, ACT_ROWS) * experts::SCRATCH);
+        if pp.exp_work.len() < need {
+            pp.exp_work = Buf::new(0, 0, ());
+            pp.exp_work = gpu.alloc(need.next_multiple_of(4096))?;
+        }
+        let (sum, latent) = (pp.exp_work.addr(), pp.io.addr() + (4 * n * n_expert) as u64);
+        experts::run(gpu, &mut pp.exp_meta, sum + (4 * n * LAT) as u64, latent, sum, n, &mut jobs, ACT_ROWS)
+    }
+
     /// Queue the routed experts of a decoded token that are in VRAM on layer `il`'s GPU, reading `latent` in `pp.io`.
     /// Their weighted sum stays at the start of `exp_work` for `finish_moe`, so nothing is read back. `experts`: the
     /// tensors of the up and down projection, and the weight.
@@ -2157,6 +2199,10 @@ impl GpuPipe {
     ) -> Result<()> {
         if experts.is_empty() {
             return Ok(());
+        }
+        if dev.tensor(experts[0].0.0).ty == crate::quant::GgmlType::EXL3 {
+            let jobs: Vec<_> = experts.iter().map(|&(ids, w)| exl3_job(dev, ids, vec![(0, w)])).collect();
+            return self.launch_exl3(dev, il, jobs, 1, n_expert);
         }
         let card = self.layer_card[il];
         let pp = self.parts[card].as_mut().unwrap();

@@ -814,7 +814,13 @@ On CUDA the routed experts fill all VRAM that the other weights and the scratch 
 `STRATA_DS_GPU_FRACTION` says. The server counts which experts are used, across all layers, and every 8 decoded tokens
 swaps the least used ones in VRAM for more used ones. Before a prompt chunk or an image that needs the room it gives
 VRAM back, and takes it again afterwards. `STRATA_NEMO_VRAM_RESERVE_MIB` (448) is what stays free, and
-`STRATA_NEMO_GPU_EXPS=N` caps the experts at about N per layer. EXL3 experts (`.basalt` packs) stay on the CPU.
+`STRATA_NEMO_GPU_EXPS=N` caps the experts at about N per layer. This holds for GGUF experts and for the EXL3 experts of
+`.basalt` packs, which have a width each and run on the GPU straight from the trellis. Only GGUF experts are also
+streamed to the GPU for a prompt.
+
+Hy4, Kolibri, GigaChat 4, Raon and Gemma 4 fill their weight budget with experts first come, first served. In decode, an
+expert that keeps running on the CPU then takes the slots of one used less, at most one per layer and token.
+`STRATA_DS_LUT=0` or `--fixed-experts` turns that off.
 
 A model larger than RAM uses the same counts for its host cache: the most used experts are in VRAM, the next ones in
 RAM and the rest on disk.

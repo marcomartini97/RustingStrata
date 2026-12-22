@@ -73,11 +73,8 @@ __device__ __forceinline__ float hadamard(float v, float* tmp) {
     return v * 0.08838834764831845f;
 }
 
-// sc[t]: a power of two that keeps every transformed activation of row t inside fp16 (|H v| <= sqrt(128) max|v|).
-extern "C" __global__ void exl3_scale(const float* x, int xs, const u16* suh, float* sc, int cols) {
-    int t = blockIdx.x;
-    float m = 0.f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) m = fmaxf(m, fabsf(x[(size_t)t * xs + i] * unpack(suh[i])));
+// The scale of `exl3_scale` from the largest magnitude each of a block's 256 threads saw.
+__device__ __forceinline__ void power(float m, float* sc) {
     for (int s = 16; s; s /= 2) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, s));
     __shared__ float w[8];
     if (threadIdx.x % 32 == 0) w[threadIdx.x / 32] = m;
@@ -87,7 +84,15 @@ extern "C" __global__ void exl3_scale(const float* x, int xs, const u16* suh, fl
     // m in [2^e, 2^(e+1)) -> below 2^15 after the transform's factor of 11.3
     int e = (int)(__float_as_uint(m) >> 23) - 127;
     e = min(max(11 - e, -126), 127);
-    sc[t] = m > 0.f ? __uint_as_float((u32)(e + 127) << 23) : 1.f;
+    *sc = m > 0.f ? __uint_as_float((u32)(e + 127) << 23) : 1.f;
+}
+
+// sc[t]: a power of two that keeps every transformed activation of row t inside fp16 (|H v| <= sqrt(128) max|v|).
+extern "C" __global__ void exl3_scale(const float* x, int xs, const u16* suh, float* sc, int cols) {
+    int t = blockIdx.x;
+    float m = 0.f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) m = fmaxf(m, fabsf(x[(size_t)t * xs + i] * unpack(suh[i])));
+    power(m, sc + t);
 }
 
 // out = H(suh * x): floats when sc is null, else halves of sc[t] times it.
@@ -104,11 +109,11 @@ extern "C" __global__ void exl3_in(const float* x, int xs, const u16* suh, void*
 // bands of rows ids[b / 8] one after another and y is n_ids bands of 128.
 template <int K2, int NT>
 __device__ __forceinline__ void rows_k(const u32* w, const float* xt, float* y, int ys, int cols, int rows, int h, int g,
-                                       const u32* ids) {
+                                       const u32* ids, int t0) {
     typedef Group<K2> G;
     // A step's 256 activations are read once a block, a step ahead like the weights.
     __shared__ __align__(16) float sx[NT][256];
-    int b = blockIdx.x, t0 = blockIdx.y * 4, c = threadIdx.x / 16, slot = threadIdx.x % 16;
+    int b = blockIdx.x, c = threadIdx.x / 16, slot = threadIdx.x % 16;
     int n_it = cols / 16, ot = ids ? (int)(ids[b / 8] / 128) * 8 + b % 8 : b;
     const u32* rw = w + (size_t)ot * n_it * G::NW;
     float s[NT][2][2] = {};
@@ -196,11 +201,11 @@ __device__ __forceinline__ void mma16816(float* c, const u32* a, const u32* b) {
 // Half of the threads decode a step's 16 tiles and the other half load its activations, during the step before.
 template <int K2>
 __device__ __forceinline__ void gemm_k(const u32* w, const u16* xt, const float* sc, float* y, int ys, int nt, int cols,
-                                       int rows, int h, int g) {
+                                       int rows, int h, int g, int m0) {
     constexpr int BK = 64, P = BK + 8;
     __shared__ __align__(16) u16 xs[128 * P], ws[64 * P];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t = lane & 3;
-    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 128, cnt = min(128, nt - m0), n_it = cols / 16;
+    int n0 = blockIdx.x * 64, cnt = min(128, nt - m0), n_it = cols / 16;
     int wm = (warp >> 1) * 32, wn = (warp & 1) * 32, tt = tid % 16, c = tid / 16;
     u32 buf[32];
     auto fetch = [&](int kb) {
@@ -277,24 +282,106 @@ __device__ __forceinline__ void gemm_k(const u32* w, const u16* xt, const float*
 }
 #endif
 
+// The routed experts of NemoChonk's packs. A group is one expert, `offset` 16-byte units from `base`, with up to 4 or 128
+// of the pairs that use it; a pair is a token and the expert's weight for it. An expert is
+// [up trellis | down trellis | up suh, svh | down suh, svh]. `p0` and `g0` are a launch's first pair and group.
+constexpr int LAT = 768, FF = 4096;
+struct Set { u32 offset, ku, kd, first, count, pad; };
+struct Pair { u32 set, tok; float weight; };
+__device__ __forceinline__ const u32* trellis(const u8* base, const Set& g, int down) {
+    return (const u32*)(base + (size_t)g.offset * 16 + (down ? LAT * FF / 16 * g.ku : 0));
+}
+__device__ __forceinline__ const u16* scales(const u8* base, const Set& g) {
+    return (const u16*)(base + (size_t)g.offset * 16 + LAT * FF / 16 * (g.ku + g.kd));
+}
+// Of the latent times suh, or of hidden rows that have it.
+extern "C" __global__ void exl_scale(const u8* base, const Set* sets, const Pair* pairs, int p0, const float* x, float* sc, int hidden) {
+    int q = p0 + blockIdx.x;
+    float m = 0.f;
+    if (hidden) for (int i = threadIdx.x; i < FF; i += blockDim.x) m = fmaxf(m, fabsf(x[(size_t)q * FF + i]));
+    else {
+        const u16* suh = scales(base, sets[pairs[q].set]);
+        for (int i = threadIdx.x; i < LAT; i += blockDim.x) m = fmaxf(m, fabsf(x[(size_t)pairs[q].tok * LAT + i] * unpack(suh[i])));
+    }
+    power(m, sc + q);
+}
+extern "C" __global__ void exl_in(const u8* base, const Set* sets, const Pair* pairs, int p0, const float* latent, void* out, const float* sc) {
+    __shared__ float tmp[128];
+    int q = p0 + blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    float v = hadamard(latent[(size_t)pairs[q].tok * LAT + i] * unpack(scales(base, sets[pairs[q].set])[i]), tmp);
+    if (sc) ((u16*)out)[(size_t)q * LAT + i] = pack(v * sc[q]);
+    else ((float*)out)[(size_t)q * LAT + i] = v;
+}
+// Finishes the up projection, squares its soft-capped positive part and starts the down projection, whose transform
+// `exl_half` does when the scale has to be known first.
+extern "C" __global__ void exl_act(const u8* base, const Set* sets, const Pair* pairs, int p0, float* a, int half) {
+    __shared__ float tmp[128];
+    int q = p0 + blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    const u16* s = scales(base, sets[pairs[q].set]) + LAT;
+    float v = hadamard(a[(size_t)q * FF + i], tmp) * unpack(s[i]);
+    float t = 16.f * tanhf(fmaxf(v, 0.f) / 16.f);
+    v = t * t * unpack(s[FF + i]);
+    a[(size_t)q * FF + i] = half ? v : hadamard(v, tmp);
+}
+extern "C" __global__ void exl_half(int p0, const float* a, u16* out, const float* sc) {
+    __shared__ float tmp[128];
+    int q = p0 + blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    out[(size_t)q * FF + i] = pack(hadamard(a[(size_t)q * FF + i], tmp) * sc[q]);
+}
+// Finishes the down projections and adds them to their tokens' sums: token t has pairs order[start[t]..start[t + 1]].
+extern "C" __global__ void exl_reduce(const u8* base, const Set* sets, const Pair* pairs, const float* y, float* out,
+                                      const u32* start, const u32* order) {
+    __shared__ float tmp[128];
+    int t = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    float sum = out[(size_t)t * LAT + i];
+    for (u32 o = start[t]; o < start[t + 1]; o++) {
+        Pair p = pairs[order[o]];
+        sum = fmaf(hadamard(y[(size_t)order[o] * LAT + i], tmp) * unpack(scales(base, sets[p.set])[LAT + 2 * FF + i]), p.weight, sum);
+    }
+    out[(size_t)t * LAT + i] = sum;
+}
+
 #if __CUDA_ARCH__ >= 750
 #define GEMM_K(K2)                                                                                                       \
     extern "C" __global__ void exl3_gemm_##K2(const u32* w, const u16* xt, const float* sc, float* y, int ys, int nt,   \
                                               int cols, int rows, int h, int g) {                                        \
-        gemm_k<K2>(w, xt, sc, y, ys, nt, cols, rows, h, g);                                                              \
+        gemm_k<K2>(w, xt, sc, y, ys, nt, cols, rows, h, g, blockIdx.y * 128);                                                         \
+    }
+#define MANY_K(K2)                                                                                                      \
+    extern "C" __global__ void exl_many_##K2(const u8* base, const Set* sets, int g0, const u16* xt, const float* sc,   \
+                                             float* y, int down) {                                                      \
+        Set g = sets[g0 + blockIdx.y];                                                                                  \
+        int cols = down ? FF : LAT, rows = down ? LAT : FF;                                                             \
+        gemm_k<K2>(trellis(base, g, down), xt + (size_t)g.first * cols, sc + g.first, y + (size_t)g.first * rows, rows, \
+                   g.count, cols, rows, 1, 1, 0);                                                                       \
     }
 #else
 #define GEMM_K(K2)
+#define MANY_K(K2)
 #endif
+#define FEW_K(K2)                                                                                                       \
+    extern "C" __global__ void exl_few_##K2(const u8* base, const Set* sets, int g0, const float* x, float* y, int down) {\
+        Set g = sets[g0 + blockIdx.y];                                                                                  \
+        int cols = down ? FF : LAT, rows = down ? LAT : FF;                                                             \
+        const u32* w = trellis(base, g, down);                                                                          \
+        x += (size_t)g.first * cols;                                                                                    \
+        y += (size_t)g.first * rows;                                                                                    \
+        switch (g.count) {                                                                                              \
+            case 1: rows_k<K2, 1>(w, x, y, rows, cols, rows, 1, 1, 0, 0); break;                                        \
+            case 2: rows_k<K2, 2>(w, x, y, rows, cols, rows, 1, 1, 0, 0); break;                                        \
+            case 3: rows_k<K2, 3>(w, x, y, rows, cols, rows, 1, 1, 0, 0); break;                                        \
+            default: rows_k<K2, 4>(w, x, y, rows, cols, rows, 1, 1, 0, 0);                                              \
+        }                                                                                                               \
+    }
 #define RATE(K2)                                                                                                         \
     extern "C" __global__ void exl3_rows_##K2(const u32* w, const float* xt, float* y, int ys, int nt, int cols,         \
                                               int rows, int h, int g, const u32* ids) {                                  \
         switch (min(4, nt - (int)blockIdx.y * 4)) {                                                                      \
-            case 1: rows_k<K2, 1>(w, xt, y, ys, cols, rows, h, g, ids);     break;                                       \
-            case 2: rows_k<K2, 2>(w, xt, y, ys, cols, rows, h, g, ids);     break;                                       \
-            case 3: rows_k<K2, 3>(w, xt, y, ys, cols, rows, h, g, ids);     break;                                       \
-            default: rows_k<K2, 4>(w, xt, y, ys, cols, rows, h, g, ids);                                                 \
+            case 1: rows_k<K2, 1>(w, xt, y, ys, cols, rows, h, g, ids, blockIdx.y * 4); break;                                       \
+            case 2: rows_k<K2, 2>(w, xt, y, ys, cols, rows, h, g, ids, blockIdx.y * 4); break;                                       \
+            case 3: rows_k<K2, 3>(w, xt, y, ys, cols, rows, h, g, ids, blockIdx.y * 4); break;                                       \
+            default: rows_k<K2, 4>(w, xt, y, ys, cols, rows, h, g, ids, blockIdx.y * 4);                                               \
         }                                                             \
     }                                                                                                                    \
-    GEMM_K(K2)
+    GEMM_K(K2) MANY_K(K2) FEW_K(K2)
 RATE(2) RATE(3) RATE(4) RATE(5) RATE(6) RATE(7) RATE(8) RATE(10) RATE(12) RATE(14) RATE(16)

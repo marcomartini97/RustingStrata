@@ -386,6 +386,7 @@ impl<'a> Gemma4Model<'a> {
             dv
         };
         let (d, dv) = crate::overlap::join(on_card, on_cpu);
+        crate::deepseek::mat::follow_routing(&cpu_sel.iter().map(|e| vec![e.0, e.1]).collect::<Vec<_>>());
         let mut mlp_n = vec![0f32; n];
         rms_norm_w(&d[..n], l.post_ffw_norm_1.as_ref().expect("expert FFN has no post_ffw_norm_1"), eps, &mut mlp_n);
         self.tr("ffn_mlp", il as i32, &mlp_n);

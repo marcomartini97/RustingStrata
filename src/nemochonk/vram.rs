@@ -2,7 +2,7 @@
 //! routing table (`HostLookup`) that also ranks the RAM tier and is saved between runs. Every few tokens the least used
 //! experts make way for more used ones, and when K/V or scratch needs the room whole blocks of slots are given back.
 use super::{GpuExpTable, HostLookup, Layer, gpu_expert_ty};
-use crate::{deepseek::mat::dev, host_cache::HostCache, quant::GgmlType};
+use crate::{deepseek::mat::dev::{self, SlotMat, SlotShape}, host_cache::HostCache, quant::GgmlType};
 use anyhow::Result;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -19,7 +19,6 @@ const RESERVE: usize = 448 << 20;
 /// Kept free while an image is encoded: the vision encoder allocates its own buffers.
 const IMAGE_ROOM: usize = 1536 << 20;
 
-type Shape = (GgmlType, usize, usize, usize);
 /// An expert: its layer and its number.
 type Id = (usize, usize);
 
@@ -28,15 +27,18 @@ struct Slot {
     owner: Option<Id>,
 }
 
-/// Layers whose experts have the same types and shapes, so any of them fits any slot.
+/// Experts with the same types and shapes, so any of them fits any slot. A GGUF has one shape per layer, an EXL3 pack
+/// a width per expert.
 struct Class {
-    shape: [Shape; 2],
-    layers: Vec<usize>,
+    shape: SlotShape,
+    /// By layer, the numbers of its experts.
+    experts: Vec<(usize, Vec<u32>)>,
+    count: usize,
     blocks: Vec<Vec<Slot>>,
 }
 
 impl Class {
-    fn slot_bytes(&self) -> usize { self.shape.iter().map(|s| s.3.next_multiple_of(256)).sum() }
+    fn slot_bytes(&self) -> usize { self.shape.bytes() }
     fn slots(&self) -> usize { self.blocks.len() * BLOCK }
 }
 
@@ -61,10 +63,11 @@ pub(super) struct Vram {
 /// The experts of `class` outside VRAM that were used, most used first.
 fn wanted(class: &Class, tables: &[Option<Arc<Mutex<GpuExpTable>>>], lut: &HostLookup, limit: usize) -> Vec<(f32, Id)> {
     let mut v = Vec::new();
-    for &il in &class.layers {
+    for (il, experts) in &class.experts {
+        let il = *il;
         let t = tables[il].as_ref().unwrap().lock().unwrap();
-        v.extend(t.exps.iter().enumerate().filter(|(_, x)| x.is_none())
-            .map(|(e, _)| (lut.score(il, e), (il, e))).filter(|x| x.0 > 0.0));
+        v.extend(experts.iter().map(|&e| e as usize).filter(|&e| t.exps[e].is_none())
+            .map(|e| (lut.score(il, e), (il, e))).filter(|x| x.0 > 0.0));
     }
     let order = |a: &(f32, Id), b: &(f32, Id)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
     if v.len() > limit { v.select_nth_unstable_by(limit, order); v.truncate(limit); }
@@ -73,24 +76,46 @@ fn wanted(class: &Class, tables: &[Option<Arc<Mutex<GpuExpTable>>>], lut: &HostL
 }
 
 impl Vram {
-    pub(super) fn new(layers: &[Layer], cards: &[usize], n_expert: usize, per_layer: Option<usize>) -> Option<Self> {
+    pub(super) fn new(layers: &[Layer], cards: &[usize], n_expert: usize, per_layer: Option<usize>, exl3: bool) -> Option<Self> {
         let mut by_card: Vec<Card> = Vec::new();
         let mut tables = vec![None; layers.len()];
         for (il, l) in layers.iter().enumerate() {
             let Some(m) = l.ffn.as_ref().and_then(|f| f.moe.as_ref()) else { continue };
             if !gpu_expert_ty(m.up.ty) || !gpu_expert_ty(m.down.ty) || m.up.scale != 1.0 || m.down.scale != 1.0 { continue; }
-            let shape = [m.up, m.down].map(|w| { let x = w.expert_host(0, n_expert); (x.ty, x.rows, x.cols, x.data.len()) });
+            let mats = |e: usize| [m.up, m.down].map(|w| w.expert_host(e, n_expert));
+            let shape = |e: usize, exl3: [Option<_>; 2]| {
+                let mut k = 0;
+                SlotShape { mats: mats(e).map(|x| { k += 1; SlotMat { ty: x.ty, rows: x.rows, cols: x.cols, len: x.data.len(), exl3: exl3[k - 1] } }) }
+            };
+            let mut shapes: Vec<(SlotShape, Vec<u32>)> = Vec::new();
+            if m.up.ty == GgmlType::EXL3 || m.down.ty == GgmlType::EXL3 {
+                if !exl3 || m.up.ty != m.down.ty { continue; }
+                let all: Option<Vec<_>> = (0..n_expert).map(|e| { let [u, d] = mats(e); crate::cuda::exl3::experts::layout(u.data, d.data) }).collect();
+                let Some(all) = all else { continue };
+                for (e, s) in all.into_iter().enumerate() {
+                    let s = shape(e, s.map(Some));
+                    match shapes.iter_mut().find(|x| x.0 == s) {
+                        Some(x) => x.1.push(e as u32),
+                        None => shapes.push((s, vec![e as u32])),
+                    }
+                }
+            } else {
+                shapes.push((shape(0, [None; 2]), (0..n_expert as u32).collect()));
+            }
             tables[il] = Some(Arc::clone(&m.gpu_exps));
             let at = by_card.iter().position(|c| c.card == cards[il]).unwrap_or_else(|| {
                 by_card.push(Card { card: cards[il], classes: vec![], limit: 0 });
                 by_card.len() - 1
             });
             let card = &mut by_card[at];
-            card.limit = card.limit.saturating_add(per_layer.unwrap_or(n_expert).min(n_expert)
-                * shape.iter().map(|s| s.3.next_multiple_of(256)).sum::<usize>());
-            match card.classes.iter_mut().find(|c| c.shape == shape) {
-                Some(c) => c.layers.push(il),
-                None => card.classes.push(Class { shape, layers: vec![il], blocks: vec![] }),
+            let bytes: usize = shapes.iter().map(|(s, e)| s.bytes() * e.len()).sum();
+            card.limit += bytes / n_expert * per_layer.unwrap_or(n_expert).min(n_expert);
+            for (shape, experts) in shapes {
+                let count = experts.len();
+                match card.classes.iter_mut().find(|c| c.shape == shape) {
+                    Some(c) => { c.experts.push((il, experts)); c.count += count; }
+                    None => card.classes.push(Class { shape, experts: vec![(il, experts)], count, blocks: vec![] }),
+                }
             }
         }
         let mib = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
@@ -125,17 +150,19 @@ impl Vram {
         if let Some(old) = old { self.clear(old); }
         let m = layers[new.0].ffn.as_ref().unwrap().moe.as_ref().unwrap();
         let data = [m.up, m.down].map(|w| w.expert_host(new.1, self.n_expert).data);
+        // Down's trellis arrives with the up projection of an EXL3 expert.
+        let from = [0, self.cards[ci].classes[k].shape.mats[1].exl3.map_or(0, |e| e.suh_off)];
         if let Some(h) = host {
             let (copies, _pins) = h.fetch(&data, &[true; 2]);
-            for (&(bytes, pending), id) in copies.iter().zip(ids) {
+            for ((&(bytes, pending), id), from) in copies.iter().zip(ids).zip(from) {
                 if let Some(p) = pending { crate::host_cache::wait(p); }
-                dev.write_slot(id, bytes)?;
+                dev.write_slot(id, bytes, from)?;
             }
             drop((copies, _pins));
             // VRAM serves it now: RAM is better used for one that is not there.
             h.demote(data.iter().map(|d| d.as_ptr() as usize));
         } else {
-            for (d, id) in data.iter().zip(ids) { dev.write_slot(id, d)?; }
+            for ((d, id), from) in data.iter().zip(ids).zip(from) { dev.write_slot(id, d, from)?; }
         }
         self.cards[ci].classes[k].blocks[b][s].owner = Some(new);
         let mut t = self.tables[new.0].as_ref().unwrap().lock().unwrap();
@@ -147,7 +174,7 @@ impl Vram {
     /// Allocate a block for class `k`. False when the GPU has no room after all.
     fn grow(&mut self, dev: &mut dev::Dev, ci: usize, k: usize) -> bool {
         let c = &mut self.cards[ci];
-        let Some(ids) = dev.add_slots(c.card, BLOCK, c.classes[k].shape) else { return false };
+        let Some(ids) = dev.add_slots(c.card, BLOCK, &c.classes[k].shape) else { return false };
         c.classes[k].blocks.push(ids.into_iter().map(|ids| Slot { ids, owner: None }).collect());
         true
     }
@@ -193,7 +220,7 @@ impl Vram {
     /// slots.
     fn hungriest(&self, ci: usize, lut: &HostLookup) -> Option<(f32, usize)> {
         let c = &self.cards[ci];
-        let open = |k: &Class| k.layers.len() * self.n_expert >= k.slots() + BLOCK;
+        let open = |k: &Class| k.count >= k.slots() + BLOCK;
         let gain = |k: &Class| {
             let empty = k.blocks.iter().flatten().filter(|s| s.owner.is_none()).count();
             wanted(k, &self.tables, lut, empty + BLOCK).iter().skip(empty).map(|x| x.0).sum::<f32>() / k.slot_bytes() as f32
@@ -201,7 +228,7 @@ impl Vram {
         let best = c.classes.iter().enumerate().filter(|(_, k)| open(k)).map(|(i, k)| (gain(k), i))
             .max_by(|a, b| a.0.total_cmp(&b.0))?;
         if best.0 > 0.0 { return Some(best); }
-        let share = |k: &Class| (k.slots() + BLOCK) as f32 / (k.layers.len() * self.n_expert) as f32;
+        let share = |k: &Class| (k.slots() + BLOCK) as f32 / k.count as f32;
         c.classes.iter().enumerate().filter(|(_, k)| open(k))
             .min_by(|(_, a), (_, b)| share(a).total_cmp(&share(b))).map(|(i, _)| (0.0, i))
     }
@@ -270,7 +297,7 @@ impl Vram {
                 let data = w.expert_host(e, self.n_expert).data;
                 let t = dev.tensor(id);
                 let buf = crate::backend::Buf::new(t.ptr, data.len(), ());
-                let got = dev.parts[self.cards.iter().find(|c| c.classes.iter().any(|k| k.layers.contains(&il))).unwrap().card]
+                let got = dev.parts[self.cards.iter().find(|c| c.classes.iter().any(|k| k.experts.iter().any(|x| x.0 == il))).unwrap().card]
                     .be.get::<u8>(&buf, 0, data.len())?;
                 anyhow::ensure!(got == data, "expert {e} of layer {il}: the slot holds other bytes");
             }

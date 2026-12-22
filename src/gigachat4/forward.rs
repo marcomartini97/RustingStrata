@@ -687,6 +687,7 @@ impl<'a> GigaChat4Model<'a> {
                 };
                 let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
                 if !fixed && n_miss > 0 { self.balance(0, tg, tc); }
+                if !fixed { crate::deepseek::mat::follow_routing(&on_cpu.iter().map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>()); }
                 let mut mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !apart { return mix; }
                 if nt == 1 { self.tr("ffn_moe_out", il as i32, &mix); }

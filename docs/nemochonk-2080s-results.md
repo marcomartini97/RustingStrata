@@ -45,7 +45,7 @@ itself changes with `STRATA_NEMO_GPU_EXPS=0`.
 CUDA multiplies by the 257 dense EXL3 projections, the output head among them, straight from the trellis
 (`src/cuda/exl3.cu`). Before, they were converted to Q8_0 at load. The weights take 2,727 MiB of VRAM instead of 4,414.
 A Q8_0 product is still quicker for one token, so `--exl3-dense q8_0` brings the conversion back for when the
-VRAM is not needed. The routed experts run on the CPU either way, now with int16 AVX-512 kernels and, in prompt chunks,
+VRAM is not needed. The routed experts ran on the CPU either way at the time (see the last section), with int16 AVX-512 kernels and, in prompt chunks,
 one expert at a time from up projection to down projection.
 
 `bench` with the launcher's settings (Turbo4 KV, 16 pinned threads, CPU fraction 0.62, chunk 2,048, 70% weight budget,
@@ -308,3 +308,25 @@ a saved profile. GPU share: experts used that were in VRAM, sampled every 32nd t
 
 The dense weights take about 4 GB of the card, so about 1,000 of the 14,336 experts fit. A prompt of 110,619 tokens
 read at 859-867 tok/s without running out of VRAM.
+
+### The same for the EXL3 pack
+
+`nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt`, options of `run-nemochonk.sh`, fast profile, 200 tokens per reply. Decode is
+the range over a 4,440-token prompt and three of about 30 tokens; prefill is for the long one. Two runs per row, one for
+the MTP rows and for `q8_0` before, two batches for the parallel row. "Now" starts with a saved profile.
+
+| `--exl3-dense` | | Before | Now |
+|---|---|---:|---:|
+| `q8_0` | Decode (tok/s) | 46.3-49.0 | 49.8-53.7 |
+| `q8_0` | Prefill (tok/s) | 601 | 711-725 |
+| `q8_0` | Decode with `--mtp 2` | 35.1-42.4 | 43.6-49.0 |
+| `q8_0` | 4 parallel requests | 71 | 97-99 |
+| `native` | Decode (tok/s) | 43.3-46.1 | 44.2-47.6 |
+| `native` | Prefill (tok/s) | 599-602 | 795-802 |
+| `native` | Decode with `--mtp 2` | 36.2-40.1 | 38.7-46.3 |
+
+About 2,200 of the 14,336 experts fit with `native` projections (57-61% of the experts used in decode) and 1,200 with `q8_0`
+(41-42%). Decode is still quicker with `q8_0`: with that many experts on the GPU its other work sets the pace, and the
+Q8_0 projections shorten it. Capping the experts per token at 3 to 5 gained 2% with `native` and nothing with `q8_0`.
+
+EXL3 experts on the GPU are within 1e-6 of the exact product for a decoded token (int16 CPU kernels: 2e-4).
