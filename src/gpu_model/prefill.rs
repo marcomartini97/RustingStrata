@@ -571,31 +571,58 @@ impl GpuModel<'_> {
     fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
-        self.drafts_back()?;
-        self.reset_shortlist();
-        self.note_short_tokens(tokens);
-        let reused = self.cache_begin(tokens, keep)?;
-        crate::term::reused(reused);
+        let reused = self.prompt_open(tokens, keep, false)?;
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
-            self.stash(&tokens[..sys])?;
+            self.prompt_mark(&tokens[..sys], true)?;
         }
         let from = reused.max(sys);
         if keep > from {
             self.prefill_with(&tokens[from..keep], between)?;
-            self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
-            if let Err(e) = self.sync_saved_to_prompt_cache() {
-                crate::say!("warning: could not save prompt cache: {e:#}");
-            }
+            self.prompt_mark(&tokens[..keep], false)?;
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        self.prompt_done(tokens, None)?;
+        Ok((logits, reused))
+    }
+
+    /// Begin a fresh prompt in the current slot, whose rows a prefix cache knows as `keys` (the tokens, or
+    /// `vision::Prompt::cache_keys` with `image`), at the longest state of it that `keys[..keep]` continues. Returns the
+    /// rows that need no reading. The rest is read with `prefill_with` or the `stretch_` steps, with a `prompt_mark` at
+    /// the end of the system prompt and of the history, and a `prompt_done`.
+    pub fn prompt_open(&mut self, keys: &[u32], keep: usize, image: bool) -> anyhow::Result<usize> {
+        if image {
+            self.drafts_aside()?;
+            if let Err(e) = self.pf_grow(keys.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
+        } else {
+            self.drafts_back()?;
+            self.reset_shortlist();
+            self.note_short_tokens(keys);
+        }
+        let reused = self.cache_begin(keys, keep)?;
+        crate::term::reused(reused);
+        Ok(reused)
+    }
+
+    /// The slot has read the rows `keys`: the end of the system prompt (`system`), or of the history.
+    pub fn prompt_mark(&mut self, keys: &[u32], system: bool) -> anyhow::Result<()> {
+        if system { return self.stash(keys); }
+        self.save_state()?;
+        (self.saved_ids, self.saved_owner) = (keys.to_vec(), self.owner);
+        if let Err(e) = self.sync_saved_to_prompt_cache() { crate::say!("warning: could not save prompt cache: {e:#}"); }
+        Ok(())
+    }
+
+    /// The whole prompt is read. `next`: the RoPE position after a prompt with images.
+    pub fn prompt_done(&mut self, tokens: &[u32], next: Option<i32>) -> anyhow::Result<()> {
+        if let Some(p) = next { self.rope_offset = p - self.pos as i32; }
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
+        if resting && let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); }
+        if next.is_some() { return Ok(()); }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
-        Ok((logits, reused))
+        Ok(())
     }
 
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`

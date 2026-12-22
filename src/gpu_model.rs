@@ -802,6 +802,7 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
+             reply_base: Vec<u32>, reply_mark: usize,
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
@@ -2211,9 +2212,35 @@ impl<'a> GpuModel<'a> {
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
+        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
+        let keys = p.cache_keys(hashes);
+        // Stash the state at the end of the system prompt, as `prefill_cached` does for text, so the next image
+        // request with the same system prompt (and a different image) resumes there instead of reading it again.
+        // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
+        let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
+        let embs: Vec<&[Vec<f32>]> = embs.iter().map(Vec::as_slice).collect();
+        let embs = &embs[..];
+        let reused = self.prompt_open(&keys, keep, true)?;
+        if sys > reused {
+            self.prefill_image_range(p, embs, reused, sys, between)?;
+            self.prompt_mark(&keys[..sys], true)?;
+        }
+        let from = reused.max(sys);
+        if keep > from {
+            self.prefill_image_range(p, embs, from, keep, between)?;
+            self.prompt_mark(&keys[..keep], false)?;
+        }
+        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
+        self.prompt_done(&keys, Some(p.next_position))?;
+        Ok((logits, reused))
+    }
+
+    /// Set the drafters aside for an image prompt, whose rows they have not seen, until the next text prompt
+    /// (`drafts_back`).
+    pub(super) fn drafts_aside(&mut self) -> anyhow::Result<()> {
         self.rows.clear();
-        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
-        // aside until the next text prompt (`drafts_back`).
         let t = self.tail();
         let head = t.mtp.is_some() || t.dflash.is_some();
         if head || t.ext_draft.is_some() {
@@ -2229,32 +2256,7 @@ impl<'a> GpuModel<'a> {
             crate::detail!("forget_saved: an image prompt takes the drafters aside ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
             self.forget_saved();
         }
-        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
-        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
-        crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
-        if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
-        let keys = p.cache_keys(hashes);
-        // Stash the state at the end of the system prompt, as `prefill_cached` does for text, so the next image
-        // request with the same system prompt (and a different image) resumes there instead of reading it again.
-        // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
-        let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
-        let reused = self.cache_begin(&keys, keep)?;
-        crate::term::reused(reused);
-        if sys > reused {
-            self.prefill_image_range(p, embs, reused, sys, between)?;
-            self.stash(&keys[..sys])?;
-        }
-        let from = reused.max(sys);
-        if keep > from {
-            self.prefill_image_range(p, embs, from, keep, between)?;
-            self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
-        }
-        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
-        self.rope_offset = p.next_position - self.pos as i32;
-        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
-        Ok((logits, reused))
+        Ok(())
     }
 
     /// Take back the drafters an image prompt set aside. The states saved without the head do not fit its buffers,
@@ -2302,7 +2304,7 @@ impl<'a> GpuModel<'a> {
     fn parked_fits(&self, p: &Parked) -> bool { self.parts_fit(&p.parts, p.ids.len()) }
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
-    fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
+    pub fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[&[Vec<f32>]], from: usize, to: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let cur = self.cur;
         let mut logits = Vec::new();
@@ -2382,6 +2384,8 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
         std::mem::swap(&mut self.reply_kept, &mut q.reply_kept);
+        std::mem::swap(&mut self.reply_base, &mut q.reply_base);
+        std::mem::swap(&mut self.reply_mark, &mut q.reply_mark);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
