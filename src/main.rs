@@ -6266,6 +6266,7 @@ impl Serving {
         let action = Mutex::new(None);
         let end = Mutex::new(None);
         let last = Mutex::new(Instant::now());
+        let panicked = std::sync::atomic::AtomicBool::new(false);
         let run = |l: &mut Loaded| loop {
             let rx = self.rx.lock().unwrap();
             if end.lock().unwrap().is_some() || action.lock().unwrap().is_some() { break; }
@@ -6296,7 +6297,7 @@ impl Serving {
             let mut next = None;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                 handle(c, q, Some(l), e, self, i, &mut next)));
-            if res.is_err() { *end.lock().unwrap() = Some(Next::Stop); }
+            if res.is_err() { panicked.store(true, Relaxed); *end.lock().unwrap() = Some(Next::Stop); }
             let res = res.unwrap_or_else(|_| Err(anyhow::anyhow!("parallel worker panicked")));
             drop(hold);
             if let Some(a) = next { queue_action(&action, a); }
@@ -6312,6 +6313,11 @@ impl Serving {
             }
             run(primary);
         });
+        // Not a clean stop: with status 0, `Restart=on-failure` would leave the server down.
+        if panicked.load(Relaxed) {
+            say!("a parallel worker panicked: exiting with status 1 (restart the server)");
+            std::process::exit(1);
+        }
         match action.into_inner().unwrap() {
             Some(Action::Load(p, w)) => Next::Load(p, w),
             Some(Action::Unload(w)) => Next::Unload(w),
@@ -7693,7 +7699,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     Err(err) => {
                         say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        let (status, kind) = serve::error_status(&err);
+                        let sent = send(&mut w, status, json!({"error": {"message": format!("{err:#}"), "type": kind}}));
+                        serve::exit_if_gpu_dead(&err);
+                        sent
                     }
                 };
             }

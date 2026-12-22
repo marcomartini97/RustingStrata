@@ -40,6 +40,9 @@ fn is_quant_gemv_ty(ty: crate::quant::GgmlType) -> bool {
     !ty.float_x() && !matches!(ty, crate::quant::GgmlType::F16 | crate::quant::GgmlType::EXL3)
 }
 
+/// VRAM of one slot's `Resident` on a Delta layer.
+pub(super) const SLOT_LAYER_BYTES: usize = 4 * (2 * (STATE + HISTORY) + NORM + H * V);
+
 fn delta_scratch(n: usize) -> [usize; 6] {
     [C, C, H * V, H, 3 * H, H * V].map(|w| 4 * n * w)
 }

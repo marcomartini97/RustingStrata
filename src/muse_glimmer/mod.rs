@@ -874,17 +874,15 @@ impl<'a> MuseBatcher<'a> {
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(256)
                     .max(1);
-                let step_chunk = if eng.active.is_empty() {
-                    job.seq.len() - job.pos
-                } else {
-                    default_chunk.min(256)
-                };
+                // One chunk a tick, so that new requests, other prompts and cancels wait for a chunk at most.
+                let step_chunk = if eng.active.is_empty() { default_chunk } else { default_chunk.min(256) };
                 let end = (job.pos + step_chunk).min(job.seq.len());
                 let slice: Vec<(u32, Option<&[f32]>)> = job.seq[job.pos..end]
                     .iter()
                     .map(|(id, e)| (*id, e.as_deref()))
                     .collect();
-                let mut logits = eng.slots[job.slot_id].model.prefill_seq(&slice);
+                let model = &mut eng.slots[job.slot_id].model;
+                let mut logits = if end < job.seq.len() { model.prefill_part(&slice); vec![] } else { model.prefill_seq(&slice) };
                 let done_n = end - job.pos;
                 job.pos = end;
                 {
@@ -1115,7 +1113,7 @@ pub fn workers<'a>(
             let mut drafts = (0, 0);
             let mut alive = std::time::Instant::now();
             let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
-                |_| !q.stream || crate::serve::held(c, &mut alive));
+                |_| if q.stream { crate::serve::held(c, &mut alive) } else { !crate::serve::gone(c) });
             {
                 let mut st = stats.lock().unwrap();
                 if let Some(slot) = st.slot_list.first_mut() {
@@ -1264,13 +1262,20 @@ pub fn workers<'a>(
                 };
 
                 while !finished {
-                    while let Ok(ev) = rx.try_recv() {
-                        if handle_ev(ev, c, &mut alive) {
-                            finished = true;
-                            break;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => finished = handle_ev(ev, c, &mut alive),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            // Cancelled before its first token: the scheduler dropped the request.
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => finished = true,
                         }
+                        if finished { break; }
                     }
                     if finished { break; }
+                    // Every request looks after its own client, also the one that runs the ticks.
+                    if !cancel.load(Relaxed) && (crate::serve::gone(c) || q.stream && !crate::serve::held(c, &mut alive)) {
+                        cancel.store(true, Relaxed);
+                    }
                     let became_leader = {
                         let mut qs = batcher.queue.lock().unwrap();
                         if !qs.leader {
@@ -1282,7 +1287,8 @@ pub fn workers<'a>(
                     };
                     if became_leader {
                         let _guard = MuseLeaderGuard(&batcher);
-                        batcher.run_one_tick(&stats);
+                        // A tick can hold a whole prompt chunk, which takes long on a slow CPU.
+                        crate::serve::alive(c, q.stream, || batcher.run_one_tick(&stats));
                     } else {
                         match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                             Ok(ev) => {
@@ -1290,11 +1296,7 @@ pub fn workers<'a>(
                                     finished = true;
                                 }
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                if q.stream && !crate::serve::held(c, &mut alive) {
-                                    cancel.store(true, Relaxed);
-                                }
-                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }

@@ -751,6 +751,25 @@ pub struct GpuLost;
 impl std::fmt::Display for GpuLost { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("GPU device lost") } }
 impl std::error::Error for GpuLost {}
 
+/// Context of an error from the model's own step, not from the request: the reply is a 500, which clients retry.
+#[derive(Debug)]
+pub struct StepFailed;
+impl std::fmt::Display for StepFailed { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("the model step failed") } }
+
+/// The status line and error type of a chat request that ended in `err`.
+pub fn error_status(err: &anyhow::Error) -> (&'static str, &'static str) {
+    if err.is::<StepFailed>() || gpu_dead(err) { ("500 Internal Server Error", "server_error") } else { ("400 Bad Request", "invalid_request_error") }
+}
+
+#[test]
+fn a_failed_step_is_not_the_clients_error() {
+    assert_eq!(error_status(&anyhow::anyhow!("bad image")).0, "400 Bad Request");
+    let lost = copy_err(&anyhow::Error::new(GpuLost)).context(StepFailed);
+    assert!(gpu_dead(&lost));
+    assert_eq!(error_status(&lost), ("500 Internal Server Error", "server_error"));
+    assert_eq!(error_status(&anyhow::anyhow!("out of memory").context(StepFailed)).1, "server_error");
+}
+
 /// A copy of `err` for each of several waiting requests (`anyhow::Error` is not `Clone`): its text, and still `gpu_dead`.
 pub fn copy_err(err: &anyhow::Error) -> anyhow::Error {
     let text = format!("{err:#}");

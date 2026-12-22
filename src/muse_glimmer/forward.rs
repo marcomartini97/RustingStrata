@@ -245,6 +245,12 @@ impl<'a> MuseModel<'a> {
         } else {
             Mat::load(g, "output.weight")?
         };
+        if budgets.len() > 1 {
+            let off = layers.iter().filter(|l| [&l.wq, &l.wk, &l.wv, &l.wgate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down].iter().any(|m| m.gpu.is_none())).count();
+            if off > 0 {
+                crate::say!("warning: the weights of {off} of {} layers do not all fit in the weight budget of their GPU and run on the CPU: change --split", cfg.n_layer);
+            }
+        }
         let n = cfg.n_layer;
         Ok(Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
@@ -699,6 +705,12 @@ impl<'a> MuseModel<'a> {
 
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
         self.prefill_seq_with(seq, |_| {})
+    }
+
+    /// Feed one chunk of a prompt that goes on: no logits.
+    pub fn prefill_part(&mut self, seq: &[(u32, Option<&[f32]>)]) {
+        self.forward_seq(seq, Want::None);
+        crate::term::prefilled(seq.len());
     }
 
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {

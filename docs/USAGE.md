@@ -591,6 +591,9 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 [HOSTING.md](HOSTING.md).
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
+- NemoChonk keeps about 60 MB of recurrent state per slot in VRAM, next to the weight budget
+  (`STRATA_DS_GPU_FRACTION`), and lowers `--parallel` to the slots that fit. A GPU error in a step fails the requests
+  of that step only. The other requests go on, unless the CUDA context is lost: then the server exits with status 1.
 - With a free slot, a long text prefill checks for a shorter text request between chunks. It can start one prompt
   of up to 2,048 tokens (at most one chunk) per boundary while the longer prompt keeps its place. This applies to
   single-prompt, fixed-chunk prefills. A batched prefill or image prompt still finishes before another prompt starts.
@@ -691,6 +694,8 @@ cards run one after the other: one request gets more memory, not twice the speed
 
 - `--split 30,70` (or `STRATA_SPLIT`) sets the share of the layers per card by hand, in `--device` order. Use it when
   one card is slower or sits on a slow PCIe link. The load prints each card's layers and its host-to-VRAM copy rate.
+- NemoChonk warns when a card gets more layers than its weight budget holds. One such layer sends the whole model down
+  a slower path, so give that card a smaller share.
 - An index is the same card on both backends. NVIDIA cards come first, as CUDA counts them: by default the fastest
   first, which is not the order of `nvidia-smi`. Then the other Vulkan devices, dedicated before integrated. The load
   prints the card of every index (`cuda device 1: ...` or `vulkan device 1: ...`).

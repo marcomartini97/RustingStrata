@@ -220,6 +220,41 @@ fn encode_prompt_images(
     Ok((ids, features))
 }
 
+/// The encoded images that the `--parallel` slots share. One image is encoded at a time (the encoder's VRAM), and only
+/// a request with an image that is not cached waits for that.
+#[derive(Default)]
+struct ImageCache {
+    blocks: std::sync::Mutex<std::collections::HashMap<u64, Vec<Vec<f32>>>>,
+    encoding: std::sync::Mutex<()>,
+}
+
+impl ImageCache {
+    fn prompt(&self, tok: &Tokenizer, text: &str, images: &[&str], mmproj: Option<&Path>, ctx: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        if images.is_empty() { return encode_prompt_images(tok, text, images, mmproj, ctx, false, None); }
+        // A panic in an encode leaves both locks usable: the map is only written with finished blocks.
+        let blocks = || self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let hashes = image_hashes(images);
+        let cached = || -> std::collections::HashMap<_, _> {
+            let b = blocks();
+            hashes.iter().filter_map(|h| Some((*h, b.get(h)?.clone()))).collect()
+        };
+        let mut mine = cached();
+        let _encoding = if hashes.iter().all(|h| mine.contains_key(h)) { None } else {
+            let g = self.encoding.lock().unwrap_or_else(|e| e.into_inner());
+            mine = cached(); // the request before this one may have had the same image
+            Some(g)
+        };
+        let out = encode_prompt_images(tok, text, images, mmproj, ctx, false, Some(&mut mine))?;
+        let mut b = blocks();
+        for (h, block) in mine {
+            if b.contains_key(&h) { continue; }
+            if b.len() >= 4 { b.clear(); }
+            b.insert(h, block);
+        }
+        Ok(out)
+    }
+}
+
 fn image_hashes(images: &[&str]) -> Vec<u64> {
     use std::hash::{Hash, Hasher};
     images.iter().map(|s| {
@@ -563,7 +598,7 @@ enum BatchEvent {
     PrefillDone { cached: usize, prefill_s: f64 },
     Pieces { pieces: Vec<(Part, String)> },
     Done { completion: usize, stopped: bool },
-    Err(String),
+    Err(anyhow::Error),
 }
 
 struct PendingReq {
@@ -810,7 +845,7 @@ impl<'a> Batcher<'a> {
                 let res = eng.slots[job.slot_id].model.prefill_images(slice, feat_slice);
                 match res {
                     Err(e) => {
-                        let _ = job.tx.send(BatchEvent::Err(format!("{e:#}")));
+                        let _ = job.tx.send(BatchEvent::Err(e.context(crate::serve::StepFailed)));
                         self.finish_slot(&mut eng, job.slot_id, true, stats);
                     }
                     Ok(mut logits) => {
@@ -924,8 +959,8 @@ impl<'a> Batcher<'a> {
         if !eng.active.is_empty() {
             let active_ids: Vec<usize> = eng.active.iter().map(|a| a.slot_id).collect();
             let toks: Vec<u32> = eng.active.iter().map(|a| a.pending_tok).collect();
-            let mut logits_batch: Vec<Vec<f32>> = if active_ids.len() == 1 {
-                vec![eng.slots[active_ids[0]].model.step(toks[0])]
+            let stepped: Result<Vec<Vec<f32>>> = if active_ids.len() == 1 {
+                eng.slots[active_ids[0]].model.try_step(toks[0]).map(|l| vec![l])
             } else {
                 // Collect distinct `&mut NemoModel` references for all active slots (each slot_id is unique).
                 let mut ptrs: Vec<*mut NemoModel<'a>> = active_ids
@@ -938,6 +973,18 @@ impl<'a> Batcher<'a> {
                     .map(|&mut p| unsafe { &mut *p })
                     .collect();
                 NemoModel::step_batch(&mut refs, &toks)
+            };
+            let mut logits_batch = match stepped {
+                Ok(l) => l,
+                // The step reset these slots. Their requests fail, the queued and prefilling ones go on.
+                Err(e) => {
+                    crate::say!("NemoChonk: a decode step of {} requests failed: {e:#}", active_ids.len());
+                    for act in std::mem::take(&mut eng.active) {
+                        let _ = act.tx.send(BatchEvent::Err(crate::serve::copy_err(&e).context(crate::serve::StepFailed)));
+                        self.finish_slot(&mut eng, act.slot_id, true, stats);
+                    }
+                    return;
+                }
             };
 
             let mut retired: Vec<usize> = Vec::new();
@@ -1006,12 +1053,15 @@ pub fn workers<'a>(
     stats: std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>,
 ) -> Result<Vec<Worker<'a>>> {
     use serde_json::json;
-    use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
     let count = count.max(1);
     gpu_defaults();
     let mut m = NemoModel::for_inference(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
+    let fit = if count > 1 { m.fit_slots(count) } else { 1 };
+    if fit < count { crate::say!("NemoChonk: --parallel {count} lowered to {fit}, the slots that fit in VRAM"); }
+    let count = fit;
     stats.lock().unwrap().slot_list = (0..count)
         .map(|id| crate::serve::SlotSnapshot {
             id,
@@ -1091,15 +1141,15 @@ pub fn workers<'a>(
             let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(&*stats), |p, s| match p {
                 Part::Think => {
                     reasoning += s;
-                    !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+                    if q.stream { write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok() } else { !crate::serve::gone(c) }
                 }
                 Part::Call => {
                     if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
-                    !q.stream || crate::serve::held(c, &mut alive)
+                    if q.stream { crate::serve::held(c, &mut alive) } else { !crate::serve::gone(c) }
                 }
                 Part::Text => {
                     let t = hold.push(s);
-                    (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
+                    (if !q.stream { !crate::serve::gone(c) } else if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
                 }
             });
             {
@@ -1153,8 +1203,7 @@ pub fn workers<'a>(
     slots.push(Seq { model: m, owner: None, cached_imgs: Vec::new(), used: 0 });
     let batcher = Arc::new(Batcher::new(slots, tok.eos_ids()));
     let seq_counter = Arc::new(AtomicU64::new(0));
-    let img_cache: Arc<Mutex<std::collections::HashMap<u64, Vec<Vec<f32>>>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let img_cache = Arc::new(ImageCache::default());
 
     struct LeaderGuard<'b, 'a>(&'b Batcher<'a>);
     impl Drop for LeaderGuard<'_, '_> {
@@ -1182,10 +1231,7 @@ pub fn workers<'a>(
                 let imgs: Vec<&str> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
                 let hashes = image_hashes(&imgs);
                 let has_imgs = !imgs.is_empty();
-                let (ids, features) = {
-                    let mut ic = img_cache.lock().unwrap();
-                    encode_prompt_images(tok, &text, &imgs, mmproj.as_deref(), max_ctx, false, Some(&mut *ic))?
-                };
+                let (ids, features) = img_cache.prompt(tok, &text, &imgs, mmproj.as_deref(), max_ctx)?;
                 ensure!(!ids.is_empty(), "cannot encode prompt");
                 let prompt_len = ids.len();
                 let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - prompt_len);
@@ -1225,7 +1271,7 @@ pub fn workers<'a>(
                 let mut completion = 0usize;
                 let mut stopped = false;
                 let mut finished = false;
-                let mut err_msg: Option<String> = None;
+                let mut failed: Option<anyhow::Error> = None;
 
                 let mut process = |ev: BatchEvent, c: &mut std::net::TcpStream, alive: &mut std::time::Instant| -> bool {
                     match ev {
@@ -1274,20 +1320,27 @@ pub fn workers<'a>(
                             true
                         }
                         BatchEvent::Err(e) => {
-                            err_msg = Some(e);
+                            failed = Some(e);
                             true
                         }
                     }
                 };
 
                 while !finished {
-                    while let Ok(ev) = rx.try_recv() {
-                        if process(ev, c, &mut alive) {
-                            finished = true;
-                            break;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => finished = process(ev, c, &mut alive),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            // Cancelled before its first token: the scheduler dropped the request.
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => finished = true,
                         }
+                        if finished { break; }
                     }
                     if finished { break; }
+                    // Every request looks after its own client, also the one that runs the ticks.
+                    if !cancel.load(Relaxed) && (crate::serve::gone(c) || q.stream && !crate::serve::held(c, &mut alive)) {
+                        cancel.store(true, Relaxed);
+                    }
                     let became_leader = {
                         let mut qs = batcher.queue.lock().unwrap();
                         if !qs.leader {
@@ -1299,7 +1352,8 @@ pub fn workers<'a>(
                     };
                     if became_leader {
                         let _guard = LeaderGuard(&batcher);
-                        batcher.run_one_tick(tok, &stats);
+                        // A tick can hold a whole prompt chunk, which takes long on a slow CPU.
+                        crate::serve::alive(c, q.stream, || batcher.run_one_tick(tok, &stats));
                     } else {
                         match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                             Ok(ev) => {
@@ -1307,18 +1361,12 @@ pub fn workers<'a>(
                                     finished = true;
                                 }
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                if q.stream && !crate::serve::held(c, &mut alive) {
-                                    cancel.store(true, Relaxed);
-                                }
-                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
-                if let Some(e) = err_msg {
-                    anyhow::bail!("{e}");
-                }
+                if let Some(e) = failed { return Err(e); }
 
                 let (calls, cut) = if tools { reply_calls(&mut bodies, &q.tools, q.parallel_tool_calls, !stopped && !hold.stopped) } else { (None, false) };
                 let mut tail = String::new();

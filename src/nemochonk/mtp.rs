@@ -225,15 +225,16 @@ impl Model<'_> {
         }
     }
 
-    pub(super) fn settle(&mut self) {
+    pub(super) fn settle(&mut self) -> Result<()> {
         if let Some(w) = self.mtp.as_mut().and_then(|d| d.pending.take()) {
             self.undo(&w);
             self.toks.extend_from_slice(&w.ids[..w.used]);
-            self.forward(&w.ids[..w.used], &[], false);
+            self.forward(&w.ids[..w.used], &[], false)?;
         }
+        Ok(())
     }
 
-    pub(super) fn speculative_step(&mut self, id: u32) -> Vec<f32> {
+    pub(super) fn speculative_step(&mut self, id: u32) -> Result<Vec<f32>> {
         let d = self.mtp.as_mut().unwrap();
         if let Some(mut w) = d.pending.take() {
             if w.ids[w.used] == id {
@@ -250,7 +251,7 @@ impl Model<'_> {
                 } else {
                     d.pending = Some(w)
                 }
-                return logits;
+                return Ok(logits);
             }
             self.undo(&w);
             w.ids.truncate(w.used);
@@ -277,7 +278,7 @@ impl Model<'_> {
             }
             // Draft states are never committed. History uses target rows only.
             d.attn.truncate(base);
-            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), true) {
+            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), true)? {
                 let d = self.mtp.as_mut().unwrap();
                 d.proposed += count;
                 let logits = rows(&self.output, &hidden[..D]);
@@ -287,7 +288,7 @@ impl Model<'_> {
                     hidden,
                 });
                 self.toks.push(id);
-                return logits;
+                return Ok(logits);
             }
         }
         self.toks.push(id);

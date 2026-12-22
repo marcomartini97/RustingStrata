@@ -133,6 +133,11 @@ pub struct Model<'a> {
     cpu_frac: Option<f64>,
 }
 
+/// Slots of `each` bytes that fit in `free` bytes of VRAM after `first` bytes for everything else.
+fn slots_in(free: usize, first: usize, each: usize) -> usize {
+    free.saturating_sub(first).checked_div(each).unwrap_or(usize::MAX)
+}
+
 /// Assign each of `n_layer` layers to a GPU index in `0..budgets.len()`, honoring an explicit
 /// `--split` / `STRATA_SPLIT` spec when given, else splitting proportionally to per-GPU budgets.
 pub(crate) fn plan_layer_cards(
@@ -2003,6 +2008,7 @@ impl<'a> Moe<'a> {
 impl<'a> Model<'a> {
     pub fn for_inference(g: &'a Gguf) -> Result<Model<'a>> {
         let mut m = Model::new(g)?;
+        m.warn_off_card();
         m.warm_host(g);
         Ok(m)
     }
@@ -2089,6 +2095,58 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// How many of `want` slots fit in VRAM. A slot keeps its recurrent state on the card of each Delta layer, outside
+    /// the weight budget. The hot experts still to be loaded and the scratch of a whole prompt chunk come first.
+    pub fn fit_slots(&self, want: usize) -> usize {
+        // For the caches that come and go: the indexer keys and staged attention, which fall back to the CPU.
+        const ROOM: usize = 256 << 20;
+        let (Some(pipe), Some(dev)) = (&self.pipe, mat::dev::get()) else { return want };
+        let chunk = self.chunk_size(); // takes the device lock itself
+        let (mut pipe, dev) = (pipe.lock().unwrap(), dev.lock().unwrap());
+        // On failure the prompt path runs without the pipe, and the free VRAM read below is what is left.
+        let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
+        let mut fit = want;
+        for (card, part) in dev.parts.iter().enumerate() {
+            let on_card = || self.layers.iter().zip(&self.layer_card).filter(|&(_, &c)| c == card).map(|(l, _)| l);
+            let deltas = on_card().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count();
+            let Ok((free, _)) = part.be.mem_info() else { continue };
+            let experts: usize = on_card().filter_map(|l| l.ffn.as_ref()?.moe.as_ref()).map(|m| {
+                let t = m.gpu_exps.lock().unwrap();
+                let more = t.cap.min(self.cfg.n_expert).saturating_sub(t.loaded);
+                if more == 0 { return 0; }
+                more * (m.up.expert_host(0, self.cfg.n_expert).data.len() + m.down.expert_host(0, self.cfg.n_expert).data.len())
+            }).sum();
+            fit = fit.min(slots_in(free, experts + ROOM, deltas * device::SLOT_LAYER_BYTES));
+        }
+        fit.max(1)
+    }
+
+    /// Layers with a dense matrix that is not on their card. One of them is enough to turn the GPU pipe off.
+    fn layers_off_card(&self) -> Vec<usize> {
+        let Some(dev) = mat::dev::get() else { return vec![] };
+        let dev = dev.lock().unwrap();
+        self.layers.iter().zip(&self.layer_card).enumerate().filter(|(_, (l, card))| {
+            let on = |m: &Mat| dev.resident_on(m, **card);
+            let mixer = match &l.mixer {
+                Mixer::Delta(d) => on(&d.gate) && on(&d.alpha) && on(&d.beta),
+                Mixer::Attention(a) => on(&a.ik),
+            };
+            let ffn = l.ffn.as_ref().is_none_or(|f| on(&f.up) && on(&f.down)
+                && f.moe.as_ref().is_none_or(|m| on(&m.router) && on(&m.compress) && on(&m.expand)));
+            !(mixer && ffn && l.qkv.iter().all(on) && on(&l.output))
+        }).map(|(i, _)| i).collect()
+    }
+
+    fn warn_off_card(&self) {
+        let off = self.layers_off_card();
+        if self.pipe.is_none() || off.is_empty() { return; }
+        let mut cards: Vec<_> = off.iter().map(|&i| self.layer_card[i]).collect();
+        cards.dedup();
+        let hint = if self.layer_card.iter().any(|&c| c != self.layer_card[0]) { "change --split to give those GPUs fewer layers, or " } else { "" };
+        crate::say!("warning: the weights of {} of {} layers do not all fit in the weight budget of GPU {cards:?}: every layer \
+            takes a slower path. To avoid it, {hint}raise STRATA_DS_GPU_FRACTION", off.len(), self.layers.len());
+    }
+
     /// Number of leading tokens of `ids` this sequence can reuse without resetting (recurrent state
     /// cannot be rolled back mid-sequence, so reuse requires `self.toks` to be a strict prefix of `ids`).
     pub fn reusable(&self, ids: &[u32]) -> usize {
@@ -2155,6 +2213,18 @@ impl<'a> Model<'a> {
         }
     }
     pub fn step(&mut self, id: u32) -> Vec<f32> {
+        self.try_step(id).expect("NemoChonk step")
+    }
+
+    /// `step`, with a GPU failure as an error. The layers before the failure have already moved on, so the sequence
+    /// is reset: its next prompt is read from the start.
+    pub fn try_step(&mut self, id: u32) -> Result<Vec<f32>> {
+        let r = self.step_inner(id);
+        if r.is_err() { self.reset(); }
+        r
+    }
+
+    fn step_inner(&mut self, id: u32) -> Result<Vec<f32>> {
         if self.mtp.is_some() {
             return if let Some(pool) = self.pool.clone() {
                 pool.install(|| self.speculative_step(id))
@@ -2174,49 +2244,52 @@ impl<'a> Model<'a> {
     /// reads every dense projection, shared FFN, router/latent, and `lm_head` weight ONCE for
     /// all `B` tokens on GPU, steps each sequence's Delta recurrence and Attention KV cache
     /// independently, and deduplicates shared routed experts across all `B` sequences on CPU+GPU.
-    pub fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Vec<Vec<f32>> {
+    /// A GPU failure leaves the sequences at different layers, so an error resets every slot of the batch.
+    pub fn step_batch(slots: &mut [&mut Self], ids: &[u32]) -> Result<Vec<Vec<f32>>> {
         assert_eq!(slots.len(), ids.len());
         let n = slots.len();
         if n == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if n == 1 {
-            return vec![slots[0].step(ids[0])];
+            return Ok(vec![slots[0].try_step(ids[0])?]);
         }
         let pool = slots[0].pool.clone();
-        let mut run = || -> Option<Vec<Vec<f32>>> {
+        let mut run = || -> Result<Option<Vec<Vec<f32>>>> {
             let gpu_guard = std::sync::Arc::clone(&slots[0].gpu_guard);
             let _slot_lock = gpu_guard.lock().unwrap();
-            let got = Self::forward_batch_gpu_pipe(slots, ids)?;
+            let Some(got) = Self::forward_batch_gpu_pipe(slots, ids)? else { return Ok(None) };
             for (s, &id) in slots.iter_mut().zip(ids) {
                 s.toks.push(id);
             }
-            Some(got)
+            Ok(Some(got))
         };
         let batched = if let Some(pool) = pool {
             pool.install(run)
         } else {
             run()
         };
-        if let Some(out) = batched {
-            return out;
+        let out = match batched {
+            Ok(Some(out)) => return Ok(out),
+            Ok(None) => slots.iter_mut().zip(ids).map(|(s, &id)| s.try_step(id)).collect(),
+            Err(e) => Err(e),
+        };
+        if out.is_err() {
+            for s in slots.iter_mut() { s.reset(); }
         }
-        slots
-            .iter_mut()
-            .zip(ids)
-            .map(|(s, &id)| s.step(id))
-            .collect()
+        out
     }
 
-    fn forward_batch_gpu_pipe(slots: &mut [&mut Self], ids: &[u32]) -> Option<Vec<Vec<f32>>> {
+    fn forward_batch_gpu_pipe(slots: &mut [&mut Self], ids: &[u32]) -> Result<Option<Vec<Vec<f32>>>> {
         let n = slots.len();
         let cfg = slots[0].cfg.clone();
         let emb = slots[0].emb;
         let output = slots[0].output;
         let overlap = slots[0].overlap;
         let host = slots[0].host.clone();
-        let pipe_mtx = slots[0].pipe.clone()?;
-        let dev_mtx = crate::deepseek::mat::dev::get()?;
+        let (Some(pipe_mtx), Some(dev_mtx)) = (slots[0].pipe.clone(), crate::deepseek::mat::dev::get()) else {
+            return Ok(None);
+        };
         let mut pipe_guard = pipe_mtx.lock().unwrap();
         let pipe: &mut device::GpuPipe = &mut *pipe_guard;
 
@@ -2232,39 +2305,39 @@ impl<'a> Model<'a> {
                 let card = pipe.card_of(il);
                 let on_card = |m: &Mat| dev.resident_on(m, card);
                 if !l.qkv.iter().all(on_card) || !on_card(&l.output) {
-                    return None;
+                    return Ok(None);
                 }
                 match &l.mixer {
                     Mixer::Delta(d) => {
                         if d.disabled || !on_card(&d.gate) || !on_card(&d.alpha) || !on_card(&d.beta) {
-                            return None;
+                            return Ok(None);
                         }
                         if slots.iter().any(|s| matches!(&s.layers[il].mixer, Mixer::Delta(sd) if sd.disabled)) {
-                            return None;
+                            return Ok(None);
                         }
                     }
                     Mixer::Attention(a) => {
                         if !on_card(&a.ik) {
-                            return None;
+                            return Ok(None);
                         }
                     }
                 }
                 if let Some(f) = &l.ffn {
                     if !on_card(&f.up) || !on_card(&f.down) {
-                        return None;
+                        return Ok(None);
                     }
                     if let Some(m) = &f.moe
                         && (!on_card(&m.router) || !on_card(&m.compress) || !on_card(&m.expand))
                     {
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
             if pipe.ensure(&dev, n, cfg.n_expert).is_err() {
-                return None;
+                return Ok(None);
             }
             if pipe.init_streams(&dev, &emb_flat, n).is_err() {
-                return None;
+                return Ok(None);
             }
         }
 
@@ -2300,7 +2373,7 @@ impl<'a> Model<'a> {
             if card != prev_card {
                 let dev = dev_mtx.lock().unwrap();
                 pipe.transfer_streams(&dev, prev_card, card, n)
-                    .expect("NemoChonk batch multi-GPU stream transfer");
+                    .context("NemoChonk batch multi-GPU stream transfer")?;
                 prev_card = card;
             }
             let has_moe = slots[0].layers[il]
@@ -2326,7 +2399,7 @@ impl<'a> Model<'a> {
                         &mut logits,
                         &mut latent,
                     )
-                    .expect("NemoChonk batch prep_moe");
+                    .context("NemoChonk batch prep_moe")?;
                     if let Some(t) = t0 {
                         p_prep += t.elapsed().as_secs_f64() * 1e3;
                     }
@@ -2351,12 +2424,12 @@ impl<'a> Model<'a> {
                         cfg.top,
                         false,
                     )
-                    .expect("NemoChonk batch enqueue_main");
+                    .context("NemoChonk batch enqueue_main")?;
                     if !overlap {
                         dev_mtx.lock().unwrap().parts[card]
                             .be
                             .sync()
-                            .expect("NemoChonk batch GPU sync");
+                            .context("NemoChonk batch GPU sync")?;
                     }
                     if let Some(t) = t0 {
                         p_main += t.elapsed().as_secs_f64() * 1e3;
@@ -2521,9 +2594,9 @@ impl<'a> Model<'a> {
                         }
                     };
                     let mut gpu_ms = 0.0f64;
-                    let mut run_gpu = || -> bool {
+                    let mut run_gpu = || -> Result<bool> {
                         if gpu_jobs.is_empty() {
-                            return false;
+                            return Ok(false);
                         }
                         let tg = prof.then(std::time::Instant::now);
                         let dev = dev_mtx.lock().unwrap();
@@ -2538,11 +2611,11 @@ impl<'a> Model<'a> {
                                 cfg.n_expert,
                                 cfg.n_used,
                             )
-                            .expect("NemoChonk batch GPU experts");
+                            .context("NemoChonk batch GPU experts")?;
                         if let Some(t) = tg {
                             gpu_ms = t.elapsed().as_secs_f64() * 1e3;
                         }
-                        ok
+                        Ok(ok)
                     };
                     // Resident-only GPU jobs enqueue asynchronously without blocking; only spawn
                     // a helper thread when PCIe H2D streaming (`has_streamed`) runs in parallel.
@@ -2551,9 +2624,9 @@ impl<'a> Model<'a> {
                             let gh = s.spawn(run_gpu);
                             run_cpu();
                             gh.join().expect("GPU batch expert thread")
-                        })
+                        })?
                     } else {
-                        let g = run_gpu();
+                        let g = run_gpu()?;
                         run_cpu();
                         g
                     };
@@ -2581,7 +2654,7 @@ impl<'a> Model<'a> {
                     let tf = prof.then(std::time::Instant::now);
                     let dev = dev_mtx.lock().unwrap();
                     pipe.finish_moe(&dev, il, m_ref, routed_latent, n, gpu_combine_norm)
-                        .expect("NemoChonk batch finish_moe");
+                        .context("NemoChonk batch finish_moe")?;
                     if let Some(t) = tf {
                         p_finish += t.elapsed().as_secs_f64() * 1e3;
                     }
@@ -2605,13 +2678,13 @@ impl<'a> Model<'a> {
                     cfg.top,
                     true,
                 )
-                .expect("NemoChonk batch non_moe");
+                .context("NemoChonk batch non_moe")?;
             }
         }
 
         let last_all = {
             let dev = dev_mtx.lock().unwrap();
-            pipe.finish_all(&dev, n).expect("NemoChonk batch finish_all")
+            pipe.finish_all(&dev, n).context("NemoChonk batch finish_all")?
         };
         drop(pipe_guard);
         let logits_all = rows(&output, &last_all);
@@ -2632,16 +2705,16 @@ impl<'a> Model<'a> {
             }
         }
         let vocab = output.rows;
-        Some(
+        Ok(Some(
             logits_all
                 .chunks_exact(vocab)
                 .map(|r| r.to_vec())
                 .collect(),
-        )
+        ))
     }
     pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
         self.prefill_images(ids, &[])
-            .expect("text-only prefill has no image rows")
+            .expect("NemoChonk prefill")
     }
     /// Feed prompt tokens with pre-encoded image embedding rows at each `IMAGE` sentinel (works on both GPU and CPU).
     pub fn prefill_images(&mut self, ids: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
@@ -2656,14 +2729,18 @@ impl<'a> Model<'a> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        self.settle();
-        self.toks.extend_from_slice(ids);
-        let logits = if let Some(pool) = self.pool.clone() {
-            pool.install(|| self.forward(ids, images, true))
-        } else {
-            self.forward(ids, images, true)
+        let run = |m: &mut Self| -> Result<Vec<f32>> {
+            m.settle()?;
+            m.toks.extend_from_slice(ids);
+            m.forward(ids, images, true)
         };
-        Ok(logits)
+        let logits = if let Some(pool) = self.pool.clone() {
+            pool.install(|| run(self))
+        } else {
+            run(self)
+        };
+        if logits.is_err() { self.reset(); }
+        logits
     }
     /// Limit simultaneous cold expert pins when the checkpoint exceeds host memory.
     pub fn chunk_size(&self) -> usize {
@@ -2684,7 +2761,7 @@ impl<'a> Model<'a> {
             CHUNK
         }
     }
-    fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Vec<f32> {
+    fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Result<Vec<f32>> {
         let mut last = vec![];
         let mut features = images.iter();
         let gpu_guard = std::sync::Arc::clone(&self.gpu_guard);
@@ -2703,7 +2780,7 @@ impl<'a> Model<'a> {
             // and `GpuPipe` buffers stay race-free while concurrent requests interleave per chunk
             // during prefill and per token during decode.
             let _slot_lock = shared_slots.then(|| gpu_guard.lock().unwrap());
-            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, false) {
+            if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, false)? {
                 if let Some(table) = &mut self.lookup {
                     table.advance(n);
                 }
@@ -2827,10 +2904,10 @@ impl<'a> Model<'a> {
                 );
             }
         }
-        out
+        Ok(out)
     }
 
-    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize, verifying: bool) -> Option<Vec<f32>> {
+    fn forward_gpu_pipe(&mut self, emb_flat: &[f32], n: usize, verifying: bool) -> Result<Option<Vec<f32>>> {
         let prof = nemo_prof_enabled();
         let t_all = prof.then(std::time::Instant::now);
         let mut p_prep = 0.0f64;
@@ -2844,10 +2921,11 @@ impl<'a> Model<'a> {
         let mut p_gpu_hits = 0usize;
         let mut p_cpu_misses = 0usize;
         let _busy = self.host.as_ref().map(|h| h.busy());
-        let pipe_mtx = self.pipe.as_ref()?;
+        let (Some(pipe_mtx), Some(dev_mtx)) = (self.pipe.as_ref(), crate::deepseek::mat::dev::get()) else {
+            return Ok(None);
+        };
         let mut pipe_guard = pipe_mtx.lock().unwrap();
         let pipe: &mut device::GpuPipe = &mut *pipe_guard;
-        let dev_mtx = crate::deepseek::mat::dev::get()?;
         {
             let dev = dev_mtx.lock().unwrap();
             if !self
@@ -2856,13 +2934,13 @@ impl<'a> Model<'a> {
                 .enumerate()
                 .all(|(il, l)| pipe.layer_eligible(&dev, il, l, n, self.cfg.top))
             {
-                return None;
+                return Ok(None);
             }
             if pipe.ensure(&dev, n, self.cfg.n_expert).is_err() {
-                return None;
+                return Ok(None);
             }
             if pipe.init_streams(&dev, emb_flat, n).is_err() {
-                return None;
+                return Ok(None);
             }
         }
         let out_of_order_env = std::env::var("STRATA_NEMO_OOO").ok();
@@ -2879,7 +2957,7 @@ impl<'a> Model<'a> {
             if card != prev_card {
                 let dev = dev_mtx.lock().unwrap();
                 pipe.transfer_streams(&dev, prev_card, card, n)
-                    .expect("NemoChonk multi-GPU stream transfer");
+                    .context("NemoChonk multi-GPU stream transfer")?;
                 prev_card = card;
             }
             let has_moe = l.ffn.as_ref().and_then(|f| f.moe.as_ref()).is_some();
@@ -2932,7 +3010,7 @@ impl<'a> Model<'a> {
                             &mut logits,
                             &mut latent,
                         )
-                        .expect("NemoChonk GPU prep_moe");
+                        .context("NemoChonk GPU prep_moe")?;
                     drop(dev);
                     if let Some(t) = t0 {
                         p_prep += t.elapsed().as_secs_f64() * 1e3;
@@ -2952,12 +3030,12 @@ impl<'a> Model<'a> {
                                 self.cfg.top,
                                 false,
                             )
-                            .expect("NemoChonk GPU enqueue_main");
+                            .context("NemoChonk GPU enqueue_main")?;
                     if !self.overlap {
                         dev_mtx.lock().unwrap().parts[card]
                             .be
                             .sync()
-                            .expect("NemoChonk GPU sync");
+                            .context("NemoChonk GPU sync")?;
                     }
                     if let Some(t) = t1 {
                         let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -3060,7 +3138,7 @@ impl<'a> Model<'a> {
                             let dev = dev_mtx.lock().unwrap();
                             let (io, _) = pipe
                                 .moe_verify_bufs(&dev, card, 0)
-                                .expect("NemoChonk GPU moe_verify_bufs");
+                                .context("NemoChonk GPU moe_verify_bufs")?;
                             accel.verify(
                                 &*dev.parts[card].be,
                                 m_ref,
@@ -3091,7 +3169,7 @@ impl<'a> Model<'a> {
                         let (io_buf, out_buf) = {
                             let dev = dev_mtx.lock().unwrap();
                             pipe.moe_verify_bufs(&dev, card, n * LAT)
-                                .expect("NemoChonk GPU moe_verify_bufs")
+                                .context("NemoChonk GPU moe_verify_bufs")?
                         };
                         let exp_out = &mut self.expert_out;
                         cpu_y.resize(n * LAT, 0.0);
@@ -3348,7 +3426,7 @@ impl<'a> Model<'a> {
                     let gpu_pairs: usize = gpu_jobs.iter().map(|j| j.pairs.len()).sum();
                     p_gpu_hits += gpu_pairs;
                     p_cpu_misses += cpu_order.len();
-                    let mut run_gpu_part = || -> (bool, f64) {
+                    let mut run_gpu_part = || -> Result<(bool, f64)> {
                         let t0 = prof.then(std::time::Instant::now);
                         let is_attn = is_attn
                             || (defer_main
@@ -3364,11 +3442,11 @@ impl<'a> Model<'a> {
                                         cfg_ref.top,
                                         false,
                                     )
-                                    .expect("NemoChonk staged attention"));
+                                    .context("NemoChonk staged attention")?);
                         let dev = dev_mtx.lock().unwrap();
                         if is_attn && let Mixer::Attention(a) = mixer {
                             a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
-                                .expect("NemoChonk GPU finish_attn_kvi");
+                                .context("NemoChonk GPU finish_attn_kvi")?;
                         }
                         let has_gpu_y = pipe
                             .run_experts_chunk_async(
@@ -3381,21 +3459,21 @@ impl<'a> Model<'a> {
                                 cfg_ref.n_expert,
                                 cfg_ref.n_used,
                             )
-                            .expect("NemoChonk GPU run_experts_chunk_async");
+                            .context("NemoChonk GPU run_experts_chunk_async")?;
                         let ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                        (has_gpu_y, ms)
+                        Ok((has_gpu_y, ms))
                     };
                     let ((has_gpu_y, gms), cms) =
                         if overlap && (defer_main || !gpu_jobs.is_empty()) {
-                            std::thread::scope(|s| {
+                            std::thread::scope(|s| -> Result<_> {
                                 let gh = s.spawn(run_gpu_part);
                                 let tc = prof.then(std::time::Instant::now);
                                 run_cpu_part();
                                 let cms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                                (gh.join().expect("GPU expert thread"), cms)
-                            })
+                                Ok((gh.join().expect("GPU expert thread")?, cms))
+                            })?
                         } else {
-                            let gy = run_gpu_part();
+                            let gy = run_gpu_part()?;
                             let tc = prof.then(std::time::Instant::now);
                             run_cpu_part();
                             let cms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -3458,7 +3536,7 @@ impl<'a> Model<'a> {
                             .unwrap_or_else(|| mat::matvec_many(&down, &a, FF));
                         (out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
                     };
-                    let mut run_gpu_dec = || -> (Vec<f32>, f64) {
+                    let mut run_gpu_dec = || -> Result<(Vec<f32>, f64)> {
                         let t0 = prof.then(std::time::Instant::now);
                         let is_attn = is_attn
                             || (defer_main
@@ -3474,16 +3552,16 @@ impl<'a> Model<'a> {
                                         cfg_ref.top,
                                         false,
                                     )
-                                    .expect("NemoChonk staged attention"));
+                                    .context("NemoChonk staged attention")?);
                         let dev = dev_mtx.lock().unwrap();
                         if is_attn && let Mixer::Attention(a) = mixer {
                             a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
-                                .expect("NemoChonk GPU finish_attn_kvi");
+                                .context("NemoChonk GPU finish_attn_kvi")?;
                         }
                         let out = pipe
                             .run_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
-                            .expect("NemoChonk GPU run_experts_decode");
-                        (out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3))
+                            .context("NemoChonk GPU run_experts_decode")?;
+                        Ok((out, t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)))
                     };
                     let ((cpu_out, cms), (gpu_out, gms)) = if !defer_main && self.overlap {
                         // Queue resident GPU experts asynchronously before running CPU experts so
@@ -3493,16 +3571,16 @@ impl<'a> Model<'a> {
                             let dev = dev_mtx.lock().unwrap();
                             if is_attn && let Mixer::Attention(a) = mixer {
                                 a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
-                                    .expect("NemoChonk GPU finish_attn_kvi");
+                                    .context("NemoChonk GPU finish_attn_kvi")?;
                             }
                             pipe.launch_experts_decode(&dev, il, &gpu_ids, cfg_ref.n_expert)
-                                .expect("NemoChonk GPU launch_experts_decode");
+                                .context("NemoChonk GPU launch_experts_decode")?;
                         }
                         let co = run_cpu_dec();
                         let go = {
                             let dev = dev_mtx.lock().unwrap();
                             pipe.read_experts_decode(&dev, il, gpu_ids.len())
-                                .expect("NemoChonk GPU read_experts_decode")
+                                .context("NemoChonk GPU read_experts_decode")?
                         };
                         let gms = tg0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                         (co, (go, gms))
@@ -3510,9 +3588,10 @@ impl<'a> Model<'a> {
                         && (defer_main || !gpu_ids.is_empty())
                         && !cpu_slots.is_empty()
                     {
-                        rayon::join(run_cpu_dec, run_gpu_dec)
+                        let (co, go) = rayon::join(run_cpu_dec, run_gpu_dec);
+                        (co, go?)
                     } else {
-                        let go = run_gpu_dec();
+                        let go = run_gpu_dec()?;
                         let co = run_cpu_dec();
                         (co, go)
                     };
@@ -3560,11 +3639,11 @@ impl<'a> Model<'a> {
                     let dev = dev_mtx.lock().unwrap();
                     if is_attn && !attn_done {
                         pipe.finish_attn_kvi(&dev, il, l, n)
-                            .expect("NemoChonk GPU finish_attn_kvi");
+                            .context("NemoChonk GPU finish_attn_kvi")?;
                     }
                     let m = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
                     pipe.finish_moe(&dev, il, m, &routed_latent, n, gpu_combine_norm)
-                        .expect("NemoChonk GPU finish_moe");
+                        .context("NemoChonk GPU finish_moe")?;
                     if let Some(t) = tf {
                         p_finish += t.elapsed().as_secs_f64() * 1e3;
                     }
@@ -3583,11 +3662,11 @@ impl<'a> Model<'a> {
                         self.cfg.top,
                         true,
                     )
-                    .expect("NemoChonk GPU non_moe");
+                    .context("NemoChonk GPU non_moe")?;
                 if is_attn {
                     let dev = dev_mtx.lock().unwrap();
                     pipe.finish_attn_kvi(&dev, il, l, n)
-                        .expect("NemoChonk GPU finish_attn_kvi");
+                        .context("NemoChonk GPU finish_attn_kvi")?;
                 }
                 if let Some(t) = tn {
                     p_non_moe += t.elapsed().as_secs_f64() * 1e3;
@@ -3599,7 +3678,7 @@ impl<'a> Model<'a> {
             pipe.finish_all(&dev, n)
         } else {
             pipe.finish_last(&dev, n)
-        }.expect("NemoChonk GPU head");
+        }.context("NemoChonk GPU head")?;
         if let Some(t) = t_all {
             static DEC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let show = n > 1 || DEC_COUNT.fetch_add(1, Ordering::Relaxed) % 32 == 15;
@@ -3610,7 +3689,7 @@ impl<'a> Model<'a> {
                 );
             }
         }
-        Some(last)
+        Ok(Some(last))
     }
 }
 
@@ -3861,6 +3940,68 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0., f32::max);
         assert!(err < 0.05, "max logit difference {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn slots_fit_after_everything_else() {
+        assert_eq!(slots_in(1000, 400, 100), 6);
+        assert_eq!(slots_in(300, 400, 100), 0);
+        assert_eq!(slots_in(300, 400, 0), usize::MAX); // a card without recurrent layers limits nothing
+    }
+
+    /// Batched decode on the real weights: a sequence must not depend on what it shares the batch with, and must stay
+    /// as close to its own steps as the same tokens read as one prompt do (other kernels, other rounding). With
+    /// `STRATA_DS_DEVICES=0,0` (one GPU opened twice) and `STRATA_DS_GPU_FRACTION=0.38` the layers are split and the
+    /// streams cross between the two parts.
+    #[test]
+    #[ignore = "set STRATA_NEMO_GGUF, STRATA_DS_GPU=1, STRATA_DS_BACKEND=cuda and STRATA_NEMO_GPU_EXPS=0"]
+    fn checkpoint_step_batch_matches_solo() -> Result<()> {
+        let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+        let mut a = Model::new(&g)?;
+        assert!(a.layers_off_card().is_empty(), "the weights do not fit: the batched path would not run");
+        assert_eq!(a.fit_slots(2), 2);
+        let mut b = a.new_slot();
+        let texts = ["The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships",
+            "A hash map stores each key in a bucket. To find a key, it computes the hash of the key and then looks"];
+        let ids: Vec<Vec<u32>> = texts.iter().map(|t| tok.encode(t)).collect::<Result<_>>()?;
+        let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
+        const N: usize = 4;
+        let (mut solo, mut noise) = (vec![], 0f32);
+        for p in &ids {
+            let at = p.len() - N;
+            a.reset();
+            a.prefill(&p[..at]);
+            let steps: Vec<_> = p[at..].iter().map(|&t| a.step(t)).collect();
+            for (k, w) in steps.iter().enumerate() {
+                a.reset();
+                let e = err(&a.prefill(&p[..=at + k]), w);
+                eprintln!("prompt against steps: relative RMS {e}");
+                noise = noise.max(e);
+            }
+            solo.push(steps);
+        }
+        // Rows of the batch (x, y), step by step.
+        let mut pair = |x: usize, y: usize| -> Result<Vec<Vec<Vec<f32>>>> {
+            let at = [x, y].map(|i| ids[i].len() - N);
+            a.reset();
+            b.reset();
+            a.prefill(&ids[x][..at[0]]);
+            b.prefill(&ids[y][..at[1]]);
+            (0..N).map(|k| Model::step_batch(&mut [&mut a, &mut b], &[ids[x][at[0] + k], ids[y][at[1] + k]])).collect()
+        };
+        let (mixed, twin, swapped) = (pair(0, 1)?, pair(0, 0)?, pair(1, 0)?);
+        for k in 0..N {
+            eprintln!("step {k}: twin {} swapped {}", err(&mixed[k][0], &twin[k][0]), err(&mixed[k][0], &swapped[k][1]));
+            ensure!(mixed[k][0] == twin[k][0] && twin[k][0] == twin[k][1], "a row depends on its partner in the batch");
+            ensure!(mixed[k][0] == swapped[k][1] && mixed[k][1] == swapped[k][0], "a row depends on its place in the batch");
+            for i in 0..2 {
+                let e = err(&mixed[k][i], &solo[i][k]);
+                eprintln!("step {k} row {i}: batch against solo, relative RMS {e}");
+                ensure!(e <= 2. * noise, "the batched step is further from a step alone than rounding explains");
+            }
+        }
         Ok(())
     }
 
