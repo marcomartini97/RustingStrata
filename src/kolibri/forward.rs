@@ -1,22 +1,18 @@
 //! Kolibri 1.1 forward, mirroring llama.cpp `src/models/kolibri1.cpp` (trace names are its callback names, so
-//! `STRATA_DS_DUMP` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
+//! `--dump` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! ponytail: attention scores and the indexer run on the CPU; a GPU kernel is the next step for prompt speed.
 use super::{KolibriConfig, N_RECENT, N_SINK};
-use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, swiglu_chunk, vec_f32};
+use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
-use crate::hy4::forward::{host_mat, run_experts, sigmoid, silu};
+use crate::engine::moe::{Act, Balance, Block};
+use crate::ops::{sigmoid, top_n};
 use crate::inkling2::forward::{dot_h, dots_h, mix_h};
 use anyhow::Result;
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
-
-enum Ffn<'a> {
-    Dense { gate: Mat<'a>, up: Mat<'a>, down: Mat<'a> },
-    Moe { gate_inp: Mat<'a>, bias: Vec<f32>, gexps: Mat<'a>, uexps: Mat<'a>, dexps: Mat<'a>, gate_sh: Mat<'a>, up_sh: Mat<'a>, down_sh: Mat<'a> },
-}
 
 struct Layer<'a> {
     attn_norm: Vec<f32>,
@@ -28,7 +24,7 @@ struct Layer<'a> {
     post_attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     post_ffw_norm: Vec<f32>,
-    ffn: Ffn<'a>,
+    ffn: Block<'a>,
 }
 
 pub struct KolibriModel<'a> {
@@ -46,7 +42,7 @@ pub struct KolibriModel<'a> {
     /// Per sparse layer with its own K/V: the rounded mean routing key of each complete block of positions.
     blocks: Vec<Vec<f32>>,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
-    cpu_share: std::cell::Cell<f32>,
+    balance: Balance,
     pub toks: Vec<u32>,
     pub trace: bool,
 }
@@ -106,15 +102,6 @@ fn route(logits: &[f32], bias: &[f32], n_used: usize) -> Vec<(usize, f32)> {
     sel.into_iter().map(|e| (e, sigmoid(logits[e]))).collect()
 }
 
-/// The `n` best of `scored` (score, index): highest score first, the lower index on a tie. Returns the indices.
-fn top_n(mut scored: Vec<(f32, u32)>, n: usize) -> Vec<u32> {
-    if scored.len() > n {
-        scored.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.truncate(n);
-    }
-    scored.into_iter().map(|s| s.1).collect()
-}
-
 /// The positions a sparse query at `pos` attends, ascending, or None for all of them. `score` rates a position's
 /// routing key and `block_score` a block's mean key. A query attends its first `N_SINK` and last `N_RECENT`
 /// positions and the `top_k` best of the candidates between them. On an indexer layer the candidates of a long
@@ -165,20 +152,7 @@ impl<'a> KolibriModel<'a> {
         for il in 0..cfg.n_layer {
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}.weight"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}.weight"));
-            let ffn = if il < cfg.n_dense {
-                Ffn::Dense { gate: m("ffn_gate")?, up: m("ffn_up")?, down: m("ffn_down")? }
-            } else {
-                Ffn::Moe {
-                    gate_inp: m("ffn_gate_inp")?,
-                    bias: vec_f32(g, &format!("blk.{il}.exp_probs_b.bias"))?,
-                    gexps: m("ffn_gate_exps")?,
-                    uexps: m("ffn_up_exps")?,
-                    dexps: m("ffn_down_exps")?,
-                    gate_sh: m("ffn_gate_shexp")?,
-                    up_sh: m("ffn_up_shexp")?,
-                    down_sh: m("ffn_down_shexp")?,
-                }
-            };
+            let ffn = Block::load(g, il, il < cfg.n_dense, cfg.n_expert)?;
             layers.push(Layer {
                 attn_norm: v("attn_norm")?,
                 q: m("attn_q")?,
@@ -193,18 +167,18 @@ impl<'a> KolibriModel<'a> {
         }
         let per_head = vec![vec![vec![]; cfg.n_head_kv]; cfg.n_layer];
         Ok(KolibriModel {
-            tok_embd: host_mat(g, "token_embd.weight")?,
+            tok_embd: Mat::host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
             k: per_head.clone(),
             v: per_head,
             first: vec![0; cfg.n_layer],
             blocks: vec![vec![]; cfg.n_layer],
-            cpu_share: std::cell::Cell::new(0.5),
+            balance: Balance::new(cfg.n_layer),
             layers,
             cfg,
             toks: vec![],
-            trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            trace: crate::settings::get().trace,
         })
     }
 
@@ -215,19 +189,7 @@ impl<'a> KolibriModel<'a> {
         self.toks.clear();
     }
 
-    fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
-    }
+    fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
     /// Attention output (before its norm) of the consecutive positions from `p0`. `pools` holds each position's key
     /// pool from the last indexer layer.
@@ -303,7 +265,7 @@ impl<'a> KolibriModel<'a> {
         };
         if nt == 1 && let Some(s) = &sels[0] { self.tr("kq_sel", il as i32, &s.iter().map(|&p| p as f32).collect::<Vec<_>>()); }
         // A chunk whose queries all see a run of consecutive keys (a sliding layer, or a sparse one before it selects) runs on the GPU.
-        let gpu = nt > 4 && std::env::var_os("STRATA_KOL_CPU_ATTN").is_none();
+        let gpu = nt > 4;
         // Rows `from..` of a K or V store as the GPU cache: the K/V heads of a position side by side.
         let rows = |hs: &Vec<Vec<f16>>, from: usize| -> Vec<u16> {
             let mut o = Vec::with_capacity((p0 + nt - from) * nkv * hd);
@@ -356,202 +318,13 @@ impl<'a> KolibriModel<'a> {
         matvec_rows(&l.out, &att.chunks_exact(nh * hd).collect::<Vec<_>>())
     }
 
-    fn ffn(&self, il: usize, cur: &[f32]) -> Vec<f32> {
-        let cfg = &self.cfg;
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => {
-                let y = matvec_many(&[*gate, *up], cur, 0);
-                let a: Vec<f32> = (0..gate.rows).map(|i| silu(y[i]) * y[gate.rows + i]).collect();
-                let mut out = vec![0f32; down.rows];
-                down.matvec(&a, &mut out);
-                out
-            }
-            Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, gate_sh, up_sh, down_sh } => {
-                let ne = cfg.n_expert;
-                // The shared expert rides with the routed ones on the GPU (weight 1); a tensor dump keeps it apart.
-                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::deepseek::mat::dev_info().is_none();
-                let y = if apart { matvec_many(&[*gate_inp, *gate_sh, *up_sh], cur, 0) } else { matvec_many(&[*gate_inp], cur, 0) };
-                let (logits, sh) = y.split_at(ne);
-                self.tr("ffn_moe_logits", il as i32, logits);
-                let sel = route(logits, bias, cfg.n_used);
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-                    for &(e, _) in &sel {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
-                    }
-                }
-                let nl = dexps.rows / ne;
-                // Experts resident in VRAM run on the GPU. Of the others, the CPU computes `cpu_share` from the mapped
-                // file while the GPU uploads and runs the rest, both at once; the share follows the two sides' times.
-                // `STRATA_DS_CPU_SHARE` fixes it; 0 (also `--fixed-experts`) runs every expert on the GPU, replacing
-                // the least recently used VRAM slots: the same numerics on every run.
-                let (share, fixed) = self.share();
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<Mat> = sel.iter().map(|s| gexps.expert_opt(s.0, ne, share == 0.0)).collect();
-                let n_miss = gates.iter().filter(|m| m.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
-                let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
-                for (g, &(e, w)) in gates.into_iter().zip(&sel) {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
-                        on_cpu.push((g, uexps.expert_host(e, ne), dexps.expert_host(e, ne), w));
-                    } else {
-                        on_gpu.push((g, e, w));
-                    }
-                }
-                let cpu_side = || { let t = std::time::Instant::now(); (run_experts(&on_cpu, cur, 0.0, nl), t.elapsed().as_secs_f32()) };
-                let gpu_side = || {
-                    let t = std::time::Instant::now();
-                    let mut list: Vec<_> = on_gpu.iter().map(|&(g, e, w)| (if g.gpu.is_some() { g } else { on(gexps, e) }, on(uexps, e), on(dexps, e), w)).collect();
-                    if !apart { list.push((*gate_sh, *up_sh, *down_sh, 1.0)); }
-                    (run_experts(&list, cur, 0.0, nl), t.elapsed().as_secs_f32())
-                };
-                let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
-                if !fixed { crate::deepseek::mat::follow_routing(&on_cpu.iter().map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>()); }
-                let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
-                if !apart { return mix; }
-                self.tr("ffn_moe_out", il as i32, &mix);
-                let a: Vec<f32> = (0..gate_sh.rows).map(|i| silu(sh[i]) * sh[gate_sh.rows + i]).collect();
-                let mut s = vec![0f32; down_sh.rows];
-                down_sh.matvec(&a, &mut s);
-                self.tr("ffn_shexp_out", il as i32, &s);
-                mix.iter().zip(&s).map(|(a, b)| a + b).collect()
-            }
-        }
-    }
-
-    /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self) -> (f32, bool) {
-        static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let fixed = *FIXED.get_or_init(|| {
-            let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
-            share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
-        });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
-        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
-    }
-
-    /// Move the share toward the side that finished first (`tg`, `tc`: seconds the GPU and the CPU side took).
-    fn balance(&self, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
-    }
-
-    /// `ffn` for the tokens of a prefill chunk, token-major. A routed expert is read once and applied to every token
-    /// that picked it; the experts are split between the GPU and the CPU like the misses in `ffn`.
-    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>]) -> Vec<f32> {
-        let cfg = &self.cfg;
-        let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        let swiglu = |gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]]| -> Vec<f32> {
-            let (gy, uy) = (matvec_rows(gate, x), matvec_rows(up, x));
-            let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| silu(*g) * u).collect();
-            matvec_rows(down, &a.chunks_exact(gate.rows).collect::<Vec<_>>())
-        };
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => swiglu(gate, up, down, &xs),
-            Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, gate_sh, up_sh, down_sh } => {
-                let ne = cfg.n_expert;
-                let (nf, nl) = (gexps.rows / ne, dexps.rows / ne);
-                let logits = matvec_rows(gate_inp, &xs);
-                let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|l| route(l, bias, cfg.n_used)).collect();
-                // Per expert: the (token, rank in the token's selection) pairs that use it.
-                let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
-                for (t, sel) in sels.iter().enumerate() {
-                    for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
-                }
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-                    // In parallel: a read-ahead call waits for the drive's queue.
-                    by_e.keys().collect::<Vec<_>>().par_iter().for_each(|&&e| {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
-                    });
-                }
-                let (share, fixed) = self.share();
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
-                let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
-                let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
-                for (e, g) in gates {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
-                        on_cpu.push((e, g, uexps.expert_host(e, ne), dexps.expert_host(e, ne)));
-                    } else {
-                        on_gpu.push((e, if g.gpu.is_some() { g } else { g.staged() }, on(uexps, e), on(dexps, e)));
-                    }
-                }
-                let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| xs[t]).collect() };
-                let gpu = || {
-                    let t = std::time::Instant::now();
-                    // One round trip for all the experts: the per-token weighted sums come back.
-                    // The shared expert rides along as one more expert of every token, with weight 1, in slot `n_used`.
-                    if std::env::var_os("STRATA_KOL_NOCHUNK").is_none() {
-                        let sh = [gate_sh, up_sh, down_sh];
-                        let col = |i: usize| -> Vec<Mat> { on_gpu.iter().map(|g| [g.1, g.2, g.3][i]).chain([*sh[i]]).collect() };
-                        let mut pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, ..)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
-                        pairs.push((0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect());
-                        if let Some(sum) = swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, 0.0) {
-                            return (vec![], Some(sum), t.elapsed().as_secs_f32());
-                        }
-                    }
-                    // Else two batches for all the experts (gates and ups, then downs).
-                    let n_of = |e: &usize| by_e[e].len();
-                    let mut x = Vec::with_capacity(2 * on_gpu.iter().map(|(e, ..)| n_of(e)).sum::<usize>() * cfg.n_embd);
-                    for (e, ..) in &on_gpu {
-                        for _ in 0..2 { for &(t, _) in &by_e[e] { x.extend_from_slice(xs[t]); } }
-                    }
-                    let y = matvec_rows_many(&on_gpu.iter().flat_map(|(e, g, u, _)| [(*g, n_of(e)), (*u, n_of(e))]).collect::<Vec<_>>(), &x);
-                    let mut act = Vec::with_capacity(y.len() / 2);
-                    let mut at = 0;
-                    for (e, ..) in &on_gpu {
-                        let n = n_of(e) * nf;
-                        act.extend(y[at..at + n].iter().zip(&y[at + n..at + 2 * n]).map(|(g, u)| silu(*g) * u));
-                        at += 2 * n;
-                    }
-                    let dy = matvec_rows_many(&on_gpu.iter().map(|(e, _, _, d)| (*d, n_of(e))).collect::<Vec<_>>(), &act);
-                    let mut at = 0;
-                    let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, ..)| { at += n_of(e) * nl; (*e, dy[at - n_of(e) * nl..at].to_vec()) }).collect();
-                    (out, None, t.elapsed().as_secs_f32())
-                };
-                let cpu = || {
-                    let t = std::time::Instant::now();
-                    // Each weight row is read once for all the tokens of its expert (`matvec_rows`).
-                    let out: Vec<(usize, Vec<f32>)> = on_cpu.par_iter().map(|(e, g, u, d)| (*e, swiglu(g, u, d, &rows_of(*e)))).collect();
-                    (out, t.elapsed().as_secs_f32())
-                };
-                let ((a, gsum, tg), (b, tc)) = crate::overlap::join(gpu, cpu);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
-                // Each token sums its experts in its own selection order, as `ffn` does; the shared expert is added last.
-                let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
-                for (e, dy) in a.iter().chain(&b) {
-                    for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
-                }
-                let mut mix = if gsum.is_some() { vec![0f32; xs.len() * nl] } else { swiglu(gate_sh, up_sh, down_sh, &xs) };
-                for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
-                    let mut sum = vec![0f32; nl];
-                    // An expert of the device's chunk has no row here: its weighted output is in `gsum`.
-                    for (d, &(_, w)) in ds[t].iter().zip(&sels[t]).filter(|(d, _)| !d.is_empty()) {
-                        for j in 0..nl { sum[j] += w * d[j]; }
-                    }
-                    if let Some(g) = &gsum { for j in 0..nl { sum[j] += g[t * nl + j]; } }
-                    for j in 0..nl { m[j] += sum[j]; }
-                }
-                mix
-            }
-        }
-    }
-
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
         self.forward(&[tok], true)
     }
 
-    /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
-    /// `STRATA_DS_CHUNK` tokens (default 1024, or 1 with a tensor dump, which covers only the tokens that run alone). A chunk reads each routed expert
-    /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
+    /// Reads `toks`; the logits of the last one.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 1024 });
-        for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
-        self.step(last)
+        crate::engine::in_chunks(self, toks, 1024, |m, c, last| m.forward(c, last))
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`.
@@ -586,7 +359,8 @@ impl<'a> KolibriModel<'a> {
             let t = std::time::Instant::now();
             let hs = normed(&xs, &self.layers[il].ffn_norm);
             if nt == 1 { self.tr("ffn_norm", il as i32, &hs[0]); }
-            let f = if nt == 1 { self.ffn(il, &hs[0]) } else { self.ffn_batch(il, &hs) };
+            let act = Act::SwiGlu(0.0);
+            let f = self.layers[il].ffn.run(il, &self.balance, &hs, (act, act), |l, bias| route(l, bias, self.cfg.n_used), |_| ());
             for (x, f) in xs.iter_mut().zip(f.chunks_exact(n)) {
                 rms_norm_w(f, &self.layers[il].post_ffw_norm, eps, &mut cur);
                 for j in 0..n { x[j] += cur[j]; }
@@ -610,11 +384,9 @@ impl<'a> KolibriModel<'a> {
             logits = vec![0f32; self.out_w.rows];
             self.out_w.matvec(&cur, &mut logits);
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
-            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
+        if crate::settings::profile() {
+            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), {}",
+                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.balance);
         }
         logits
     }
@@ -650,7 +422,7 @@ mod tests {
     }
 
     /// The GPU chunk attention against `head_group` on the same f16 rows, with a window and keys from before the
-    /// chunk. Skips without a GPU (`STRATA_DS_GPU=1` opens one).
+    /// chunk. Skips without a GPU (`--gpu` opens one).
     #[test]
     fn gpu_window_attention_matches_cpu() {
         let (nt, nh, nkv, hd, win, base) = (40usize, 6usize, 2usize, 128usize, 7usize, 5usize);
@@ -674,7 +446,7 @@ mod tests {
     }
 
     /// The GPU attention over key lists against `head_group` on the gathered rows: lists of different lengths, one
-    /// shorter than a tile of 32 keys. Skips without a GPU (`STRATA_DS_GPU=1` opens one).
+    /// shorter than a tile of 32 keys. Skips without a GPU (`--gpu` opens one).
     #[test]
     fn gpu_list_attention_matches_cpu() {
         let (nt, nh, nkv, hd, np) = (9usize, 6usize, 2usize, 128usize, 300usize);

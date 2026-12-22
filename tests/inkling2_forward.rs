@@ -1,5 +1,5 @@
 //! Gated by STRATA_INKLING2_MODEL (path to Inkling-2-Mini-IQ4_NL.gguf). Skips when unset.
-//! `STRATA_DS_GPU=1` (with `STRATA_DS_BACKEND=cuda` or `vulkan`) runs the same tests through the GPU matvecs.
+//! `STRATA_TEST_GPU=cuda` (or `vulkan`) runs the same tests through the GPU matvecs.
 //! The reference tokens are llama.cpp's greedy continuations (commit c622f62, CPU, `/completion` at temperature 0).
 mod common;
 use rusting_strata::{gguf::Gguf, inkling2::forward::Inkling2Model, tokenizer::Tokenizer};
@@ -55,12 +55,13 @@ fn chunked_prefill_matches_token_by_token() {
     let _lock = common::gpu_lock();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let toks = tok.encode(&"The capital of France is Paris. ".repeat(12)).unwrap();
+    let on_gpu = common::test_gpu().is_some();
     let (mut a, mut b) = (Inkling2Model::new(&g).unwrap(), Inkling2Model::new(&g).unwrap());
     let chunked = a.prefill(&toks);
     let mut stepped = vec![];
     for &t in &toks { stepped = b.step(t); }
     let worst = chunked.iter().zip(&stepped).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    let limit = if std::env::var("STRATA_DS_GPU").as_deref() == Ok("1") { 3.0 } else { 1e-3 };
+    let limit = if on_gpu { 3.0 } else { 1e-3 };
     assert!(worst < limit, "chunked prefill logits differ by {worst}");
 }
 
@@ -93,12 +94,12 @@ fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Ve
     got
 }
 
-/// Drafts need the GPU path (a draft batch is verified in one pass there), so this runs with `STRATA_DS_GPU=1`.
+/// Drafts need the GPU path (a draft batch is verified in one pass there), so this runs with `STRATA_TEST_GPU` set.
 /// `STRATA_INKLING2_DSPARK` (path to a DSpark draft file) adds the draft-model part.
 #[test]
 fn speculative_ngram_and_dspark_match_greedy() {
     let Some(g) = open() else { return };
-    if std::env::var("STRATA_DS_GPU").as_deref() != Ok("1") { eprintln!("STRATA_DS_GPU is not 1, skipping"); return; }
+    if common::test_gpu().is_none() { eprintln!("STRATA_TEST_GPU is not set, skipping"); return; }
     let _lock = common::gpu_lock();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let eos = tok.eos_ids();

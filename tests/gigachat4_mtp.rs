@@ -5,7 +5,7 @@ use rusting_strata::{engine::Model, gguf::Gguf, gigachat4, tokenizer::Tokenizer}
 #[test]
 fn mtp_decode_matches_plain_steps() {
     let Ok(p) = std::env::var("STRATA_GIGACHAT4_MODEL") else { eprintln!("STRATA_GIGACHAT4_MODEL unset, skipping"); return };
-    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") };
+    rusting_strata::settings::update(|s| s.fixed_experts = true);
     rusting_strata::engine::use_gpu();
     gigachat4::MTP.store(true, std::sync::atomic::Ordering::Relaxed);
     let g = Gguf::open(std::path::Path::new(&p)).unwrap();

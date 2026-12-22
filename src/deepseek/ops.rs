@@ -1,5 +1,7 @@
 //! Small CPU f32 building blocks of the DeepSeek-V4.1 forward, mirroring llama.cpp deepseek41.cpp.
 
+use crate::ops::sigmoid;
+
 /// RMS norm without weight: x / sqrt(mean(x^2) + eps).
 pub fn rms_norm(x: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
@@ -107,10 +109,6 @@ pub struct Hc {
     pub comb: [f32; 16],
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
 /// mixes: 24 values (hc_fn @ rms(flat x)); scale: 3; base: 24.
 pub fn hc_coeffs(mixes: &[f32], scale: &[f32], base: &[f32], hc_eps: f32, iters: usize) -> Hc {
     let mut pre = [0.0; 4];
@@ -191,10 +189,6 @@ pub fn route(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, scale: f32
     if n_used < idx.len() { idx.select_nth_unstable_by(n_used, rank); }
     let take = n_used.min(idx.len());
     idx[..take].sort_unstable_by(rank);
-    if n_used > 0 && n_used < idx.len() && std::env::var_os("STRATA_DS_MARGIN").is_some() {
-        let s = |i: usize| probs[i] + bias[i];
-        eprintln!("margin {:.4} sel={:?} next={}", s(idx[n_used - 1]) - s(idx[n_used]), &idx[..n_used], idx[n_used]);
-    }
     idx.truncate(n_used);
     let sum: f32 = idx.iter().map(|&i| probs[i]).sum();
     idx.into_iter()

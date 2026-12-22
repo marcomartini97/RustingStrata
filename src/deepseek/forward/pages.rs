@@ -78,7 +78,7 @@ mod linux {
     }
 }
 
-/// Bytes of expert pages found missing when their reads were requested (STRATA_DS_PROF).
+/// Bytes of expert pages found missing when their reads were requested (--profile).
 pub(super) static MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Return whether the entire matrix was already cached, when known.

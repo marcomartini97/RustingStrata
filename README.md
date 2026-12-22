@@ -6,10 +6,6 @@ RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE mod
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
 step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4, Muse Glimmer 1.5, NemoChonk Nano, Kaze-T1 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
-
 Version 1.8.8.
 
 ## Numbers
@@ -39,8 +35,6 @@ the same machine. The load script is `tools/loadtest.py`: N streamed chats at on
 - vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
 - The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
 - The MoE column moves by about 30% between runs on this machine.
-
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -73,24 +67,14 @@ updated with that package manager.
 | Backend | Needs |
 |---|---|
 | CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
+| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. |
+| HIP (experimental) | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`) and an RDNA card. |
 
-- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
-  use.
-- CUDA automatically selects a register-cached RMSNorm for unquantized output widths 768, 2048, 4096 and 8192 on
-  Blackwell (SM 100, 103, 120 and 121), and on Ada (SM 89) from 128 rows a launch. Aligned batches
-  (of at least 16384 elements on Ada) use vectorized add, SwiGLU and NemoChonk's activation and stream update when the
-  length is divisible by two on Ada or four on Blackwell. Set `STRATA_CUDA_MODERN=0` before startup to compare with the
-  generic kernels; 2 or 4 picks the kernels of Ada or Blackwell on any card.
-- Blackwell needs the CUDA toolkit (NVRTC) 12.8 or newer.
-- CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
-- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
-  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
-- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
-- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
-
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
+- The first CUDA or HIP run compiles the kernels and caches them.
+- Blackwell needs the CUDA toolkit (NVRTC) 12.8 or newer. CUDA 13 dropped Pascal and Volta, which need 12.x.
+- NVRTC is looked for on the library path, in `CUDA_PATH` and in the usual toolkit folders. Without it the run falls
+  back to Vulkan.
+- The CUDA kernels follow the card. `--cuda-kernels generic|ada|blackwell` picks a set by hand, for comparisons.
 
 ### Uninstall
 
@@ -140,28 +124,85 @@ rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
-usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
-[Kaze-T1](docs/MODELS.md#kaze-t1-10m-a7m) runs on the CPU without extra flags.
+On a machine without a usable GPU, use `--fast-cpu`. Without either flag the Qwen family runs on the CPU reference,
+which is slow and meant for checking. The other models open the GPU by themselves; `--backend cpu` keeps them off it.
 
-For [Qwen4-35B-A3B UD-IQ1_S on a four-core Intel CPU](docs/MODELS.md#qwen4-35b-a3b-ud-iq1_s-on-cpu),
-run `./run-qwen4.sh` from the checkout. It looks for the two shards in `../llama-cpp/models/`.
-[LFM3-VL-2B](docs/MODELS.md#lfm3-vl-2b-on-cpu), with image input, runs the same way with `./run-lfm.sh`, and
-[Nanbeige4.3-3B](docs/MODELS.md#nanbeige43-3b-on-cpu) with `./run-nanbeige.sh`.
+## Models
 
-## Docs
+Pass the first shard of a split file. Every model works with `chat`, `generate`, `serve`, `bench` and `score`.
 
-- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](docs/HOSTING.md): running a server for other people.
-- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
-- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
-  [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
-  AMD notes, the HIP backend.
-- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+| Family | Runs on | Notes |
+|---|---|---|
+| Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ternary Bonsai 2, Recursive Flint, SenseNova-Loop | CUDA, Vulkan, CPU | main engine; LoRA, MTP drafts, `--parallel` |
+| MiniCPM5 | CUDA, CPU | |
+| LFM3, Nanbeige4.3, Kaze-T1 | CPU | `--fast-cpu` for the first two |
+| NemoChonk Nano | CUDA, Vulkan, CPU | images, tools, `--parallel`; `.basalt` packs too |
+| DeepSeek-V4.1-Flash, Hy4-flash, Kolibri 1.1, Inkling 2 Mini, Raon-1 mini, Gemma 4 | CUDA, Vulkan, CPU | |
+| GLM-5.3-Flash, GigaChat 4 | CUDA, CPU | |
+| Muse Glimmer 1.5 | CPU with GPU offload | images, DFlash2 drafts |
+
+GGUF types: F32, F16, BF16, F8_E4M3, Q4_0 to Q8_1, the K-quants, IQ1_S to IQ4_NL, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0,
+PTQ1_0, MXFP4, NVFP4, and TQ2_T, TQK6 and TQK7 of agentionai's fork.
+
+## Options
+
+`rustingstrata COMMAND --help` describes every option. Everything is set there; there are no environment variables to
+know. The ones that matter most:
+
+| Option | What it does |
+|---|---|
+| `--gpu`, `--backend NAME`, `--device 0,1`, `--split 30,70` | Where to run, and how several GPUs share the layers. |
+| `--ctx N` | Context length. K/V memory grows with it. |
+| `--kv q8` | K/V cache format: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo3`, `turbo2`, or a pair such as `f16-q8`. |
+| `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |
+| `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM; `0` runs all of them on the GPU. It adapts by itself. |
+| `--mtp N`, `--mtp-model FILE`, `--draft-model FILE`, `--spec-type` | Speculative decoding. |
+| `--vram-margin MB`, `--cache-ram MB` | VRAM left free; RAM for parked conversations. |
+| `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |
+| `--lora FILE:SCALE` | LoRA adapter, Qwen family only. |
+| `--preset FILE` | Read options from a file of `name = value` lines. Options given on the command line win. |
+| `--profile`, `--verbose` | Where the time goes; details for a bug report. |
+
+`rustingstrata calibrate --model FILE` measures the fastest settings once per model and machine, and later runs use
+them.
+
+## Server
+
+The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/models`), the Anthropic API (`/v1/messages`,
+`/v1/messages/count_tokens`), and has `/health`, `/metrics`, `/slots`, `/tokenize` and `/detokenize`. Reasoning comes
+in `reasoning_content`; `--think false` turns it off.
+
+`serve --router FILE` serves several models, one loaded at a time. The file has the preset syntax, with a section per
+model (see `examples/router.example.toml`).
+
+For other people:
+
+```bash
+rustingstrata serve --model $M --gpu --parallel 4 --ctx 32768 --kv q8 --max-tokens 4096 \
+    --api-key @/etc/strata/admin.key --api-keys /etc/strata/keys.txt --usage-log usage.jsonl
+```
+
+- `@FILE` keeps a key out of the process list. The keys file has one `name key` pair a line; those keys reach only the
+  chat, token and model-list routes. A changed file applies from the next request.
+- Keep it on the loopback address behind a reverse proxy with TLS. Without a key, anyone who reaches the port can use
+  the server.
+- `--ctx` is per conversation, so `--parallel N` takes N times the K/V memory.
+
+Docker (NVIDIA):
+
+```bash
+docker build -t rustingstrata .
+docker run --gpus all -p 8080:8080 -v ./models:/models -v strata-cache:/cache rustingstrata
+```
+
+A second machine can hold the first layers, with the same model file on both:
+
+```bash
+rustingstrata rpc-worker --model $M --addr 0.0.0.0:50052 --rpc-key @key.txt   # there
+rustingstrata serve --model $M --gpu --rpc 192.168.1.5:50052 --rpc-key @key.txt
+```
+
+The connection is not encrypted: use a network you trust or an SSH tunnel.
 
 ## Development
 
@@ -173,8 +214,21 @@ python -I tools/parity.py $M --extra=--gpu --tag gpu   # agreement with llama.cp
 
 CI only builds, so run the tests before a pull request.
 
-The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
-and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
+Where things are:
+
+| Path | What |
+|---|---|
+| `src/main.rs`, `src/settings.rs` | The command line, and the settings it hands to everything below. Nothing reads its configuration from the environment. |
+| `src/serve.rs`, `src/web/` | The HTTP server and the chat page. |
+| `src/model.rs`, `src/gpu_model.rs` | The main engine (Qwen family): CPU reference and GPU forward. |
+| `src/engine/` | The engine of every other model: loading, sampling, chat, server and benchmarks, written once. |
+| `src/<model>/` | What one architecture adds to it: an `Arch` (load, template, reply format) and a `Model` (forward). |
+| `src/cuda/`, `src/vulkan/`, `src/hip/` | The GPU backends, behind the trait in `src/backend.rs`. |
+
+To add an architecture, implement `engine::Arch` and `engine::Model` and list it in `with_arch!`.
+
+Tests that need a model file read its path from a variable named in the test and skip without it.
+`STRATA_TEST_BACKENDS=cuda` limits the GPU tests to one backend.
 
 ## License
 

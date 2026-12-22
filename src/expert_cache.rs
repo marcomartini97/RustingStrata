@@ -155,7 +155,7 @@ pub struct ExpertCache {
     prompt: Vec<f32>,
     /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
     steady: f32,
-    /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
+    /// None under `--fixed-experts`: placement ignores and keeps the saved profile and never adapts.
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
@@ -183,7 +183,7 @@ fn profile_path(m: &Model) -> PathBuf {
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
 }
 
-/// `STRATA_MAP_EXPERTS=1`, for an integrated GPU (unified memory): register the expert tensors' pages of the mapped
+/// `--map-experts`, for an integrated GPU (unified memory): register the expert tensors' pages of the mapped
 /// model file with the device and return, per layer, the device address of each of its three tensors. The kernels
 /// then read every expert in place: no copy into device memory, and the CPU and the GPU share the page cache.
 /// None (the pools are used) when the model does not fit RAM (registered pages cannot be reclaimed, so nothing else
@@ -191,12 +191,12 @@ fn profile_path(m: &Model) -> PathBuf {
 /// that fails partway, or a tensor lookup after all of them, releases what it took.
 fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>], fits_ram: bool) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
     if !fits_ram {
-        crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory (STRATA_MAP_EXPERTS)");
+        crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory");
         return Ok(None);
     }
     // CUDA registers a read-only mapping by copying its pages into RAM, and reads nothing in place.
     if gpu.pin_cold_only() {
-        crate::say!("expert pages: this backend cannot read the mapped file in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+        crate::say!("expert pages: this backend cannot read the mapped file in place, the experts go to device memory");
         return Ok(None);
     }
     let t0 = std::time::Instant::now();
@@ -212,12 +212,12 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
             Ok(true) => { bytes += len; unregistered.set(i + 1); }
             Ok(false) => {
                 give_back();
-                crate::say!("expert pages: this backend maps no host memory, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                crate::say!("expert pages: this backend maps no host memory, the experts go to device memory");
                 return Ok(None);
             }
             Err(e) => {
                 give_back();
-                crate::say!("expert pages: registering the mapped file failed ({e:#}); the experts go to device memory (STRATA_MAP_EXPERTS)");
+                crate::say!("expert pages: registering the mapped file failed ({e:#}); the experts go to device memory");
                 return Ok(None);
             }
         }
@@ -228,7 +228,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
         for (i, name) in MATS.iter().enumerate() {
             let Ok(w) = m.w.layer(il, name) else {
                 give_back();
-                crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory");
                 return Ok(None);
             };
             // A slot starts on an 8-byte word and is a whole number of them; F32 and BF16 rows are read as 16-byte
@@ -239,25 +239,24 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
                 Some(a) => out[il][i] = a,
                 None => {
                     give_back();
-                    crate::say!("expert pages: layer {il} {name} cannot be read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                    crate::say!("expert pages: layer {il} {name} cannot be read in place, the experts go to device memory");
                     return Ok(None);
                 }
             }
         }
     }
-    crate::say!("expert pages: {} MB of the model file mapped for the GPU in {:.1} s, every expert is read in place (STRATA_MAP_EXPERTS)", bytes >> 20, t0.elapsed().as_secs_f64());
+    crate::say!("expert pages: {} MB of the model file mapped for the GPU in {:.1} s, every expert is read in place", bytes >> 20, t0.elapsed().as_secs_f64());
     Ok(Some(out))
 }
 
-/// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
-/// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
+/// Whether the experts are read in place: `--map-experts`, unless a LoRA rewrites the weights after the load or
+/// `--expert-mb` asks for slots.
 pub(crate) fn map_wanted(m: &Model) -> bool {
-    if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
-    if std::env::var_os("STRATA_EXPERT_MB").is_some() {
-        crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
-        return false;
-    }
-    true
+    map_wanted_by(&crate::settings::get(), m)
+}
+
+fn map_wanted_by(s: &crate::settings::Settings, m: &Model) -> bool {
+    s.map_experts && s.expert_mb.is_none() && m.loras.is_empty()
 }
 
 impl ExpertCache {
@@ -299,7 +298,7 @@ impl ExpertCache {
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget as f64 / total.max(1) as f64).min(1.0);
-        let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
+        let profile = (!crate::settings::get().fixed_experts).then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
@@ -745,14 +744,12 @@ impl ExpertCache {
     ///
     /// `keep_decode` (serve): the prompt blends in gently (25% of steady state) and swaps at most 10% of each pool's
     /// slots, then `counts` go back to what decode had learned, so a turn's tool output neither flushes the last
-    /// reply's hot set nor erases its counts (#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
-    /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
-    /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
+    /// reply's hot set nor erases its counts (#139). Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt,
+    /// 128-token reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
         if self.mapped { self.prompt.fill(0.0); return Ok(()); }
-        let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
-        if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
-            let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
+        if self.profile.is_some() {
+            let protect = keep_decode;
             let kept = keep_decode.then(|| self.counts.clone());
             self.blend_prompt(protect);
             let max_swaps = if protect {
@@ -1125,7 +1122,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&p).ok();
     }
 
-    /// `STRATA_EXPERT_MB` is an explicit choice of the pools, so it wins over the switch; a LoRA rewrites the
+    /// `--expert-mb` is an explicit choice of the pools, so it wins over the switch; a LoRA rewrites the
     /// weights after the load, so mapping them would read the file instead of the adapter.
     #[test]
     fn the_switch_yields_to_an_explicit_budget_and_to_lora() {
@@ -1133,21 +1130,13 @@ pub(crate) mod tests {
         crate::testutil::make_qwen3moe(&p);
         let g = crate::gguf::Gguf::open(&p).unwrap();
         let mut m = Model::load(&g).unwrap();
-        let had = (std::env::var_os("STRATA_MAP_EXPERTS"), std::env::var_os("STRATA_EXPERT_MB"));
-        unsafe {
-            std::env::set_var("STRATA_MAP_EXPERTS", "1");
-            std::env::remove_var("STRATA_EXPERT_MB");
-        }
-        assert!(map_wanted(&m));
-        unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
-        assert!(!map_wanted(&m), "STRATA_EXPERT_MB=0 asks for every expert on the CPU");
-        unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+        let mut s = crate::settings::Settings { map_experts: true, ..Default::default() };
+        assert!(map_wanted_by(&s, &m));
+        s.expert_mb = Some(0);
+        assert!(!map_wanted_by(&s, &m), "no VRAM for slots asks for every expert on the CPU");
+        s.expert_mb = None;
         m.loras.push(crate::model::Lora { scale: 1.0, alpha: 1.0, entries: Default::default() });
-        assert!(!map_wanted(&m), "a LoRA's weights are not in the file");
-        unsafe {
-            match had.0 { Some(v) => std::env::set_var("STRATA_MAP_EXPERTS", v), None => std::env::remove_var("STRATA_MAP_EXPERTS") }
-            if let Some(v) = had.1 { std::env::set_var("STRATA_EXPERT_MB", v) }
-        }
+        assert!(!map_wanted_by(&s, &m), "a LoRA's weights are not in the file");
         std::fs::remove_file(&p).ok();
     }
 
@@ -1265,7 +1254,7 @@ pub(crate) mod tests {
         assert!(!empty.fully_resident(), "a cache without layers has nothing to be resident");
     }
 
-    /// `STRATA_MAP_EXPERTS`: every expert resident, the table is the expert id, the matrices' addresses are the
+    /// `--map-experts`: every expert resident, the table is the expert id, the matrices' addresses are the
     /// file's own tensors with their own strides, there is no prefetch geometry, and nothing can be resized.
     #[test]
     fn mapped_cache_has_no_pools_and_reads_each_tensor_where_it_lies() {

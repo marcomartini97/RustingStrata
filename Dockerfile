@@ -1,4 +1,4 @@
-# RustingStrata server image for NVIDIA (CUDA) and Vulkan GPUs. docs/HOSTING.md, "Docker", has the run commands.
+# RustingStrata server image for NVIDIA (CUDA) and Vulkan GPUs. The README has the run commands.
 #   docker build -t rustingstrata .
 FROM rust:1-bookworm AS build
 WORKDIR /src
@@ -16,9 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cuda-nvrtc-12-9 libvulkan1 mesa-vulkan-drivers libxext6 libegl1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/rustingstrata /usr/local/bin/
-# The runtime package has no unversioned libnvrtc.so, so the engine is given the name. /cache holds the calibration,
+# /cache holds the calibration,
 # the compiled kernels and the expert placement: mount it, or every new container starts without them.
-ENV STRATA_NVRTC=libnvrtc.so.12 XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
+ENV XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 VOLUME ["/cache", "/models"]
 EXPOSE 8080
 ENTRYPOINT ["rustingstrata"]

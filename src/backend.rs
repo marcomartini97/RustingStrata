@@ -11,10 +11,9 @@ pub const ATT_SPLITS: usize = 32;
 pub const ATT_SPLITS_1: usize = 16;
 /// Positions from which decode attention shares K/V loads across a GQA group (break-even measured near 2K).
 pub const ATT_GQA_MIN: i32 = 2048;
-/// ATT_GQA_MIN, or STRATA_ATT_GQA_MIN when set (a test knob for drivers that get one of the two kernels wrong).
 pub fn att_gqa_min() -> i32 {
     static M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("STRATA_ATT_GQA_MIN").ok().and_then(|v| v.parse().ok()).filter(|&v: &i32| v >= 0).unwrap_or(ATT_GQA_MIN))
+    *M.get_or_init(|| ATT_GQA_MIN)
 }
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
@@ -647,12 +646,6 @@ pub trait Backend: Send {
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (one `n_rot` row per token; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
     fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_rope not implemented", self.name()) }
-    /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
-    /// the first two axes of an [outer, inner, width] array of 32-bit words.
-    fn ds_prefill_chain(&self) -> bool { false }
-    fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
-        anyhow::bail!("{}: ds_transpose not implemented", self.name())
-    }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -943,12 +936,10 @@ pub trait Backend: Send {
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
-    /// First prompt position eligible for QSA gather: `idx_top_k` is the model's QSA selection width (`Model::qsa`;
-    /// 0 when the model has no QSA). Backends may keep this experimental and disabled by default; HIP keeps its
-    /// existing STRATA_QSA_GATHER policy and default.
+    /// First prompt position eligible for QSA gather: `idx_top_k` is the model's QSA selection width (`Model::qsa`; 0
+    /// when the model has no QSA). Backends may keep this experimental and disabled by default.
     fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
-        self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
-            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
+        self.has_qsa_gather().then_some(8 * 1024)
     }
 
     /// Bytes of one QSA pooled-key value: `qsa_pool` writes and the scores read 4 (f32) or 2 (f16).
@@ -1112,23 +1103,14 @@ pub trait Backend: Send {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
     }
 
-    /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
-    fn moe_prefetch_supported(&self) -> bool { false }
-
-    /// Hint into L2 the cached slots of the experts `ids` of a layer (`table` maps expert to slot, -1 = on the CPU):
-    /// `STRATA_MOE_PREFETCH`, a performance knob only. A no-op where `moe_prefetch_supported` is false.
-    fn moe_prefetch(&self, ids: u64, k: usize, table: u64, base: u64, stride: usize, bytes: usize) -> anyhow::Result<()> {
-        let _ = (ids, k, table, base, stride, bytes);
-        Ok(())
-    }
 
     /// Whether `dense_prefetch` does anything here (HIP on gfx12 only).
     fn dense_prefetch_supported(&self) -> bool { false }
 
     /// While the CPU worker computes this layer's missed experts, read the next layer's dense weights into L2 / the
-    /// Infinity Cache. `ranges`: `nr` pairs (address, bytes) of `u64` on the device. Returns at once when none of
-    /// the `kt` `slots` missed, and stops when the worker's done flag in `mb` shows `step[1]`. `STRATA_DENSE_PREFETCH`,
-    /// a performance knob only. A no-op where `dense_prefetch_supported` is false.
+    /// Infinity Cache. `ranges`: `nr` pairs (address, bytes) of `u64` on the device. Returns at once when none of the
+    /// `kt` `slots` missed, and stops when the worker's done flag in `mb` shows `step[1]`. A no-op where
+    /// `dense_prefetch_supported` is false.
     fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
         let _ = (mb, slots, kt, step, ranges, nr);
         Ok(())

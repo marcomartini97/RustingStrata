@@ -49,8 +49,7 @@ fn lists_and_calls_tools() {
 #[test]
 fn a_hung_call_times_out_and_the_server_restarts() {
     if !python() { eprintln!("skip: no python3"); return; }
-    // SAFETY: set before the hub starts any thread that reads it.
-    unsafe { std::env::set_var("STRATA_MCP_TIMEOUT", "1") };
+    rusting_strata::settings::update(|s| s.testing.mcp_timeout = Some(std::time::Duration::from_secs(1)));
     let h = hub("hang");
     let t = std::time::Instant::now();
     assert!(h.call("echo", "hang", json!({})).unwrap_err().to_string().contains("no answer"));

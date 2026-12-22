@@ -37,7 +37,6 @@ impl<'a> Drafter<'a> {
         cfg: &Config,
         card: usize,
         output: &Mat,
-        layers: &[Layer],
     ) -> Result<Self> {
         let v = |key: &str, n| {
             let name = format!("mtp.{key}");
@@ -62,7 +61,7 @@ impl<'a> Drafter<'a> {
         );
         Ok(Self {
             depth,
-            cards: mtp_cuda::Card::load(output, layers, cfg.n_used * (depth + 1)),
+            cards: mtp_cuda::Card::load(output),
             enorm: v("enorm", D)?,
             hnorm: v("hnorm", D)?,
             norm: v("norm", D)?,
@@ -277,7 +276,7 @@ impl Model<'_> {
             // Draft states are never committed. History uses target rows only.
             d.attn.truncate(base);
             self.make_expert_room(ids.len())?;
-            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), true, false)? {
+            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), false)? {
                 self.place_experts(ids.len())?;
                 let d = self.mtp.as_mut().unwrap();
                 d.proposed += count;
@@ -297,7 +296,7 @@ impl Model<'_> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack, STRATA_DS_GPU=1 and STRATA_DS_BACKEND=cuda"]
+#[ignore = "set STRATA_NEMO_MODEL to a Mistral 5 Basalt pack, --gpu and STRATA_DS_BACKEND=cuda"]
 fn checkpoint_reject_and_resume() -> Result<()> {
     // With `STRATA_NEMO_GGUF`, that file is the target and the pack only gives its head.
     let pack = std::env::var("STRATA_NEMO_MODEL")?;

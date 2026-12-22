@@ -68,11 +68,6 @@ pub struct DFlash<'a> {
     _gguf: Option<Box<Gguf>>,
 }
 
-#[inline]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
 /// NeoX-style rotary embedding in-place on `n_heads` heads of dimension `hd` at position `pos`.
 fn rope_neox_inplace(v: &mut [f32], n_heads: usize, hd: usize, pos: usize, base: f32) {
     let half = hd / 2;
@@ -441,7 +436,7 @@ impl<'a> DFlash<'a> {
             let mrefs: Vec<&[f32]> = m_in.chunks_exact(ne).collect();
             let mut gy = matvec_rows(&dl.gate, &mrefs);
             let uy = matvec_rows(&dl.up, &mrefs);
-            for (g, u) in gy.iter_mut().zip(&uy) { *g = silu(*g) * *u; }
+            for (g, u) in gy.iter_mut().zip(&uy) { *g = crate::ops::silu(*g) * *u; }
             let nf = dl.gate.rows;
             let grefs: Vec<&[f32]> = gy.chunks_exact(nf).collect();
             let mut fo = matvec_rows(&dl.down, &grefs);

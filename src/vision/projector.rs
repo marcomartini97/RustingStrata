@@ -21,7 +21,7 @@ mod deepseek;
 #[path = "pixtral.rs"]
 mod pixtral;
 
-fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
+fn dbg() -> bool { false }
 
 pub struct VisionProjector {
     pub model: ClipModel,
@@ -274,11 +274,6 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&Pr
     }).collect();
     let mut x = reordered;
 
-    if std::env::var("STRATA_VISION_DEBUG").is_ok() {
-        let sum: f32 = x.iter().sum();
-        eprintln!("inp_pos_emb sum = {sum}");
-        eprintln!("inp_pos_emb row0 first3 = {:?} last3 = {:?}", &x[..3], &x[n_embd - 3..n_embd]);
-    }
 
     // 3. pre-layernorm (optional in qwen3vl).
     if p.model.has("v.pre_ln.weight") {
@@ -522,16 +517,14 @@ fn encode_lfm3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result
     rows(out, n_merged, c.projection_dim)
 }
 
-/// Int8 matmuls for the LFM3-VL tower on the CPU: each matrix is quantized to Q8_0 once per projector file and kept
-/// in the eight-row AVX2 layout of the text model's packed weights; activations go to Q8_K. About 190 MiB for
-/// LFM3-VL. The GPU (`--gpu` vision), a CPU without AVX2 and `STRATA_VISION_F16=1` use `matmul` on the file's F16.
+/// Int8 matmuls for the LFM3-VL tower on the CPU: each matrix is quantized to Q8_0 once per projector file and kept in
+/// the eight-row AVX2 layout of the text model's packed weights; activations go to Q8_K. About 190 MiB for LFM3-VL.
 mod q8 {
     use super::*;
 
     pub(super) fn matmul(p: &VisionProjector, name: &str, w: &Tensor, x: &[f32], n: usize) -> Vec<f32> {
         #[cfg(target_feature = "avx2")]
-        if !gpu_enabled() && std::env::var_os("STRATA_VISION_F16").is_none()
-            && let Some(m) = packed(p, name, w)
+        if !gpu_enabled() && let Some(m) = packed(p, name, w)
         {
             let xq: Vec<_> = x.par_chunks(w.cols).map(crate::cpu_moe::quantize_q8k).collect();
             let ys = m.mm(&xq, 1.0);
@@ -1279,18 +1272,16 @@ fn apply_use_gpu<B>(at: &mut Option<(Option<String>, usize, usize)>, backend: &m
 }
 
 /// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan), keeping `margin` bytes of its VRAM
-/// free as the rest of the run does (`Backend::set_vram_margin`). `STRATA_VISION_CPU` keeps the CPU. May be called
-/// again on `/api/load` when `device` or `vram_margin` changes.
+/// free as the rest of the run does (`Backend::set_vram_margin`). May be called again on `/api/load` when `device` or
+/// `vram_margin` changes.
 pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
-    if std::env::var_os("STRATA_VISION_CPU").is_none() {
-        let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
-        let VisionGpu { at, backend } = &mut *g;
-        apply_use_gpu(at, backend, kind, device, margin);
-        GPU_ENABLED.store(true, Relaxed);
-    }
+    let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let VisionGpu { at, backend } = &mut *g;
+    apply_use_gpu(at, backend, kind, device, margin);
+    GPU_ENABLED.store(true, Relaxed);
 }
 
-/// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
+/// Whether GPU vision encoding is enabled.
 pub fn gpu_enabled() -> bool { GPU_ENABLED.load(Relaxed) }
 
 fn is_oom_error(e: &anyhow::Error) -> bool {

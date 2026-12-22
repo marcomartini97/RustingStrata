@@ -1,4 +1,4 @@
-//! `--llama-numerics` kernels. A separate test binary: the mode is read from the environment when a `Gpu` compiles its
+//! `--llama-numerics` kernels. A separate test binary: the mode is read from the settings when a `Gpu` compiles its
 //! kernels, so setting it here cannot leak into the other GPU tests.
 mod common;
 use common::{down, up};
@@ -51,7 +51,7 @@ fn llama_attn(q: &[f32], kc: &[u16], vc: &[u16], qg: &[f32], n_pos: usize, nh: u
     out
 }
 
-/// One test owns both Gpus: the environment variable set here would leak into a parallel test's default Gpu.
+/// One test owns both Gpus: the setting made here would leak into a parallel test's default Gpu.
 #[test]
 fn llama_mode_attention() {
     let base = match Gpu::new(0) {
@@ -59,7 +59,7 @@ fn llama_mode_attention() {
         Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: no GPU: {e:#}"); return }
         Err(e) => panic!("{e:#}"),
     };
-    unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") }
+    rusting_strata::settings::update(|s| s.llama_numerics = true);
     let llama = Gpu::new(0).unwrap();
     // Vulkan in llama mode must give CUDA's llama-mode bits.
     let vk = match rusting_strata::vulkan::Vk::new(0) {

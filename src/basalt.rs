@@ -1176,10 +1176,6 @@ fn push_owned_f32(
     });
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
 /// Permute row groups from `(H, G, inner)` to `(G, H, inner)` (for NemoChonk GDP `k`, `v`, `beta`, `conv`).
 fn permute_hg_to_gh(src: &[u8], h: usize, g: usize, inner_bytes: usize) -> Vec<u8> {
     let mut dst = vec![0u8; h * g * inner_bytes];
@@ -1381,12 +1377,12 @@ fn adapt_mistral5_to_nemochonk(
             push_owned_f32(out, owned, base_file_count, path, format!("blk.{dst_blk}.hc_{kind}_write.weight"), vec![3], &[], true);
             push_owned_f32(out, owned, base_file_count, path, format!("blk.{dst_blk}.hc_{kind}_mix.weight"), vec![3, 3], &[], true);
         } else {
-            let rv: Vec<f32> = read_f32_vec(r_t, parts, owned, base_file_count)?.into_iter().map(sigmoid).collect();
-            let wv: Vec<f32> = read_f32_vec(w_t, parts, owned, base_file_count)?.into_iter().map(|x| 2.0 * sigmoid(x)).collect();
+            let rv: Vec<f32> = read_f32_vec(r_t, parts, owned, base_file_count)?.into_iter().map(crate::ops::sigmoid).collect();
+            let wv: Vec<f32> = read_f32_vec(w_t, parts, owned, base_file_count)?.into_iter().map(|x| 2.0 * crate::ops::sigmoid(x)).collect();
             let ret_raw = read_f32_vec(ret_t, parts, owned, base_file_count)?;
             let mut mix = [0.0f32; 9];
             for j in 0..3 {
-                mix[j * 3 + j] = 1.0 - max_forget * sigmoid(-ret_raw[j]);
+                mix[j * 3 + j] = 1.0 - max_forget * crate::ops::sigmoid(-ret_raw[j]);
             }
             push_owned_f32(out, owned, base_file_count, path, format!("blk.{dst_blk}.hc_{kind}_read.weight"), vec![3], &rv, false);
             push_owned_f32(out, owned, base_file_count, path, format!("blk.{dst_blk}.hc_{kind}_write.weight"), vec![3], &wv, false);
@@ -1411,7 +1407,7 @@ fn adapt_mistral5_to_nemochonk(
         if head_only {
             push_owned_f32(&mut out, owned, base_file_count, path, "hc_head_read.weight".into(), vec![3], &[], true);
         } else {
-            let rv: Vec<f32> = read_f32_vec(rt, parts, owned, base_file_count)?.into_iter().map(sigmoid).collect();
+            let rv: Vec<f32> = read_f32_vec(rt, parts, owned, base_file_count)?.into_iter().map(crate::ops::sigmoid).collect();
             push_owned_f32(&mut out, owned, base_file_count, path, "hc_head_read.weight".into(), vec![3], &rv, false);
         }
     }
@@ -1685,7 +1681,7 @@ fn adapt_mistral5_to_nemochonk(
             if head_only {
                 push_owned_f32(&mut out, owned, base_file_count, path, format!("blk.{k}.hc_moe_read.weight"), vec![3], &[], true);
             } else {
-                let rv: Vec<f32> = read_f32_vec(mr_t, parts, owned, base_file_count)?.into_iter().map(sigmoid).collect();
+                let rv: Vec<f32> = read_f32_vec(mr_t, parts, owned, base_file_count)?.into_iter().map(crate::ops::sigmoid).collect();
                 push_owned_f32(&mut out, owned, base_file_count, path, format!("blk.{k}.hc_moe_read.weight"), vec![3], &rv, false);
             }
             rename(&mut out, &format!("blk.{sub}.moe_norm"), format!("blk.{k}.ffn_pre_exp_norm.weight"))?;
@@ -2127,13 +2123,13 @@ mod tests {
         sb.add_bf16("token_embd", vec![h, 4], &vec![1.0; 4 * h]);
         sb.add_bf16("output", vec![h, 4], &vec![1.0; 4 * h]);
         sb.add_f32("output_norm", vec![h], &vec![1.0; h]);
-        sb.add_f32("readout", vec![3], &[0.0, 0.0, 0.0]); // sigmoid(0) = 0.5
+        sb.add_f32("readout", vec![3], &[0.0, 0.0, 0.0]); // crate::ops::sigmoid(0) = 0.5
 
         // Sublayer 0 (GDP)
         sb.add_f32("blk.0.attn_norm", vec![h], &vec![1.0; h]);
         sb.add_f32("blk.0.attn_read", vec![3], &[0.0, 0.0, 0.0]);
-        sb.add_f32("blk.0.attn_write", vec![3], &[0.0, 0.0, 0.0]); // 2 * sigmoid(0) = 1.0
-        sb.add_f32("blk.0.attn_retain", vec![3], &[0.0, 0.0, 0.0]); // 1 - 0.5 * sigmoid(0) = 0.75
+        sb.add_f32("blk.0.attn_write", vec![3], &[0.0, 0.0, 0.0]); // 2 * crate::ops::sigmoid(0) = 1.0
+        sb.add_f32("blk.0.attn_retain", vec![3], &[0.0, 0.0, 0.0]); // 1 - 0.5 * crate::ops::sigmoid(0) = 0.75
 
         // gdp_in rows: conv_q (8) + conv_k (24) + conv_v (24) + gdp_out (8) = 64 rows x 32 cols.
         // Tag each k row (hi, gi, ki) with value (hi*100 + gi*10 + ki) to verify (H,3,K) -> (3,H,K)!

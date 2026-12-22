@@ -1,4 +1,3 @@
-//! Run with STRATA_KV=q8 cargo test --lib cuda::qsa_tests -- --ignored --nocapture
 use super::*;
 use crate::backend::{Backend, Buf};
 

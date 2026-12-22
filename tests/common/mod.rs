@@ -37,25 +37,31 @@ pub fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// An environment variable set until the guard drops, then put back as it was (also when the test panics). It borrows
-/// the `gpu_lock()` guard until then: model loads read these variables, and every test that loads one holds the lock.
-#[must_use = "the variable is put back as soon as the guard drops"]
-pub struct EnvVar<'a>(&'a std::sync::MutexGuard<'static, ()>, &'static str, Option<std::ffi::OsString>);
+/// Settings changed until the guard drops, then put back as they were (also when the test panics). It borrows the
+/// `gpu_lock()` guard until then: model loads read them, and every test that loads one holds the lock.
+#[must_use = "the settings are put back as soon as the guard drops"]
+pub struct Set<'a>(#[allow(dead_code)] &'a std::sync::MutexGuard<'static, ()>, std::sync::Arc<rusting_strata::settings::Settings>);
 
-impl<'a> EnvVar<'a> {
-    pub fn set(gpu: &'a std::sync::MutexGuard<'static, ()>, key: &'static str, value: &str) -> EnvVar<'a> {
-        let old = std::env::var_os(key);
-        // SAFETY: the caller holds the GPU lock, as do the tests that read these variables.
-        unsafe { std::env::set_var(key, value) }
-        EnvVar(gpu, key, old)
+impl<'a> Set<'a> {
+    pub fn new(gpu: &'a std::sync::MutexGuard<'static, ()>, f: impl FnOnce(&mut rusting_strata::settings::Settings)) -> Set<'a> {
+        let old = rusting_strata::settings::get();
+        rusting_strata::settings::update(f);
+        Set(gpu, old)
     }
 }
 
-impl Drop for EnvVar<'_> {
-    fn drop(&mut self) {
-        // SAFETY: as in `set`; the borrow keeps the lock held until here.
-        match &self.2 { Some(v) => unsafe { std::env::set_var(self.1, v) }, None => unsafe { std::env::remove_var(self.1) } }
-    }
+impl Drop for Set<'_> {
+    fn drop(&mut self) { rusting_strata::settings::update(|s| *s = (*self.1).clone()) }
+}
+
+/// Both cache formats of the backends opened from here on.
+pub fn set_kv(k: &str, v: &str) { rusting_strata::settings::update(|s| s.kv = Some((k.into(), v.into()))) }
+
+/// The backend `STRATA_TEST_GPU` names (`cuda`, `vulkan` or `hip`), put in the settings for the models of this process.
+pub fn test_gpu() -> Option<String> {
+    let b = std::env::var("STRATA_TEST_GPU").ok()?;
+    rusting_strata::settings::update(|s| { s.gpu = Some(true); s.backend = Some(b.clone()); });
+    Some(b)
 }
 
 use rusting_strata::backend::{Backend, Buf, Plain};

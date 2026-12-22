@@ -1,6 +1,6 @@
 //! MoE decode GEMV probe at the Qwen4-35B-A3B shapes (8 of 256 experts, gate/up 512x2048 as a pair, down 2048x512):
 //! time per launch, the bandwidth it reaches, and an output digest for a bitwise A/B across kernel builds.
-//! `cargo test --release --test moe_probe -- --ignored --nocapture`. `STRATA_RPW_MOE` / `STRATA_GEMV_BLOCK_MOE` apply.
+//! `cargo test --release --test moe_probe -- --ignored --nocapture`.
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, GpuTensor};

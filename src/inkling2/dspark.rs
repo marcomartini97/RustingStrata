@@ -10,7 +10,6 @@
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_sets};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
-use crate::quant::GgmlType;
 use crate::weights::dot;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -80,14 +79,8 @@ pub struct DsparkDrafter {
     _gguf: Box<Gguf>,
 }
 
-fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
-    let t = g.tensors.get(name).with_context(|| format!("dspark: missing tensor {name}"))?;
-    let rows = t.dims[1..].iter().product::<u64>() as usize;
-    Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows, cols: t.dims[0] as usize, cpu: true, gpu: None, scale: 1.0, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
-}
-
 fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
-    let m = host_mat(g, name)?;
+    let m = Mat { cpu: true, ..Mat::host(g, name)? };
     let mut v = vec![0f32; m.rows * m.cols];
     for (r, row) in v.chunks_exact_mut(m.cols).enumerate() { m.row_into(r, row); }
     Ok(v)
@@ -132,7 +125,7 @@ impl DsparkDrafter {
             target_layers[i] = v.as_u64().context("dflash.target_layers entry")? as usize;
         }
 
-        let markov_w1 = host_mat(g_ref, "markov_w1.weight")?;
+        let markov_w1 = Mat { cpu: true, ..Mat::host(g_ref, "markov_w1.weight")? };
         let rank = markov_w1.cols;
         let fuse = if g_ref.tensors.contains_key("dspark_fuse.weight") {
             let f = f32s(g_ref, "dspark_fuse.weight")?;
@@ -163,16 +156,16 @@ impl DsparkDrafter {
         let mask_embd = f32s(g_ref, "mask_embd.weight")?;
         ensure!(mask_embd.len() >= n_embd && mask_embd.len() % n_embd == 0, "dspark: mask_embd.weight len {} is not rows of {n_embd}", mask_embd.len());
         let output_norm = f32s(g_ref, "output_norm.weight")?;
-        let joint_proj = host_mat(g_ref, "joint_proj.weight")?;
+        let joint_proj = Mat { cpu: true, ..Mat::host(g_ref, "joint_proj.weight")? };
         let joint_proj_b = f32s(g_ref, "joint_proj.bias")?;
         let markov_head = if g_ref.tensors.contains_key("markov_w2.weight") {
-            let (w2, bias) = (host_mat(g_ref, "markov_w2.weight")?, f32s(g_ref, "markov_w2.bias")?);
+            let (w2, bias) = (Mat { cpu: true, ..Mat::host(g_ref, "markov_w2.weight")? }, f32s(g_ref, "markov_w2.bias")?);
             ensure!(w2.cols == rank, "dspark: markov_w2.weight has {} columns, markov_w1 gives rank {rank}", w2.cols);
             ensure!(bias.len() == w2.rows, "dspark: markov_w2.bias len {} != {} rows of markov_w2.weight", bias.len(), w2.rows);
             MarkovHead::Logits { w2, bias, gpu: std::sync::OnceLock::new() }
         } else {
             MarkovHead::HiddenOut {
-                weight: host_mat(g_ref, "dspark_hidden_out.weight")?,
+                weight: Mat { cpu: true, ..Mat::host(g_ref, "dspark_hidden_out.weight")? },
                 bias: f32s(g_ref, "dspark_hidden_out.bias")?,
             }
         };

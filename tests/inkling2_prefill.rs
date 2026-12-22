@@ -1,4 +1,4 @@
-//! The fast prefill path (`STRATA_DS_FAST_KERNELS=1`): `kp16` must cover every 16-token tile, including the
+//! The fast prefill path: `kp16` must cover every 16-token tile, including the
 //! fallback for a relative-bias width it cannot read as float4. Separate test binary so the env is isolated.
 mod common;
 use common::{down, up};
@@ -17,15 +17,11 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 /// and `nr=40` the wide-bias fallback (which also makes decode use the scalar kernel).
 #[test]
 fn ink_attn_prefill_kp16_fallback_covers_every_query() {
-    unsafe { std::env::set_var("STRATA_DS_FAST_KERNELS", "1") };
+    rusting_strata::settings::update(|s| s.devices = vec![0, 0]);  // the fast kernels are for more than one card
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
-        // kp16 is the f16-cache path of the CUDA and HIP backends; Vulkan has its own prefill, and a quantized KV
-        // or the measurement knobs select another kernel.
-        if (bk != "cuda" && bk != "hip")
-            || std::env::var_os("STRATA_KV").is_some()
-            || std::env::var_os("STRATA_DS_ATTN_OLD").is_some()
-            || std::env::var_os("STRATA_DS_ATTN_KP4").is_some() { continue; }
+        // Vulkan has its own prefill.
+        if bk != "cuda" && bk != "hip" { continue; }
         for nr in [28usize, 30, 40] {
             let (nh, nkv, hd, ext, nt) = (2usize, 1usize, 128usize, 8usize, 20usize);
             let q = xs(nt * nh * hd + 3)[3..].to_vec();

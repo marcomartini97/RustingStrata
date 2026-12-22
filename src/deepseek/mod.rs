@@ -4,7 +4,6 @@
 pub mod chat;
 pub use chat::DeepSeek;
 pub mod forward;
-mod host_prefill;
 pub mod mat;
 pub mod ops;
 

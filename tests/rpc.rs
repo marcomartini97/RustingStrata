@@ -47,9 +47,8 @@ fn rpc_matches_local_split() {
     let _gpu = common::gpu_lock();
     let p = std::path::PathBuf::from(std::env::var("STRATA_RPC_MODEL").unwrap_or_else(|_| BONSAI.into()));
     if !p.exists() { eprintln!("SKIP: {} missing", p.display()); return; }
-    let _mb = common::EnvVar::set(&_gpu, "STRATA_EXPERT_MB", "0");
     // Verify snapshots, as for n-gram drafts, so a rejected draft rolls back.
-    let _snap = common::EnvVar::set(&_gpu, "STRATA_SPEC_SNAP", "1");
+    let _set = common::Set::new(&_gpu, |s| { s.expert_mb = Some(0); s.draft_snapshots = true; });
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();

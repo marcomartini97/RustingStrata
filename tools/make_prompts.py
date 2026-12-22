@@ -22,9 +22,7 @@ chat = [
     "Define the word 'entropy' as used in information theory.",
     "Give me a simple recipe for pancakes.",
 ]
-lic = (
-    root / "docs/superpowers/specs/2026-10-06-rusting-strata-v1-design.md"
-).read_text()[:2400]
+lic = (root / "README.md").read_text()[:2400]
 long_docs = [
     "Summarize this design document in five bullet points:\n\n" + lic,
     "What license terms apply here? Summarize:\n\n"

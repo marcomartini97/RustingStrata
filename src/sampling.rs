@@ -46,7 +46,7 @@ pub struct Resolved {
 }
 
 /// The note for a GGUF with no `general.sampling.temp` and no `--temp` flag: the engine stays greedy. Printed only with
-/// `STRATA_VERBOSE` (many GGUFs carry no sampling keys, and greedy is what such a run always did).
+/// `--verbose` (many GGUFs carry no sampling keys, and greedy is what such a run always did).
 pub const NO_DEFAULTS: &str = "the GGUF sets no sampling defaults: greedy unless --temp";
 
 /// The numeric GGUF value as an `f32`, also when it was stored as an integer; `None` for any other type.

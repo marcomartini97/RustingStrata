@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare raw f32 dumps: llama-debug (DEBUG_DUMP_DIR, local patch in common/debug.cpp) vs ds_run (STRATA_DS_DUMP).
+"""Compare raw f32 dumps: llama-debug (DEBUG_DUMP_DIR, local patch in common/debug.cpp) vs `generate --dump DIR`.
 usage: cmp_dump.py ref_dir mine_dir [tokens]
 Per tensor: relative L2 error and worst abs diff. Tensors are ordered by layer so the first bad one is the culprit."""
 import array, math, os, re, sys

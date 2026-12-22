@@ -1,4 +1,4 @@
-//! `STRATA_PF_PROF=1`: per-part prefill timing for profiling builds. Each `mark` waits for every stream of the part's
+//! `--profile`: per-part prefill timing for profiling builds. Each `mark` waits for every stream of the part's
 //! GPU and books the wall time since the previous mark to one component, so the components add up to the part's
 //! chunk time (the waits remove the overlap inside a part, not between parts). One line per part per chunk.
 //! Off (the default) it costs one cached env check per call.
@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_PF_PROF").is_ok_and(|v| !v.is_empty() && v != "0"));
+static ON: LazyLock<bool> = LazyLock::new(|| crate::settings::profile());
 
 pub fn on() -> bool { *ON }
 

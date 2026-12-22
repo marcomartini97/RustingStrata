@@ -215,7 +215,7 @@ impl<'a> MuseModel<'a> {
         let budgets: Vec<usize> = crate::deepseek::mat::dev::get()
             .map(|d| d.lock().unwrap().part_budgets())
             .unwrap_or_default();
-        let split_env = std::env::var("STRATA_SPLIT").ok();
+        let split_env = crate::settings::get().split.clone();
         let layer_card = crate::nemochonk::plan_layer_cards(cfg.n_layer, &budgets, split_env.as_deref())?;
         if budgets.len() > 1 {
             let mut summary = Vec::new();

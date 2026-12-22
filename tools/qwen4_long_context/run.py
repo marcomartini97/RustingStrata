@@ -185,10 +185,6 @@ def main():
     cache_dir = args.out / "localappdata" / "rusting_strata"
     cache_dir.mkdir(parents=True)
     env = os.environ.copy()
-    # Keep CUDA discovery, but avoid unrecorded inference overrides from the calling shell.
-    for key in list(env):
-        if key.startswith("STRATA_") and key != "STRATA_NVRTC":
-            del env[key]
     env["LOCALAPPDATA"] = str(cache_dir.parent)
     ok = True
     for rep in range(1, args.reps + 1):

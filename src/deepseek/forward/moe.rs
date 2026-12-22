@@ -1,4 +1,5 @@
 //! Routed and shared feed-forward work for DeepSeek-V4.1.
+use crate::engine::moe::{Act, Ffn, weighted_sum};
 use super::*;
 use super::super::mat::dev;
 use std::collections::BTreeMap;
@@ -25,16 +26,13 @@ impl<'a> DsModel<'a> {
         let l = &self.layers[il];
         self.tr("ffn_moe_logits", il as i32, &logits);
         let mut sel = route(logits, self.router_bias(il, token), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
-        // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
-        if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
-            let pos = self.toks.len().saturating_sub(1);
-            if let Ok(b) = std::fs::read(std::path::Path::new(&dir).join(format!("ffn_moe_topk-{il}.f32"))) {
-                if (pos + 1) * 24 <= b.len() {
-                    let ids: Vec<usize> = (0..6).map(|k| u32::from_le_bytes(b[(pos * 6 + k) * 4..][..4].try_into().unwrap()) as usize).collect();
-                    let p = |i: usize| { let l = logits[i]; (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt() };
-                    let sum: f32 = ids.iter().map(|&i| p(i)).sum();
-                    sel = ids.into_iter().map(|i| (i, p(i) / (sum + 1e-20) * cfg.weights_scale)).collect();
-                }
+        if let Some(dir) = &crate::settings::get().testing.routes {
+            let at = self.toks.len().saturating_sub(1) * cfg.n_used;
+            if let Some(b) = std::fs::read(dir.join(format!("ffn_moe_topk-{il}.f32"))).ok().as_deref().and_then(|b| b.get(at * 4..(at + cfg.n_used) * 4)) {
+                let ids: Vec<usize> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize).collect();
+                let p = |i: usize| { let l = logits[i]; (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt() };
+                let sum: f32 = ids.iter().map(|&i| p(i)).sum();
+                sel = ids.into_iter().map(|i| (i, p(i) / (sum + 1e-20) * cfg.weights_scale)).collect();
             }
         }
         let ids: Vec<f32> = sel.iter().map(|s| s.0 as f32).collect();
@@ -48,7 +46,7 @@ impl<'a> DsModel<'a> {
         let mut cpu_sel = Vec::new();
         let mut cpu_pending = Vec::new();
         for (i, (([g, u, d], card), &(e, weight))) in mats.into_iter().zip(cards).zip(&sel).enumerate() {
-            let item = (g, u, d, weight);
+            let item = (Ffn { gate: g, up: u, down: d }, weight);
             if let Some(device) = card { on_gpu.entry(device).or_default().push(item); }
             else {
                 on_cpu.push(item);
@@ -57,39 +55,39 @@ impl<'a> DsModel<'a> {
             }
         }
         // Staged uploads read the copies whole.
-        if let Some(c) = &copies && on_gpu.values().flatten().any(|x| [x.0, x.1, x.2].iter().any(|m| m.host_only())) { c.wait(); }
+        if let Some(c) = &copies && on_gpu.values().flatten().any(|x| [x.0.gate, x.0.up, x.0.down].iter().any(|m| m.host_only())) { c.wait(); }
         let shared = self.shared_card(il).filter(|_| !self.trace);
         if let Some(device) = shared {
-            on_gpu.entry(device).or_default().push((l.gsh, l.ush, l.dsh, 1.0));
+            on_gpu.entry(device).or_default().push((Ffn { gate: l.gsh, up: l.ush, down: l.dsh }, 1.0));
         }
         let gpu_side = || {
             let t = std::time::Instant::now();
             let mut mix = vec![0f32; n];
             let results = dev::run_cards(&on_gpu, |card, group| {
-                let col = |i: usize| group.iter().map(|x| [x.0, x.1, x.2][i]).collect::<Vec<_>>();
+                let col = |i: usize| group.iter().map(|x| [x.0.gate, x.0.up, x.0.down][i]).collect::<Vec<_>>();
                 card.swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim)
             });
             for (group, dy) in on_gpu.values().zip(results) {
                 if let Some(dy) = dy {
                     for (x, row) in group.iter().zip(dy.chunks_exact(n)) {
-                        for (m, &v) in mix.iter_mut().zip(row) { *m += x.3 * v; }
+                        for (m, &v) in mix.iter_mut().zip(row) { *m += x.1 * v; }
                     }
                 } else {
-                    let rows = crate::hy4::forward::run_experts(group, cur, lim, n);
+                    let rows = weighted_sum(group, cur, Act::SwiGlu(lim), n);
                     for (m, v) in mix.iter_mut().zip(rows) { *m += v; }
                 }
             }
             (mix, t.elapsed().as_secs_f32())
         };
         let decode_cpu = &self.decode_cpu;
-        let local = self.local_banks(cpu_sel.iter().zip(&on_cpu).zip(&cpu_pending).map(|((s, m), p)| (s.0, [m.0.data, m.1.data, m.2.data], *p)));
+        let local = self.local_banks(cpu_sel.iter().zip(&on_cpu).zip(&cpu_pending).map(|((s, m), p)| (s.0, [m.0.gate.data, m.0.up.data, m.0.down.data], *p)));
         if let Some(c) = &copies && (l.banks.is_none() || cpu_sel.is_empty()) { c.wait(); }
         let cpu_side = || {
             let t = std::time::Instant::now();
             let out = if let Some(banks) = l.banks.filter(|_| !cpu_sel.is_empty()) {
                 let banks = if let Some(local) = &local { banks.with_local(local) } else { banks };
                 decode_cpu.lock().unwrap().run_banks(banks, cur, &cpu_sel).to_vec()
-            } else { crate::hy4::forward::run_experts(&on_cpu, cur, lim, n) };
+            } else { weighted_sum(&on_cpu, cur, Act::SwiGlu(lim), n) };
             (out, t.elapsed().as_secs_f32())
         };
         let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { crate::overlap::join(gpu_side, cpu_side) };
@@ -136,7 +134,7 @@ impl<'a> DsModel<'a> {
         let host = self.host.as_deref();
         // Snapshot the hit map once. Never hold the device or placement
         // lock while the kernel queues reads or while Rayon workers wait.
-        let (resident, cold) = if host.is_none() && !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+        let (resident, cold) = if host.is_none() && !crate::weights::preloaded() {
             let work = {
                 let dev = dev::get().map(|d| d.lock().unwrap());
                 mats.iter().flatten().filter(|m| !dev.as_ref().is_some_and(|gpu| gpu.resident(m.data)))
@@ -147,9 +145,6 @@ impl<'a> DsModel<'a> {
             }).reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1))
         } else { (0, 0) };
         let start = std::time::Instant::now();
-        if std::env::var_os("STRATA_DS_TRACE_ROUTES").is_some() {
-            eprintln!("ROUTE {il} {nt} {}", routed.iter().map(|(e, c)| format!("{e},{c}")).collect::<Vec<_>>().join(" "));
-        }
         let mut lookup = self.lookup.as_ref().map(|table| table.lock().unwrap());
         let target = lookup.as_mut().and_then(|table| table.observe(il, nt, &routed));
         let Some(gpu) = dev::get() else {
@@ -438,8 +433,8 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             pool.install(|| {
                 for sel in [&[(2, 0.4), (0, 0.5), (3, 0.1)][..], &[(1, 0.2)], &[]] {
-                    let jobs = sel.iter().map(|&(e, w)| { let [g, u, d] = expert(e); (g, u, d, w) }).collect::<Vec<_>>();
-                    let want = crate::hy4::forward::run_experts(&jobs, &xs[0], clamp, width);
+                    let jobs = sel.iter().map(|&(e, w)| { let [gate, up, down] = expert(e); (Ffn { gate, up, down }, w) }).collect::<Vec<_>>();
+                    let want = weighted_sum(&jobs, &xs[0], Act::SwiGlu(clamp), width);
                     let got = decode.run_banks(banks, &xs[0], sel);
                     assert_eq!(got, want, "decode {gty:?}/{dty:?}");
                 }
@@ -466,8 +461,8 @@ mod tests {
                     };
                     let banks = banks.with_local(&local);
                     for sel in [&[(2, 0.4), (0, 0.5), (3, 0.1)][..], &[(1, 0.2)]] {
-                        let jobs = sel.iter().map(|&(e, w)| { let [g, u, d] = expert(e); (g, u, d, w) }).collect::<Vec<_>>();
-                        let want = crate::hy4::forward::run_experts(&jobs, &xs[0], clamp, width);
+                        let jobs = sel.iter().map(|&(e, w)| { let [gate, up, down] = expert(e); (Ffn { gate, up, down }, w) }).collect::<Vec<_>>();
+                        let want = weighted_sum(&jobs, &xs[0], Act::SwiGlu(clamp), width);
                         for p in pending.iter().flatten() { p.store(1, std::sync::atomic::Ordering::Relaxed); }
                         for (e, ps) in pending.iter().enumerate() { if !late.contains(&e) { for p in ps { p.store(0, std::sync::atomic::Ordering::Relaxed); } } }
                         let got = std::thread::scope(|sc| { sc.spawn(release); decode.run_banks(banks, &xs[0], sel).to_vec() });

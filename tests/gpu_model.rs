@@ -51,7 +51,7 @@ fn prefill_matches_reference() {
     let _gpu = common::gpu_lock();
     // Place experts in layer order, not from the routing profile that every earlier run rewrites (with it the
     // decode yardstick, and so this test's outcome, depended on what ran before).
-    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
@@ -395,10 +395,9 @@ fn qwen4_slots_match_single() {
     for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
         let mut gm = if split {
             let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
-            // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
-            unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+            rusting_strata::settings::update(|s| s.expert_mb = Some(1024));
             let gm = GpuModel::load_split(&m, vec![gpu, second], 4096, 512, 512 << 20, 0, 3);
-            unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+            rusting_strata::settings::update(|s| s.expert_mb = None);
             gm.unwrap()
         } else {
             GpuModel::load_slots(&m, gpu, 4096, 512, 512 << 20, 3).unwrap()
@@ -491,10 +490,9 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
         let mut gm = if split {
             let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
             // Both parts are on one GPU here: the first must not fill it with experts.
-            // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
-            unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+            rusting_strata::settings::update(|s| s.expert_mb = Some(1024));
             let gm = GpuModel::load_split(m, vec![gpu, second], 512, 16, 512 << 20, 3, 1);
-            unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+            rusting_strata::settings::update(|s| s.expert_mb = None);
             gm.unwrap()
         } else {
             GpuModel::load(m, gpu, 512, 16, 512 << 20, 3).unwrap()
@@ -925,8 +923,7 @@ fn split_matches_single() {
         Some("/home/vasylt/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf".into()),
         Some("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf".into()),
     ];
-    // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+    rusting_strata::settings::update(|s| s.expert_mb = Some(0));
     for p in models.into_iter().flatten().filter(|p: &std::path::PathBuf| p.exists()) {
         let g = Gguf::open(&p).unwrap();
         let m = Model::load(&g).unwrap();
@@ -981,7 +978,7 @@ fn split_matches_single() {
             }
         }
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+    rusting_strata::settings::update(|s| s.expert_mb = None);
 }
 
 /// QSA sparse attention on the GPU (top_k lowered to 8 cells so a short prompt runs sparse) against the CPU reference:
@@ -1049,8 +1046,7 @@ fn slots_match_single() {
     };
     // All experts on the CPU, then the default placement, then the layers split in two parts (on the same GPU).
     for (cpu, bk, split) in [(true, false), (false, false), (false, true)].into_iter().flat_map(|(c, sp)| ["cuda", "vulkan"].map(move |b| (c, b, sp))) {
-        // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
-        if cpu { unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") } } else { unsafe { std::env::remove_var("STRATA_EXPERT_MB") } }
+        if cpu { rusting_strata::settings::update(|s| s.expert_mb = Some(0)) } else { rusting_strata::settings::update(|s| s.expert_mb = None) }
         let Some(gpu) = open(bk) else { continue };
         let mut gm = if split {
             // Two parts on one card: a big file (BF16) leaves the second part too little VRAM for the slots.
@@ -1151,7 +1147,7 @@ fn slots_match_single() {
             }
         }
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+    rusting_strata::settings::update(|s| s.expert_mb = None);
 }
 
 /// An image prompt prefilled on the CPU, uploaded into the GPU, and decoded there: the logits match the CPU prefill,
@@ -1164,7 +1160,7 @@ fn gpu_image_prefill_matches_cpu() {
     // Place experts in layer order, as prefill_matches_reference does: from the routing profile that earlier runs
     // write, this test's error depended on what ran before (on a card that holds part of the experts, one commit
     // measured 4.9% or 7.25% of the range). Put back when the test ends, so later tests keep their own placement.
-    let _fixed = common::EnvVar::set(&_gpu, "STRATA_FIXED_EXPERTS", "1");
+    let _fixed = common::Set::new(&_gpu, |s| s.fixed_experts = true);
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -1385,7 +1381,7 @@ fn split_batch_matches_one_part() {
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+    rusting_strata::settings::update(|s| s.expert_mb = Some(0));
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
             Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
@@ -1425,7 +1421,7 @@ fn split_batch_matches_one_part() {
         let got = run(&mut sp);
         assert!(got == want, "{bk}: split step_batch differs from one part");
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+    rusting_strata::settings::update(|s| s.expert_mb = None);
 }
 
 /// `prefill_slots` (several prompts in shared forwards, one of them continuing a saved state) against `prefill_cached`
@@ -1545,14 +1541,13 @@ fn lora_file(targets: &[(String, usize, usize, usize)], rank: usize, sa: f32, sb
     p
 }
 
-/// GPU with a LoRA on the last layer's routed `ffn_down_exps` (per expert, run time): decode matches the old path (host
-/// deltas), and decode and chunked prefill add the same delta as the CPU, with experts on the GPU and on the CPU
+/// GPU with a LoRA on the last layer's routed `ffn_down_exps` (per expert, run time): decode and chunked prefill add the same delta as the CPU, with experts on the GPU and on the CPU
 /// worker. The last layer only: on an earlier one the delta moves near-tie routes after it, and a sum in another order
 /// is then a different token.
 #[test]
 fn gpu_lora_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
@@ -1578,10 +1573,9 @@ fn gpu_lora_matches_cpu_reference() {
     eprintln!("CPU LoRA effect max |dlogit| {effect:.4}");
     assert!(effect > 0.5, "the adapter must change the logits: {effect}");
     for margin in [usize::MAX / 2, 512 << 20] {
-        // (backend, prefill logits, last decode logits); `host`: the deltas added on the host as on the old path.
-        let run = |mm: &Model, host: bool| -> Vec<(&'static str, Vec<f32>, Vec<f32>)> {
-            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { if host { std::env::set_var(v, "1") } else { std::env::remove_var(v) } } }
-            let r = common::backends().into_iter().map(|(bk, gpu)| {
+        // (backend, prefill logits, last decode logits)
+        let run = |mm: &Model| -> Vec<(&'static str, Vec<f32>, Vec<f32>)> {
+            common::backends().into_iter().map(|(bk, gpu)| {
                 let mut gm = GpuModel::load(mm, gpu, 256, 16, margin, 0).unwrap();
                 gm.adapt_every = 0;
                 // Decode first: the prefill's CPU share follows timing and leaves its experts in the cache.
@@ -1590,15 +1584,9 @@ fn gpu_lora_matches_cpu_reference() {
                 gm.reset().unwrap();
                 let pre = gm.prefill(&ids).unwrap();
                 (bk, pre, dec)
-            }).collect();
-            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { std::env::remove_var(v) } }
-            r
+            }).collect()
         };
-        let (base, lora, old) = (run(&m, false), run(&ml, false), run(&ml, true));
-        for (((bk, bp, bd), (_, lp, ld)), (_, _, od)) in base.into_iter().zip(lora).zip(old) {
-            let eo = diff(&ld, &od);
-            eprintln!("{bk}, margin {margin}: decode against the old path {eo:.5}");
-            assert!(eo < 0.01 * effect, "{bk}: decode {eo} off the old path, effect {effect}");
+        for ((bk, bp, bd), (_, lp, ld)) in run(&m).into_iter().zip(run(&ml)) {
             for (what, b, l) in [("prefill", &bp, &lp), ("decode", &bd, &ld)] {
                 // The delta on the GPU against the delta on the CPU: a missing or doubled one is off by the whole effect.
                 let (eb, el, ed) = (diff(b, &cb), diff(l, &cl), diff(&sub(l, b), &sub(&cl, &cb)));

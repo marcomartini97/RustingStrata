@@ -301,8 +301,7 @@ pub fn shared_bytes_split(kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32) -> R
 pub fn check_shared_memory(kernel: &str, spec: &[u32], kv_k: u32, kv_v: u32, limit: u32) -> Result<u32> {
     let bytes = shared_bytes_split(kernel, spec, kv_k, kv_v)?;
     ensure!(bytes <= limit, "vulkan: kernel {kernel} with specialization [[{}]] needs {bytes} bytes of shared memory; \
-        this device allows {limit} (maxComputeSharedMemorySize). If the card really has more (the AMD Windows driver reports 32768 on a 9070 XT), \
-        set STRATA_VK_SMEM_LIMIT=49152; no kernel needs more", spec.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        this device allows {limit} (maxComputeSharedMemorySize). No kernel needs more than 49152", spec.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
     Ok(bytes)
 }
 

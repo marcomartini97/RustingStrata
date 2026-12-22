@@ -2,12 +2,13 @@
 //! layers, SiTU-GLU dense/MoE FFN + shared expert, and reasoning effort steering.
 //! Matvecs and routed experts reuse `crate::deepseek::mat` (CPU AVX2/AVX-512 + CUDA/Vulkan/HIP GPU).
 use super::RaonConfig;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_experts_split, vec_f32};
+use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
+use crate::engine::moe::{Act, Balance, Block, route_sigmoid};
 use crate::gguf::Gguf;
-use crate::quant::GgmlType;
+use crate::ops::{sigmoid, silu};
 use crate::weights::dot;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rayon::prelude::*;
 
 struct Hcw<'a> {
@@ -51,26 +52,15 @@ enum Attn<'a> {
     Mla(MlaWeights<'a>),
 }
 
-enum Ffn<'a> {
-    Dense { gate: Mat<'a>, up: Mat<'a>, down: Mat<'a> },
-    Moe {
-        gate_inp: Mat<'a>,
-        bias: Vec<f32>,
-        gexps: Mat<'a>,
-        uexps: Mat<'a>,
-        dexps: Mat<'a>,
-        shared: Option<(Mat<'a>, Mat<'a>, Mat<'a>)>,
-        effort_steer: Option<Vec<f32>>,
-    },
-}
-
 struct Layer<'a> {
     hc_attn: Hcw<'a>,
     hc_ffn: Hcw<'a>,
     attn_norm: Vec<f32>,
     attn: Attn<'a>,
     ffn_norm: Vec<f32>,
-    ffn: Ffn<'a>,
+    ffn: Block<'a>,
+    /// Added to the FFN's output times the effort's strength.
+    effort_steer: Option<Vec<f32>>,
 }
 
 /// Recurrent state for one RDA layer: rolling 3-token Q/K/V conv windows + `[n_head][head_dim][head_dim]` V-first state.
@@ -117,6 +107,7 @@ pub struct RaonModel<'a> {
     /// Active reasoning effort steering alpha (`0.0` disables steering).
     pub effort_alpha: f32,
     pub toks: Vec<u32>,
+    balance: Balance,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
     /// Pre-allocated per-token RDA snapshots reused across `verify_greedy` calls (zero malloc/page-fault churn).
@@ -124,26 +115,9 @@ pub struct RaonModel<'a> {
     pub trace: bool,
 }
 
-fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
-    let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
-    Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows: t.dims[1] as usize, cols: t.dims[0] as usize, cpu: false, gpu: None, scale: 1.0, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
-}
-
-#[inline]
-fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
-
-#[inline]
-fn silu(x: f32) -> f32 { x * sigmoid(x) }
-
 #[inline]
 fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else if x < -20.0 { x.exp() } else { (1.0 + x.exp()).ln() }
-}
-
-/// SiTU-GLU: `(gate_beta * tanh(g / gate_beta) * sigmoid(g)) * (value_beta * tanh(v / value_beta))`.
-#[inline]
-pub fn situ_glu(g: f32, v: f32, gate_beta: f32, value_beta: f32) -> f32 {
-    (gate_beta * (g / gate_beta).tanh() * sigmoid(g)) * (value_beta * (v / value_beta).tanh())
 }
 
 /// Orthonormal Helmert basis `Q` in `R^{n x (n-1)}` (row-major `[n][n-1]`).
@@ -274,97 +248,6 @@ pub fn rda_recurrent_step(
     out
 }
 
-/// Sigmoid router with selection-only bias and optional renormalization.
-pub fn route(logits: &[f32], bias: &[f32], top_k: usize, renorm: bool, scale: f32) -> Vec<(usize, f32)> {
-    let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
-    let mut sel: Vec<usize> = (0..probs.len()).collect();
-    sel.sort_by(|&a, &b| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])));
-    sel.truncate(top_k);
-    let mut out: Vec<(usize, f32)> = sel.into_iter().map(|e| (e, probs[e])).collect();
-    if renorm {
-        let sum: f32 = out.iter().map(|(_, w)| *w).sum::<f32>() + 1e-20;
-        for (_, w) in &mut out { *w /= sum; }
-    }
-    if scale != 1.0 && scale != 0.0 {
-        for (_, w) in &mut out { *w *= scale; }
-    }
-    out
-}
-
-fn run_experts_gpu(list: &[(Mat, Mat, Mat, f32)], x: &[f32], gate_beta: f32, value_beta: f32, n: usize) -> Vec<f32> {
-    let mut mix = vec![0.0f32; n];
-    let Some(first) = list.first() else { return mix };
-    let (k, nf) = (list.len(), first.0.rows);
-    let gs: Vec<Mat> = list.iter().map(|e| e.0).collect();
-    let us: Vec<Mat> = list.iter().map(|e| e.1).collect();
-    let ds: Vec<Mat> = list.iter().map(|e| e.2).collect();
-    let dy = situ_experts_split(&gs, &us, &ds, x, gate_beta, value_beta).or_else(|| {
-        let gu: Vec<Mat> = gs.into_iter().chain(us).collect();
-        let y = matvec_many_opt(&gu, x, 0)?;
-        let a: Vec<f32> = (0..k * nf).map(|i| situ_glu(y[i], y[k * nf + i], gate_beta, value_beta)).collect();
-        matvec_many_opt(&ds, &a, nf)
-    });
-    if let Some(dy) = dy {
-        for (i, e) in list.iter().enumerate() {
-            for j in 0..n { mix[j] += e.3 * dy[i * n + j]; }
-        }
-    } else {
-        return run_experts_cpu(list, x, gate_beta, value_beta, n);
-    }
-    mix
-}
-
-fn run_experts_cpu(list: &[(Mat, Mat, Mat, f32)], x: &[f32], gate_beta: f32, value_beta: f32, n: usize) -> Vec<f32> {
-    let mut mix = vec![0.0f32; n];
-    let Some(first) = list.first() else { return mix };
-    let (k, nf) = (list.len(), first.0.rows);
-    let gu: Vec<Mat> = list.iter().map(|e| e.0).chain(list.iter().map(|e| e.1)).collect();
-    let ds: Vec<Mat> = list.iter().map(|e| e.2).collect();
-    if let Some(y) = matvec_many_cpu_shared(&gu, x) {
-        let a: Vec<f32> = (0..k * nf).map(|i| situ_glu(y[i], y[k * nf + i], gate_beta, value_beta)).collect();
-        let xs: Vec<&[f32]> = a.chunks_exact(nf).collect();
-        if let Some(dy) = matvec_many_cpu(&ds, &xs) {
-            for (i, e) in list.iter().enumerate() {
-                for j in 0..n { mix[j] += e.3 * dy[i * n + j]; }
-            }
-            return mix;
-        }
-    }
-    let (mut gy, mut uy, mut dy) = (vec![0.0f32; nf], vec![0.0f32; nf], vec![0.0f32; n]);
-    for (g, u, d, w) in list {
-        g.matvec(x, &mut gy);
-        u.matvec(x, &mut uy);
-        for (gv, uv) in gy.iter_mut().zip(&uy) { *gv = situ_glu(*gv, *uv, gate_beta, value_beta); }
-        d.matvec(&gy, &mut dy);
-        for j in 0..n { mix[j] += w * dy[j]; }
-    }
-    mix
-}
-
-fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], gate_beta: f32, value_beta: f32, n: usize) -> Vec<f32> {
-    let (mut gpu_list, mut cpu_list) = (Vec::with_capacity(list.len()), Vec::new());
-    for &e in list {
-        if e.0.gpu.is_some() && e.1.gpu.is_some() && e.2.gpu.is_some() {
-            gpu_list.push(e);
-        } else {
-            cpu_list.push(e);
-        }
-    }
-    match (gpu_list.is_empty(), cpu_list.is_empty()) {
-        (true, true) => vec![0.0f32; n],
-        (false, true) => run_experts_gpu(&gpu_list, x, gate_beta, value_beta, n),
-        (true, false) => run_experts_cpu(&cpu_list, x, gate_beta, value_beta, n),
-        (false, false) => {
-            let (mut g, c) = crate::overlap::join(
-                || run_experts_gpu(&gpu_list, x, gate_beta, value_beta, n),
-                || run_experts_cpu(&cpu_list, x, gate_beta, value_beta, n),
-            );
-            for j in 0..n { g[j] += c[j]; }
-            g
-        }
-    }
-}
-
 impl<'a> RaonModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = RaonConfig::from_gguf(g)?;
@@ -417,30 +300,10 @@ impl<'a> RaonModel<'a> {
                     wo: m("attn_output")?,
                 })
             };
-            let ffn = if il < cfg.n_dense {
-                Ffn::Dense { gate: m("ffn_gate")?, up: m("ffn_up")?, down: m("ffn_down")? }
-            } else {
-                let shared = if cfg.n_shared > 0 {
-                    Some((m("ffn_gate_shexp")?, m("ffn_up_shexp")?, m("ffn_down_shexp")?))
-                } else {
-                    None
-                };
-                let effort_steer = if cfg.effort_layers[il] {
-                    Some(v("ffn_effort_steer")?)
-                } else {
-                    None
-                };
-                Ffn::Moe {
-                    // Tiny [2560, 128] F32 router: 0.04 ms on CPU, avoids 24 GPU round-trips/token.
-                    gate_inp: hm("ffn_gate_inp")?,
-                    bias: vec_f32(g, &format!("blk.{il}.exp_probs_b.bias"))?,
-                    gexps: m("ffn_gate_exps")?,
-                    uexps: m("ffn_up_exps")?,
-                    dexps: m("ffn_down_exps")?,
-                    shared,
-                    effort_steer,
-                }
-            };
+            let mut ffn = Block::load(g, il, il < cfg.n_dense, cfg.n_expert)?;
+            // Tiny [2560, 128] F32 router: 0.04 ms on CPU, avoids 24 GPU round-trips/token.
+            if let Block::Moe(m) = &mut ffn { m.router = hm("ffn_gate_inp")?; }
+            let effort_steer = (il >= cfg.n_dense && cfg.effort_layers[il]).then(|| v("ffn_effort_steer")).transpose()?;
             layers.push(Layer {
                 hc_attn: hcw(&format!("blk.{il}.hc_attn"))?,
                 hc_ffn: hcw(&format!("blk.{il}.hc_ffn"))?,
@@ -448,6 +311,7 @@ impl<'a> RaonModel<'a> {
                 attn,
                 ffn_norm: v("ffn_norm")?,
                 ffn,
+                effort_steer,
             });
         }
         let rda_states = (0..cfg.n_layer)
@@ -456,7 +320,7 @@ impl<'a> RaonModel<'a> {
         let effort_alpha = cfg.effort_alpha_for(None, true);
         let (helmert, chart_base) = (helmert_basis(cfg.hc), chart_base_mat(cfg.hc));
         Ok(RaonModel {
-            tok_embd: host_mat(g, "token_embd.weight")?,
+            tok_embd: Mat::host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
             mla_keys: vec![Vec::new(); cfg.n_layer],
@@ -466,10 +330,11 @@ impl<'a> RaonModel<'a> {
             chart_base,
             effort_alpha,
             toks: Vec::new(),
+            balance: Balance::new(cfg.n_layer),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
             rda_snap_pool: Vec::new(),
-            trace: std::env::var_os("STRATA_DS_TRACE").is_some(),
+            trace: crate::settings::get().trace,
             cfg,
         })
     }
@@ -719,67 +584,16 @@ impl<'a> RaonModel<'a> {
         y
     }
 
-    fn ffn_step(&self, il: usize, cur: &[f32]) -> Vec<f32> {
-        let (n, gb, vb) = (self.cfg.n_embd, self.cfg.situ_beta, self.cfg.situ_linear_beta);
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => {
-                if let Some(y) = situ_experts_split(&[*gate], &[*up], &[*down], cur, gb, vb) {
-                    return y;
-                }
-                let nf = gate.rows;
-                let gu = matvec_many(&[*gate, *up], cur, 0);
-                let mut gy = vec![0.0f32; nf];
-                for i in 0..nf { gy[i] = situ_glu(gu[i], gu[nf + i], gb, vb); }
-                let mut y = vec![0.0f32; n];
-                down.matvec(&gy, &mut y);
-                y
-            }
-            Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, shared, effort_steer } => {
-                let exp_nf = gexps.rows / self.cfg.n_expert;
-                let fold_shared = shared.is_some_and(|(sg, _, _)| sg.rows == exp_nf);
-                let (logits, shared_gu) = if !fold_shared && let Some((sg, su, _)) = shared {
-                    let all = matvec_many(&[*gate_inp, *sg, *su], cur, 0);
-                    let r = gate_inp.rows;
-                    (all[..r].to_vec(), Some(all[r..].to_vec()))
-                } else {
-                    let mut logits = vec![0.0f32; gate_inp.rows];
-                    gate_inp.matvec(cur, &mut logits);
-                    (logits, None)
-                };
-                let sel = route(&logits, bias, self.cfg.n_used, self.cfg.exp_norm, self.cfg.exp_scale);
-                let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
-                let mut list: Vec<(Mat, Mat, Mat, f32)> = sel.into_iter()
-                    .map(|(e, w)| (
-                        gexps.expert_opt(e, self.cfg.n_expert, evict),
-                        uexps.expert_opt(e, self.cfg.n_expert, evict),
-                        dexps.expert_opt(e, self.cfg.n_expert, evict),
-                        w,
-                    ))
-                    .collect();
-                if fold_shared && let Some((sg, su, sd)) = shared {
-                    list.push((*sg, *su, *sd, 1.0));
-                }
-                let mut y = run_experts(&list, cur, gb, vb, n);
-                crate::deepseek::mat::follow_routing(&list.iter().filter(|e| e.0.gpu.is_none() || e.1.gpu.is_none() || e.2.gpu.is_none())
-                    .map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>());
-                if !fold_shared && let Some((sg, _, sd)) = shared {
-                    let nf = sg.rows;
-                    let gu = shared_gu.unwrap();
-                    let mut gy = vec![0.0f32; nf];
-                    for i in 0..nf { gy[i] = situ_glu(gu[i], gu[nf + i], gb, vb); }
-                    let mut sy = vec![0.0f32; n];
-                    sd.matvec(&gy, &mut sy);
-                    for j in 0..n { y[j] += sy[j]; }
-                }
-                if self.effort_alpha != 0.0
-                    && let Some(steer) = effort_steer
-                {
-                    let a = self.effort_alpha;
-                    for j in 0..n { y[j] += a * steer[j]; }
-                }
-                y
-            }
+    /// The feed-forward block on each row of `xs`, with the effort steering: [t][n_embd].
+    fn ffn(&self, il: usize, xs: &[Vec<f32>]) -> Vec<f32> {
+        let (cfg, l) = (&self.cfg, &self.layers[il]);
+        let act = Act::Situ(cfg.situ_beta, cfg.situ_linear_beta);
+        let scale = if cfg.exp_scale == 0.0 { 1.0 } else { cfg.exp_scale };
+        let mut y = l.ffn.run(il, &self.balance, xs, (act, act), |l, bias| route_sigmoid(l, bias, cfg.n_used, cfg.exp_norm, scale), |_| ());
+        if let Some(steer) = l.effort_steer.as_ref().filter(|_| self.effort_alpha != 0.0) {
+            for row in y.chunks_exact_mut(cfg.n_embd) { for (y, s) in row.iter_mut().zip(steer) { *y += self.effort_alpha * s; } }
         }
+        y
     }
 
     fn step_opt(&mut self, tok: u32, want_logits: bool) -> Vec<f32> {
@@ -790,7 +604,7 @@ impl<'a> RaonModel<'a> {
         let mut flat = emb.repeat(hc);
         let mut normed = vec![0.0f32; n];
 
-        let prof = std::env::var_os("STRATA_RAON_PROF").is_some();
+        let prof = crate::settings::profile();
         let (mut t_hc, mut t_rda, mut t_mla, mut t_ffn) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut feat = if self.capture_layers.is_empty() {
             Vec::new()
@@ -817,7 +631,7 @@ impl<'a> RaonModel<'a> {
             let (cur, post, h_res) = self.hc_pre(&flat, &self.layers[il].hc_ffn);
             rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut normed);
             let t3 = std::time::Instant::now();
-            let ffn_out = self.ffn_step(il, &normed);
+            let ffn_out = self.ffn(il, std::slice::from_ref(&normed));
             t_ffn += t3.elapsed().as_secs_f64() * 1e3;
             let t4 = std::time::Instant::now();
             self.hc_post(&mut flat, &ffn_out, &post, &h_res);
@@ -1079,245 +893,8 @@ impl<'a> RaonModel<'a> {
                 h_ress.push(h_res);
             }
 
-            // 4. Batched FFN (dense or expert-deduplicated MoE + shared + effort steering)
-            let (gb, vb) = (self.cfg.situ_beta, self.cfg.situ_linear_beta);
-            let ffn_out_all = match &self.layers[il].ffn {
-                Ffn::Dense { gate, up, down } => {
-                    let gu = matvec_rows_sets(&[(*gate, 0), (*up, 0)], &normed_flat, nt);
-                    let half = nt * gate.rows;
-                    let gy: Vec<f32> = (0..half).map(|i| situ_glu(gu[i], gu[half + i], gb, vb)).collect();
-                    let grefs: Vec<&[f32]> = gy.chunks_exact(gate.rows).collect();
-                    matvec_rows(down, &grefs)
-                }
-                Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, shared, effort_steer } => {
-                    let nrefs: Vec<&[f32]> = normed_flat.chunks_exact(n).collect();
-                    let (logits_all, shared_gu) = if let Some((sg, su, _)) = shared {
-                        let (lg, sgu) = crate::overlap::join(
-                            || matvec_rows(gate_inp, &nrefs),
-                            || matvec_rows_sets(&[(*sg, 0), (*su, 0)], &normed_flat, nt),
-                        );
-                        (lg, Some(sgu))
-                    } else {
-                        (matvec_rows(gate_inp, &nrefs), None)
-                    };
-                    let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = std::collections::BTreeMap::new();
-                    for t in 0..nt {
-                        let lg = &logits_all[t * gate_inp.rows..(t + 1) * gate_inp.rows];
-                        for (e, w) in route(lg, bias, self.cfg.n_used, self.cfg.exp_norm, self.cfg.exp_scale) {
-                            by_e.entry(e).or_default().push((t, w));
-                        }
-                    }
-                    let mut y_all = vec![0.0f32; nt * n];
-                    if !by_e.is_empty() {
-                        let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
-                        let exp_nf = gexps.rows / self.cfg.n_expert;
-                        let mut gpu_grp = Vec::new();
-                        let mut cpu_grp = Vec::new();
-                        for (e, picks) in by_e {
-                            let ge = gexps.expert_opt(e, self.cfg.n_expert, evict);
-                            let ue = uexps.expert_opt(e, self.cfg.n_expert, evict);
-                            let de = dexps.expert_opt(e, self.cfg.n_expert, evict);
-                            if ge.gpu.is_some() && ue.gpu.is_some() && de.gpu.is_some() {
-                                gpu_grp.push((ge, ue, de, picks));
-                            } else {
-                                cpu_grp.push((ge, ue, de, picks));
-                            }
-                        }
-                        let run_cpu_grp = |grp: &[(Mat, Mat, Mat, Vec<(usize, f32)>)]| -> Vec<f32> {
-                            let mut out = vec![0.0f32; nt * n];
-                            if grp.is_empty() { return out; }
-                            let can_int = std::env::var_os("STRATA_CPU_REF").is_none()
-                                && grp.iter().all(|(ge, ue, de, _)| {
-                                    ge.cols % ge.ty.block_elems() == 0
-                                        && ue.cols % ue.ty.block_elems() == 0
-                                        && de.cols % de.ty.block_elems() == 0
-                                        && crate::cpu_moe::int_dot(ge.ty).is_some()
-                                        && crate::cpu_moe::int_dot(ue.ty).is_some()
-                                        && crate::cpu_moe::int_dot(de.ty).is_some()
-                                });
-                            if can_int && grp.len() >= 4 {
-                                // Quantize each token's activation once, then run all active experts in parallel
-                                // (1 Rayon pass total, zero inter-expert barriers, L1/L2 cache-local per expert).
-                                let xq_all: Vec<_> = (0..nt)
-                                    .into_par_iter()
-                                    .map(|t| crate::cpu_moe::quantize_q8k(&normed_flat[t * n..(t + 1) * n]))
-                                    .collect();
-                                let partials: Vec<(Vec<(usize, f32)>, Vec<f32>)> = grp
-                                    .par_iter()
-                                    .map(|(ge, ue, de, picks)| {
-                                        let np = picks.len();
-                                        let g_dot = crate::cpu_moe::int_dot(ge.ty).unwrap();
-                                        let g_dot4 = crate::cpu_moe::int_dot4(ge.ty);
-                                        let u_dot = crate::cpu_moe::int_dot(ue.ty).unwrap();
-                                        let u_dot4 = crate::cpu_moe::int_dot4(ue.ty);
-                                        let d_dot = crate::cpu_moe::int_dot(de.ty).unwrap();
-                                        let d_dot4 = crate::cpu_moe::int_dot4(de.ty);
-                                        let grb = ge.ty.row_bytes(ge.cols as u64);
-                                        let urb = ue.ty.row_bytes(ue.cols as u64);
-                                        let drb = de.ty.row_bytes(de.cols as u64);
-                                        let mut act = vec![0.0f32; np * exp_nf];
-                                        for r in 0..exp_nf {
-                                            let gw = &ge.data[r * grb..(r + 1) * grb];
-                                            let uw = &ue.data[r * urb..(r + 1) * urb];
-                                            let mut p = 0;
-                                            if let (Some(gd4), Some(ud4)) = (g_dot4, u_dot4) {
-                                                while p + 4 <= np {
-                                                    let qs = [
-                                                        xq_all[picks[p].0].as_slice(),
-                                                        xq_all[picks[p + 1].0].as_slice(),
-                                                        xq_all[picks[p + 2].0].as_slice(),
-                                                        xq_all[picks[p + 3].0].as_slice(),
-                                                    ];
-                                                    let gv = gd4(gw, qs);
-                                                    let uv = ud4(uw, qs);
-                                                    for j in 0..4 {
-                                                        act[(p + j) * exp_nf + r] = situ_glu(gv[j] * ge.scale, uv[j] * ue.scale, gb, vb);
-                                                    }
-                                                    p += 4;
-                                                }
-                                            }
-                                            while p < np {
-                                                let q = xq_all[picks[p].0].as_slice();
-                                                let gv = g_dot(gw, q) * ge.scale;
-                                                let uv = u_dot(uw, q) * ue.scale;
-                                                act[p * exp_nf + r] = situ_glu(gv, uv, gb, vb);
-                                                p += 1;
-                                            }
-                                        }
-                                        let aq: Vec<_> = act
-                                            .chunks_exact(exp_nf)
-                                            .map(crate::cpu_moe::quantize_q8k)
-                                            .collect();
-                                        let mut dy = vec![0.0f32; np * n];
-                                        for r in 0..n {
-                                            let dw = &de.data[r * drb..(r + 1) * drb];
-                                            let mut p = 0;
-                                            if let Some(dd4) = d_dot4 {
-                                                while p + 4 <= np {
-                                                    let dv = dd4(dw, [
-                                                        aq[p].as_slice(),
-                                                        aq[p + 1].as_slice(),
-                                                        aq[p + 2].as_slice(),
-                                                        aq[p + 3].as_slice(),
-                                                    ]);
-                                                    for j in 0..4 { dy[(p + j) * n + r] = dv[j] * de.scale; }
-                                                    p += 4;
-                                                }
-                                            }
-                                            while p < np {
-                                                dy[p * n + r] = d_dot(dw, aq[p].as_slice()) * de.scale;
-                                                p += 1;
-                                            }
-                                        }
-                                        (picks.clone(), dy)
-                                    })
-                                    .collect();
-                                for (picks, dy) in partials {
-                                    for (pi, &(t, w)) in picks.iter().enumerate() {
-                                        let dst = &mut out[t * n..(t + 1) * n];
-                                        let src = &dy[pi * n..(pi + 1) * n];
-                                        for j in 0..n { dst[j] += w * src[j]; }
-                                    }
-                                }
-                                return out;
-                            }
-                            let mut gu_jobs: Vec<(Mat, usize)> = Vec::with_capacity(grp.len() * 2);
-                            let mut gu_x: Vec<f32> = Vec::new();
-                            let mut d_jobs: Vec<(Mat, usize)> = Vec::with_capacity(grp.len());
-                            for (ge, ue, de, picks) in grp {
-                                gu_jobs.push((*ge, picks.len()));
-                                for &(t, _) in picks { gu_x.extend_from_slice(&normed_flat[t * n..(t + 1) * n]); }
-                                gu_jobs.push((*ue, picks.len()));
-                                for &(t, _) in picks { gu_x.extend_from_slice(&normed_flat[t * n..(t + 1) * n]); }
-                                d_jobs.push((*de, picks.len()));
-                            }
-                            let gu_out = matvec_rows_many(&gu_jobs, &gu_x);
-                            let mut act_x = Vec::with_capacity(gu_out.len() / 2);
-                            let mut off = 0;
-                            for (_, _, _, picks) in grp {
-                                let m = picks.len() * exp_nf;
-                                let g_slice = &gu_out[off..off + m];
-                                let u_slice = &gu_out[off + m..off + 2 * m];
-                                for i in 0..m { act_x.push(situ_glu(g_slice[i], u_slice[i], gb, vb)); }
-                                off += 2 * m;
-                            }
-                            let d_out = matvec_rows_many(&d_jobs, &act_x);
-                            let mut doff = 0;
-                            for (_, _, _, picks) in grp {
-                                for &(t, w) in picks {
-                                    let dst = &mut out[t * n..(t + 1) * n];
-                                    let src = &d_out[doff..doff + n];
-                                    for j in 0..n { dst[j] += w * src[j]; }
-                                    doff += n;
-                                }
-                            }
-                            out
-                        };
-                        let run_gpu_grp = |grp: &[(Mat, Mat, Mat, Vec<(usize, f32)>)]| -> Vec<f32> {
-                            let mut out = vec![0.0f32; nt * n];
-                            if grp.is_empty() { return out; }
-                            let mut gu_jobs: Vec<(Mat, usize)> = Vec::with_capacity(grp.len() * 2);
-                            let mut gu_x: Vec<f32> = Vec::new();
-                            let mut d_jobs: Vec<(Mat, usize)> = Vec::with_capacity(grp.len());
-                            for (ge, ue, de, picks) in grp {
-                                gu_jobs.push((*ge, picks.len()));
-                                for &(t, _) in picks { gu_x.extend_from_slice(&normed_flat[t * n..(t + 1) * n]); }
-                                gu_jobs.push((*ue, picks.len()));
-                                for &(t, _) in picks { gu_x.extend_from_slice(&normed_flat[t * n..(t + 1) * n]); }
-                                d_jobs.push((*de, picks.len()));
-                            }
-                            let gu_out = matvec_rows_many(&gu_jobs, &gu_x);
-                            let mut act_x = Vec::with_capacity(gu_out.len() / 2);
-                            let mut off = 0;
-                            for (_, _, _, picks) in grp {
-                                let m = picks.len() * exp_nf;
-                                let g_slice = &gu_out[off..off + m];
-                                let u_slice = &gu_out[off + m..off + 2 * m];
-                                for i in 0..m { act_x.push(situ_glu(g_slice[i], u_slice[i], gb, vb)); }
-                                off += 2 * m;
-                            }
-                            let d_out = matvec_rows_many(&d_jobs, &act_x);
-                            let mut doff = 0;
-                            for (_, _, _, picks) in grp {
-                                for &(t, w) in picks {
-                                    let dst = &mut out[t * n..(t + 1) * n];
-                                    let src = &d_out[doff..doff + n];
-                                    for j in 0..n { dst[j] += w * src[j]; }
-                                    doff += n;
-                                }
-                            }
-                            out
-                        };
-                        match (gpu_grp.is_empty(), cpu_grp.is_empty()) {
-                            (false, true) => y_all = run_gpu_grp(&gpu_grp),
-                            (true, false) => y_all = run_cpu_grp(&cpu_grp),
-                            (false, false) => {
-                                let (mut gy, cy) = crate::overlap::join(|| run_gpu_grp(&gpu_grp), || run_cpu_grp(&cpu_grp));
-                                for (a, b) in gy.iter_mut().zip(&cy) { *a += b; }
-                                y_all = gy;
-                            }
-                            (true, true) => {}
-                        }
-                    }
-                    if let Some((sg, _, sd)) = shared {
-                        let gu = shared_gu.unwrap();
-                        let half = nt * sg.rows;
-                        let gy: Vec<f32> = (0..half).map(|i| situ_glu(gu[i], gu[half + i], gb, vb)).collect();
-                        let grefs: Vec<&[f32]> = gy.chunks_exact(sg.rows).collect();
-                        let sy = matvec_rows(sd, &grefs);
-                        for (a, b) in y_all.iter_mut().zip(&sy) { *a += b; }
-                    }
-                    if self.effort_alpha != 0.0
-                        && let Some(steer) = effort_steer
-                    {
-                        let a = self.effort_alpha;
-                        for row in y_all.chunks_exact_mut(n) {
-                            for j in 0..n { row[j] += a * steer[j]; }
-                        }
-                    }
-                    y_all
-                }
-            };
+            // 4. FFN
+            let ffn_out_all = self.ffn(il, &normed_flat.chunks_exact(n).map(<[f32]>::to_vec).collect::<Vec<_>>());
 
             for t in 0..nt {
                 self.hc_post(&mut flats[t], &ffn_out_all[t * n..(t + 1) * n], &posts[t], &h_ress[t]);
@@ -1384,21 +961,12 @@ impl<'a> RaonModel<'a> {
         (accepted, logits[draft.len()].clone())
     }
 
+    /// Reads `toks`; the logits of the last one.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return Vec::new() };
-        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
-        if chunk > 1 && !self.trace {
-            for c in head.chunks(chunk) {
-                self.prefill_chunk(c);
-                crate::term::prefilled(c.len());
-            }
-        } else {
-            for &t in head {
-                self.step_opt(t, false);
-                crate::term::prefilled(1);
-            }
-        }
-        self.step_opt(last, true)
+        crate::engine::in_chunks(self, toks, 256, |m, c, last| match c {
+            [t] => m.step_opt(*t, last),
+            _ => { m.prefill_chunk(c); vec![] }
+        })
     }
 }
 
@@ -1424,6 +992,7 @@ mod tests {
 
     #[test]
     fn situ_glu_matches_definition() {
+        use crate::ops::situ_glu;
         let y = situ_glu(1.5, -2.0, 4.0, 25.0);
         let want = (4.0 * (1.5f32 / 4.0).tanh() * sigmoid(1.5)) * (25.0 * (-2.0f32 / 25.0).tanh());
         assert!((y - want).abs() < 1e-6);
@@ -1476,7 +1045,7 @@ mod tests {
     fn router_uses_bias_for_selection_only() {
         let logits = [0.0f32, 2.0, -2.0, 0.1];
         let bias = [5.0f32, 0.0, 0.0, 0.0];
-        let sel = route(&logits, &bias, 2, true, 1.0);
+        let sel = route_sigmoid(&logits, &bias, 2, true, 1.0);
         assert_eq!(sel[0].0, 0);
         assert_eq!(sel[1].0, 1);
         let s0 = sigmoid(0.0);

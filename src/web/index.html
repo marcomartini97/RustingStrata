@@ -2083,7 +2083,7 @@ async function runTool(chat, c, ts = toolset(), signal, cap = +$('mcpmax').value
   status(`running ${at.server} / ${at.tool}…`);
   try {
     if (!at.builtin) {
-      // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
+      // "stop" ends the wait here; the server still waits for the tool's answer.
       const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, signal);
       Object.assign(out, { content: r.content, error: r.is_error });
     } else if (at.tool === 'run_command') {

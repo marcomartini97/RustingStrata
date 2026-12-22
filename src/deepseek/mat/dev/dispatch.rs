@@ -24,11 +24,11 @@ impl Dev {
 
     /// One allocation decision for the whole expert. Only independent
     /// groups can spill to a less full card.
-    fn ds_fill<'s>(&mut self, mats: &mut [Mat; 3], card: Option<usize>, preferred: usize, need: usize, affinity: bool, admit: bool,
+    fn ds_fill<'s>(&mut self, mats: &mut [Mat; 3], card: Option<usize>, preferred: usize, need: usize, admit: bool,
                    src: &dyn Fn(usize) -> Option<&'s [u8]>) -> usize {
         let room = |d: usize| self.parts[d].budget.saturating_sub(self.parts[d].bytes);
         let d = card.unwrap_or_else(|| {
-            if affinity && room(preferred) >= need { return preferred; }
+            if room(preferred) >= need { return preferred; }
             (0..self.parts.len()).filter(|&i| room(i) >= need).max_by_key(|&i| room(i)).unwrap_or(preferred)
         });
         if !admit || room(d) < need { return d; }
@@ -61,8 +61,7 @@ impl Dev {
         }
         self.now += 1;
         let need = mats.iter().map(|m| m.data.len()).sum();
-        let affinity = std::env::var_os("STRATA_DS_NO_AFFINITY").is_none();
-        self.ds_fill(&mut mats, None, preferred, need, affinity, true, &|_| None);
+        self.ds_fill(&mut mats, None, preferred, need, true, &|_| None);
         mats.iter().all(|m| !m.host_only())
     }
 
@@ -77,7 +76,6 @@ impl Dev {
         let mut hits = 0;
         let mut cards = Vec::with_capacity(weights.len());
         let mut misses = 0;
-        let affinity = std::env::var_os("STRATA_DS_NO_AFFINITY").is_none();
         let old = self.lookups;
         for (index, mats) in weights.iter_mut().enumerate() {
             let mut card = None;
@@ -102,7 +100,7 @@ impl Dev {
             if need > 0 {
                 let admit = target.is_none_or(|hot| hot[index])
                     && reserve.is_none_or(|left| self.budget_left() >= need + left);
-                card = Some(self.ds_fill(mats, card, preferred, need, affinity, admit, src));
+                card = Some(self.ds_fill(mats, card, preferred, need, admit, src));
                 if mats.iter().any(|m| m.gpu.is_none()) { misses += 1; }
             }
             cards.push(card);
@@ -117,8 +115,7 @@ impl Dev {
 
         // A broad prefill touches most of a layer. Stream its excess through
         // reusable slots instead of cycling the entire cache on every chunk.
-        let evict = target.is_none() && reserve.is_none() && !prompt && std::env::var_os("STRATA_DS_NOEVICT").is_none();
-        let lfu = evict && std::env::var_os("STRATA_DS_LFU").is_some();
+        let evict = target.is_none() && reserve.is_none() && !prompt && !crate::settings::get().place.fixed;
         let mut cpu = (misses as f32 * share).round() as usize;
         let mut next_stage = preferred;
         for (index, (mats, card)) in weights.iter_mut().zip(&mut cards).enumerate() {
@@ -141,12 +138,12 @@ impl Dev {
                 m.gpu = Some(STAGED);
                 if !evict || self.parts[d].budget == 0 { continue; }
                 let victim = self.exs.iter().enumerate()
-                    .filter(|(_, (id, k, touched, freq))| *touched <= start && gpu_of(*id) == d &&
-                        (!lfu || *freq <= 4.0) && !self.pinned.contains(k) && {
+                    .filter(|(_, (id, k, touched, _))| *touched <= start && gpu_of(*id) == d &&
+                        !self.pinned.contains(k) && {
                             let t = self.tensor(*id);
                             t.ty == m.ty && t.rows == m.rows && t.cols == m.cols
                         })
-                    .min_by(|(_, a), (_, b)| if lfu { a.3.total_cmp(&b.3).then(a.2.cmp(&b.2)) } else { a.2.cmp(&b.2) })
+                    .min_by_key(|(_, e)| e.2)
                     .map(|(slot, _)| slot);
                 let Some(slot) = victim else { continue };
                 let (id, old, ..) = self.exs[slot];

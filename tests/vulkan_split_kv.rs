@@ -15,14 +15,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     let den: f32 = b.iter().map(|y| y * y).sum();
     (num / den.max(1e-30)).sqrt()
 }
-fn set(k: &str, v: &str) {
-    unsafe {
-        std::env::set_var("STRATA_KV_K", k);
-        std::env::set_var("STRATA_KV_V", v);
-        std::env::remove_var("STRATA_KV");
-        std::env::remove_var("STRATA_KV_Q8");
-    }
-}
+use common::set_kv as set;
 fn open_vk() -> Option<Vk> {
     for i in 0..8 {
         match Vk::new(i) {
@@ -184,22 +177,6 @@ fn vulkan_inkling_turbo_hd64() {
 fn vulkan_inkling_turbo3_hd64() {
     let _lock = common::gpu_lock();
     ink_turbo_hd64_check("turbo3");
-}
-
-/// Without cooperative matrices (STRATA_VK_NO_COOP) prefill takes attn_prefill_tile, which must rotate the query
-/// for a TurboQuant K half like decode does.
-#[test]
-fn vulkan_turbo_k_tile_prefill() {
-    let _lock = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_VK_NO_COOP", "1") };
-    for (k, v) in [("turbo4", "turbo4"), ("turbo4", "f16")] {
-        set(k, v);
-        let Some(vk) = open_vk() else { break };
-        let (_, _, pf, dec) = run(&vk, (4, 2, 128, 16, 3));
-        eprintln!("vulkan no-coop {k}/{v} prefill vs decode {:.2e}", rel_l2(&pf, &dec));
-        assert!(rel_l2(&pf, &dec) < 5e-4, "vulkan no-coop {k}/{v} prefill vs decode");
-    }
-    unsafe { std::env::remove_var("STRATA_VK_NO_COOP") };
 }
 
 #[test]

@@ -241,22 +241,13 @@ pub(crate) fn wait(pending: &AtomicU32) {
 pub(crate) type Copy<'m> = (&'m [u8], Option<&'m AtomicU32>);
 
 impl HostCache {
-    /// The cache for a model larger than RAM whose routed matrices have the
-    /// given lengths (one entry per matrix): available RAM less
-    /// STRATA_HOST_RESERVE_MIB (6 GiB), or STRATA_HOST_CACHE_MIB.
-    /// None when the model fits in RAM, with less than 1 GiB to give, or
-    /// under STRATA_HOST_CACHE=0. `what` names the model in the log line.
+    /// `what` names the model in the log line.
     pub(crate) fn for_model(g: &crate::gguf::Gguf, lens: &[usize], what: &str) -> Option<Self> {
-        if crate::weights::fits_ram() || std::env::var("STRATA_HOST_CACHE").as_deref() == Ok("0") || lens.is_empty() { return None; }
-        let mib = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
+        if crate::weights::fits_ram() || lens.is_empty() { return None; }
         // Another live cache (a draft model's, or a model being replaced) has not touched all of its memory yet.
-        let bytes = match mib("STRATA_HOST_CACHE_MIB") {
-            Some(b) => b,
-            None => (crate::weights::ram_budget()? as usize).saturating_sub(mib("STRATA_HOST_RESERVE_MIB").unwrap_or(6 << 30))
-                .saturating_sub(LIVE.load(Relaxed)),
-        };
+        let bytes = (crate::weights::ram_budget()? as usize).saturating_sub(6 << 30).saturating_sub(LIVE.load(Relaxed));
         // Too little RAM for a useful cache: keep the page cache path.
-        if bytes < 1 << 30 && std::env::var_os("STRATA_HOST_CACHE_MIB").is_none() { return None; }
+        if bytes < 1 << 30 { return None; }
         let cache = Self::new(g, lens, bytes)?;
         crate::say!("{what} host expert cache: {} MiB of {} MiB routed experts{}", cache.capacity() >> 20,
             lens.iter().sum::<usize>() >> 20, if cache.direct() { ", direct reads" } else { "" });
@@ -290,14 +281,14 @@ impl HostCache {
         }
         if pools.is_empty() { return None; }
         let lru = pools.iter().map(|p| Lru::new(p.count)).collect();
-        let n = std::env::var("STRATA_READ_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize).max(1);
+        let n = 16usize.max(1);
         let cache = Arc::new(Cache {
             sources, pending: pools.iter().map(|p| (0..p.count).map(|_| AtomicU32::new(0)).collect()).collect(), pools,
             state: Mutex::new(State { map: HashMap::new(), lru }),
             queue: Mutex::new(Queue::default()), wake: Condvar::new(), closed: AtomicBool::new(false), threads: n,
             warm: Mutex::new(VecDeque::new()), read: AtomicU64::new(0), copied: AtomicU64::new(0),
             hits: AtomicU64::new(0), misses: AtomicU64::new(0), last: AtomicU64::new(0), active: AtomicU32::new(0), epoch: std::time::Instant::now(),
-            verify: std::env::var_os("STRATA_HOST_VERIFY").is_some(),
+            verify: false,
         });
         let threads = (0..n).filter_map(|i| {
             let cache = cache.clone();

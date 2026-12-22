@@ -44,15 +44,13 @@ struct DSlot { k: Buf, v: Buf, hist: Buf, cap: usize }
 /// prompt chunk on, a prefill scratch. The activations come over the host once per layer run (about 10 KB per token).
 struct Remote { part: usize, scr: Buf, s: Scratch, pf: Option<PrefillScratch> }
 
-/// Tokens of one prompt chunk on the device: `STRATA_DS_PF_TOKENS` (default 2048 on one card, 512 on two or more;
-/// at most 2048). On one card each chunk copies the pool's missing experts into the
-/// staging slots again, so a longer chunk spreads that copy over more tokens; the scratch costs about 0.55 GB of VRAM
-/// per 1024 rows, and `prefill_rows` halves the chunk when VRAM has no room for it.
+/// Tokens of one prompt chunk on the device. On one card each chunk copies the pool's missing experts into the staging
+/// slots again, so a longer chunk spreads that copy over more tokens; the scratch costs about 0.55 GB of VRAM per 1024
+/// rows, and `prefill_rows` halves the chunk when VRAM has no room for it.
 pub(super) fn pf_tokens() -> usize {
-    let multi = std::env::var("STRATA_DS_DEVICES")
-        .map_or(false, |v| v.split(',').filter(|d| !d.trim().is_empty()).count() > 1);
+    let multi = crate::settings::get().devices.len() > 1;
     let default = if multi { 512 } else { 2048 };
-    std::env::var("STRATA_DS_PF_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default).clamp(1, 2048)
+    default.clamp(1, 2048)
 }
 
 /// Device addresses of the regions of the decode scratch buffer (`sc` lives in `Device::sc_buf` so `--ctx` scales dynamically).
@@ -339,11 +337,9 @@ fn runs(from: usize, to: usize, ring: usize) -> impl Iterator<Item = (usize, usi
 impl Device {
     pub(super) fn slab_layers(&self) -> usize { self.layers.iter().filter(|l| l.full_exps.is_some()).count() }
 
-    /// None when a token cannot run on the device: no GPU or more than one, a dense matrix that is not in VRAM, a
-    /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
         let (c, pos) = (&m.cfg, m.toks.len());
-        let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let off = m.trace || crate::settings::get().dump.is_some();
         let decline = |why: &str| crate::detail!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
         if off { return None; }
         if c.n_conv > 8 { decline(&format!("n_conv {}", c.n_conv)); return None; }
@@ -354,10 +350,10 @@ impl Device {
         let (kw, nr, ext) = (c.n_head_kv * c.head_dim, c.n_rel, c.rel_extent);
         let full = (2 * (pos + 1)).clamp(4096.min(m.max_ctx), m.max_ctx);
         {
-            let Some(g) = dev::get() else { decline("no GPU pool (STRATA_DS_GPU=0?)"); return None };
+            let Some(g) = dev::get() else { decline("no GPU pool"); return None };
             let mut d = g.lock().unwrap();
-            // Local patch: several GPUs are fine as long as the plain weights are on GPU 0 (see STRATA_DS_PLAIN_FIRST); the
-            // experts that live on another GPU run as a third share in `layer`.
+            // Local patch: several GPUs are fine as long as the plain weights are on GPU 0; the experts that live on
+            // another GPU run as a third share in `layer`.
             let dense = |x: &Mat| !x.host_only() && d.on_first(x);
             if !dense(&m.output) { decline("the output head is not in VRAM"); return None; }
             if let Some((ip, name)) = m.layers.iter().enumerate().find_map(|(ip, l)| {
@@ -408,24 +404,21 @@ impl Device {
             // Local patch: with two GPUs the layers that run once (outside the loop) prefer GPU 1, and a layer that does not
             // fit on its GPU goes to the other one: every layer's experts end up in VRAM, and the FFN of a layer on GPU 1
             // runs there (`Remote`). GPU 0 keeps free what the state still needs: prompt chunk scratch and KV growth.
-            let cpu_share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            let cpu_share = crate::settings::get().cpu_frac.unwrap_or(0.0) as f32;
             let (mut n_full, mut slab_bytes, mut per_part) = (0usize, 0usize, [0usize; 2]);
             let mut rem: Option<Remote> = None;
-            // With the expert pool (`pool`), every layer keeps its most used experts in VRAM instead: no slabs.
-            // STRATA_INK_SLABS=1 keeps the slabs and pools only the layers they leave out. One GPU only: a split
-            // keeps upstream's slabs on both cards.
+            // With the expert pool (`pool`), every layer keeps its most used experts in VRAM instead: no slabs. One
+            // GPU only: a split keeps upstream's slabs on both cards.
             let one_gpu = dev::get().unwrap().lock().unwrap().parts.len() == 1;
-            let pooled = one_gpu && cpu_share <= 0.0 && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()
-                && std::env::var_os("STRATA_INK_SLABS").is_none() && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool();
+            let pooled = one_gpu && cpu_share <= 0.0 && !crate::settings::get().fixed_experts
+                && dev::get().unwrap().lock().unwrap().parts[0].be.ink_pool();
             if cpu_share <= 0.0 && c.n_expert <= 512 && c.n_used <= 32 && !pooled {
                 let (b_res, f_res) = (64 << 20, 384 << 20);
                 let (n_parts, pf_cap, vocab) = (dev::get().unwrap().lock().unwrap().parts.len().min(2), pf_tokens(), m.output.rows);
                 let (res0, res1) = {
                     let d = dev::get().unwrap().lock().unwrap();
                     let be0 = &*d.parts[0].be;
-                    // The KV rows GPU 0 must still be able to take: all of `--ctx` unless STRATA_DS_KV_TOKENS says less (a
-                    // lower value frees room for more expert slabs on GPU 0, at the price of a host fallback past it).
-                    let kv_rows = std::env::var("STRATA_DS_KV_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(m.max_ctx)
+                    let kv_rows = m.max_ctx
                         .min(m.max_ctx).max(full);
                     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
                     let kv = 4 * n_att * kv_rows * be0.kv_words(kw, c.head_dim) + sc_bytes(c, kv_rows);
@@ -491,7 +484,7 @@ impl Device {
                     rem = Some(Remote { part: 1, scr: r_scr, s: r_s, pf });
                 }
             }
-            if std::env::var_os("STRATA_DS_PROF").is_some() {
+            if crate::settings::profile() {
                 crate::say!("inkling2: preloaded {n_full}/{} expert layers ({:.2} GB: {:.2} on GPU 0, {:.2} on GPU 1) as contiguous slabs; {} experts, {} used, core {}..{} x{}, budget left {:.2} GB",
                     c.n_layer, slab_bytes as f64 / 1e9, per_part[0] as f64 / 1e9, per_part[1] as f64 / 1e9,
                     c.n_expert, c.n_used, c.loop_start, c.loop_end, c.loop_count, crate::deepseek::mat::budget_left() as f64 / 1e9);
@@ -499,7 +492,7 @@ impl Device {
             // The layers without a slab: a pool of expert slots in what the budget has left, the CPU worker for the
             // rest. Not under --fixed-experts, whose numerics must not depend on the placement, and not on a split.
             let need: Vec<usize> = (0..c.n_layer).filter(|&ip| layers[ip].full_exps.is_none()).collect();
-            let pool = (one_gpu && !need.is_empty() && cpu_share <= 0.0 && std::env::var_os("STRATA_FIXED_EXPERTS").is_none()).then(|| {
+            let pool = (one_gpu && !need.is_empty() && cpu_share <= 0.0 && !crate::settings::get().fixed_experts).then(|| {
                 let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
                 let state = {
                     let g = dev::get().unwrap();
@@ -523,8 +516,7 @@ impl Device {
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
             crate::detail!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
             let core = c.loop_end - c.loop_start;
-            let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
-                && layers.iter().all(|l| l.full_exps.is_some())
+            let seg_graph = rem.is_some() && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
             Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
@@ -747,7 +739,7 @@ impl Device {
             if last != 0 && last != key { be.graph_drop(last)?; }
             if !self.seg_graph {
                 be.expert_graph(self.pool.is_some(), key, &mut || {
-                    let prof = std::env::var_os("STRATA_DS_PROF").is_some() && !be.capturing();
+                    let prof = crate::settings::profile() && !be.capturing();
                     let mut tt = std::time::Instant::now();
                     let mut nb = 0usize;
                     for il in 0..c.loop_start {
@@ -801,7 +793,7 @@ impl Device {
             } else {
                 // Local patch: layers 0..loop_start and loop_end.. launch one by one (their FFN may be on GPU 1, which needs
                 // the host between the attention and the experts); the loop between them is one graph.
-                let prof = std::env::var_os("STRATA_DS_PROF").is_some();
+                let prof = crate::settings::profile();
                 let mut tt = std::time::Instant::now();
                 let mut nb = 0usize;
                 for il in 0..c.loop_start {
@@ -859,7 +851,7 @@ impl Device {
         // The read waited for the token: the pool's slots are free to change.
         if let Some(p) = &mut self.pool {
             p.adapt(&mut d).expect("inkling2 expert pool");
-            if std::env::var_os("STRATA_DS_PROF").is_some() && pos % 32 == 0 {
+            if crate::settings::profile() && pos % 32 == 0 {
                 let [hit, miss, moved] = std::mem::take(&mut p.stats);
                 eprintln!("PROF pool at {pos}: {hit} expert uses in VRAM, {miss} on the CPU, {moved} copied in; CPU worker {:.1} ms a token",
                     p.worker.busy().as_secs_f64() * 1e3 / p.tokens.max(1) as f64);
@@ -2084,7 +2076,7 @@ impl Device {
         }
         m.lap(0, t);
         // The experts: those of the GPU read the device's copy of the input and leave their outputs there.
-        let (on_gpu, on_cpu, adapt) = m.plan(ip, &hn);
+        let (on_gpu, on_cpu) = m.plan(ip, &hn);
         // Local patch: an expert with a matrix on another GPU cannot run in this GPU's queue; `remote` runs through
         // `run_experts` (each matrix where it lives), next to the CPU share.
         let on_first = |x: &Mat| x.gpu.is_none_or(|i| i == dev::STAGED || dev::gpu_of(i) == 0);
@@ -2126,7 +2118,7 @@ impl Device {
                 }
                 // Wait when an expert came from the file: its copy lives until the run ends, and the CPU share
                 // follows the time. With every expert in VRAM the queue runs on.
-                if adapt || staged.is_some() { p.be.sync().ok()?; }
+                if staged.is_some() { p.be.sync().ok()?; }
                 Some(())
             })()?;
             Some(t.elapsed().as_secs_f32())
@@ -2141,7 +2133,7 @@ impl Device {
         let be = &*d.parts[0].be;
         match gpu {
             Some(tg) => {
-                m.balance_split(adapt, tg, tc);
+                m.note_split(tg, tc);
                 // `cpu` and `r` are per-dimension sums (`run_experts` returns the weighted mix), not per-expert
                 // weights: both have length `n`, and the elementwise add is the host total.
                 debug_assert_eq!(cpu.len(), n);

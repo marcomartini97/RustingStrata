@@ -65,8 +65,8 @@ impl Drop for Busy {
     }
 }
 
-/// The image commands run in [`DEFAULT_IMAGE`; `STRATA_SANDBOX_IMAGE`].
-pub fn image() -> String { std::env::var("STRATA_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_IMAGE.into()) }
+/// The image commands run in [`DEFAULT_IMAGE`; `--sandbox-image`].
+pub fn image() -> String { crate::settings::get().sandbox_image.clone().unwrap_or_else(|| DEFAULT_IMAGE.into()) }
 
 /// A chat id as the page makes them: 6 to 40 of `a-z0-9`.
 pub fn chat_ok(id: &str) -> bool { (6..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) }
@@ -305,7 +305,7 @@ pub fn status() -> Value {
     json!({"available": err.is_none(), "ready": ready, "image": image, "error": err})
 }
 
-/// Builds the runner image from the embedded Dockerfile, or pulls `STRATA_SANDBOX_IMAGE`. Takes minutes.
+/// Builds the runner image from the embedded Dockerfile, or pulls `--sandbox-image`. Takes minutes.
 pub fn setup() -> R<()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +453,7 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     #[cfg(not(unix))]
     let user = None;
     let secs = timeout.unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
-    let net = std::env::var("STRATA_SANDBOX_NET").as_deref() == Ok("1");
+    let net = crate::settings::get().sandbox_net;
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
     let git = git_mount(&ws)?;

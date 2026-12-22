@@ -7,7 +7,6 @@ use crate::{
     quant::GgmlType,
 };
 use cudarc::driver::{CudaFunction, PushKernelArg};
-use crate::cuda::exl3::experts;
 
 macro_rules! launch {
     ($gpu:expr, $f:expr, $x:expr, $y:expr, $nt:expr, $($arg:expr),+ $(,)?) => {{
@@ -135,28 +134,12 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VerifyMode {
-    Off,
-    Hybrid,
-    All,
-}
-
-struct Verify {
-    weights: Buf,
-    meta: Buf,
-    work: Buf,
-    max_pairs: usize,
-    mode: VerifyMode,
-}
-
 pub(super) struct Card {
     screen: Option<Screen>,
-    verify: Option<Verify>,
 }
 
 impl Card {
-    fn new(gpu: &Gpu, head: Option<(&GpuTensor, &[u8])>, pairs: usize, mode: VerifyMode) -> Result<Self> {
+    fn new(gpu: &Gpu, head: Option<(&GpuTensor, &[u8])>) -> Result<Self> {
         let cc = gpu.ctx.compute_capability()?;
         ensure!(cc >= (6, 1), "MTP CUDA requires dp4a");
         let arch = format!("sm_{}{}", cc.0, cc.1);
@@ -176,51 +159,14 @@ impl Card {
                 crate::say!("NemoChonk: full draft head ({e:#})");
                 None
             });
-        let verify = if pairs == 0 || mode == VerifyMode::Off {
-            None
-        } else {
-            // Reserve enough for the common K4-K6 experts. Wider layers
-            // grow this staging buffer only if their actual selection needs it.
-            let bytes = 2 * crate::exl3::dense_bytes(LAT, FF, 6) * pairs;
-            let make = || -> Result<Verify> {
-                experts::prepare(gpu)?;
-                Ok(Verify {
-                    weights: gpu.alloc(bytes)?,
-                    meta: Buf::new(0, 0, ()),
-                    work: gpu.alloc(4 * pairs * experts::SCRATCH)?,
-                    max_pairs: pairs,
-                    mode,
-                })
-            };
-            make()
-                .map_err(|e| crate::say!("NemoChonk: CPU verification experts ({e:#})"))
-                .ok()
-        };
-        Ok(Self { screen, verify })
+        Ok(Self { screen })
     }
 
-    pub(super) fn load(output: &Mat, layers: &[Layer], pairs: usize) -> Vec<Option<Self>> {
+    pub(super) fn load(output: &Mat) -> Vec<Option<Self>> {
         let Some(mtx) = mat::dev::get() else {
             return vec![];
         };
         let dev = mtx.lock().unwrap();
-        // On PCIe 3.0 x16 + 16-core AVX-512, streaming EXL3 experts through the
-        // pageable staging ring (~7 GB/s effective) is slower than CPU EXL3 decode
-        // (~14 GB/s from DDR5) at depths 1-2 and only breaks even in hybrid mode
-        // at depth 3. Keep the 2-bit draft head active by default and GPU/hybrid
-        // EXL3 verification opt-in.
-        let mode = match std::env::var("STRATA_NEMO_MTP_GPU_EXPERTS").as_deref() {
-            Ok("1" | "hybrid") => VerifyMode::Hybrid,
-            Ok("all") => VerifyMode::All,
-            _ => VerifyMode::Off,
-        };
-        let has_exl = layers.iter().any(|l| {
-            l.ffn
-                .as_ref()
-                .and_then(|f| f.moe.as_ref())
-                .is_some_and(|m| m.up.ty == GgmlType::EXL3)
-        });
-        let exl_mode = if has_exl { mode } else { VerifyMode::Off };
         dev.parts
             .iter()
             .enumerate()
@@ -230,10 +176,10 @@ impl Card {
                     .resident_on(output, i)
                     .then(|| (dev.tensor(output.gpu.unwrap()), output.data))
                     .filter(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::EXL3));
-                if exl_mode == VerifyMode::Off && head.is_none() {
+                if head.is_none() {
                     return None;
                 }
-                let card = Self::new(gpu, head, pairs, exl_mode)
+                let card = Self::new(gpu, head)
                     .map_err(|e| {
                         crate::say!("NemoChonk: CUDA MTP acceleration unavailable ({e:#})")
                     })
@@ -241,26 +187,12 @@ impl Card {
                 if card.screen.is_some() {
                     crate::say!("NemoChonk: GPU {i} 2-bit draft head with 64-row {} rescore", output.ty.name());
                 }
-                if let Some(v) = &card.verify {
-                    let kind = match v.mode {
-                        VerifyMode::All => "all-GPU",
-                        VerifyMode::Hybrid => "hybrid CPU+GPU",
-                        VerifyMode::Off => unreachable!(),
-                    };
-                    crate::say!("NemoChonk: GPU {i} EXL3 verification experts ({kind})");
-                }
                 Some(card)
             })
             .collect()
     }
 
-    pub(super) fn verify_mode(&self) -> VerifyMode {
-        self.verify.as_ref().map_or(VerifyMode::Off, |v| v.mode)
-    }
 
-    pub(super) fn max_pairs(&self) -> usize {
-        self.verify.as_ref().map_or(0, |v| v.max_pairs)
-    }
 
     pub(super) fn pick(cards: &mut [Option<Self>], h: &[f32]) -> Option<u32> {
         let (i, card) = cards.iter_mut().enumerate().find_map(|(i, c)| {
@@ -277,89 +209,6 @@ impl Card {
             }
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn verify(
-        &mut self,
-        be: &dyn Backend,
-        m: &Moe,
-        io: &Buf,
-        out: &Buf,
-        n: usize,
-        routes: &[(usize, usize, f32)],
-        cfg: &Config,
-    ) -> bool {
-        let Some(v) = &mut self.verify else {
-            return false;
-        };
-        let Some(gpu) = be.cuda_gpu() else {
-            return false;
-        };
-        if let Err(e) = v.run(gpu, m, io, out, n, routes, cfg) {
-            crate::say!("NemoChonk: falling back to CPU EXL3 experts ({e:#})");
-            self.verify = None;
-            return false;
-        }
-        true
-    }
-}
-
-impl Verify {
-    #[allow(clippy::too_many_arguments)]
-    fn run(
-        &mut self,
-        gpu: &Gpu,
-        m: &Moe,
-        io: &Buf,
-        out: &Buf,
-        n: usize,
-        routes: &[(usize, usize, f32)],
-        cfg: &Config,
-    ) -> Result<()> {
-        let p = routes.len();
-        ensure!(
-            n > 0
-                && p > 0
-                && p <= self.max_pairs
-                && io.len() >= 4 * n * (cfg.n_expert + LAT)
-                && out.len() >= 4 * n * LAT,
-            "invalid EXL3 window"
-        );
-        // Each expert is copied once and decoded once for all tokens that use it.
-        vram::in_ram(m, routes.iter().map(|r| r.1), cfg.n_expert)?;
-        let mut by_exp: Vec<Option<usize>> = vec![None; cfg.n_expert];
-        let mut jobs: Vec<experts::Job> = Vec::new();
-        let mut copies: Vec<(usize, &[u8])> = Vec::new();
-        let mut bytes = 0usize;
-        for &(tok, e, weight) in routes {
-            ensure!(tok < n && e < cfg.n_expert, "EXL3 route out of range");
-            let idx = if let Some(idx) = by_exp[e] {
-                idx
-            } else {
-                let (u, d) = (m.up.expert_host(e, cfg.n_expert), m.down.expert_host(e, cfg.n_expert));
-                let [a, b] = experts::layout(u.data, d.data).context("invalid EXL3 expert layout")?;
-                jobs.push(experts::Job { at: bytes as u64, k2: [a.k2, b.k2], pairs: Vec::with_capacity(n) });
-                for part in [u.data, &d.data[b.suh_off..]] {
-                    copies.push((bytes, part));
-                    bytes += part.len();
-                }
-                bytes = bytes.next_multiple_of(256);
-                by_exp[e] = Some(jobs.len() - 1);
-                jobs.len() - 1
-            };
-            jobs[idx].pairs.push((tok, weight));
-        }
-        if self.weights.len() < bytes {
-            self.weights = gpu.alloc(bytes)?;
-        }
-        for j in &mut jobs { j.at += self.weights.addr(); }
-        let be: &dyn Backend = gpu;
-        for (off, slice) in copies {
-            be.htod(slice, &self.weights, off)?;
-        }
-        let latent = io.addr() + (4 * n * cfg.n_expert) as u64;
-        experts::run(gpu, &mut self.meta, self.work.addr(), latent, out.addr(), n, &mut jobs, self.max_pairs, true)
-    }
 }
 
 #[cfg(test)]
@@ -370,14 +219,6 @@ pub(super) fn check_checkpoint(model: &mut Model<'_>) -> Result<()> {
     let dev = mat::dev::get().unwrap().lock().unwrap();
     let be = &*dev.parts[0].be;
     let gpu = be.cuda_gpu().unwrap();
-    // Keep testing the CUDA EXL3 verifier even when STRATA_NEMO_MTP_GPU_EXPERTS defaults off.
-    let mut temp_card;
-    let v = if let Some(v) = card.verify.as_mut() {
-        v
-    } else {
-        temp_card = Card::new(gpu, None, model.cfg.n_used * 4, VerifyMode::Hybrid)?;
-        temp_card.verify.as_mut().context("missing EXL3 verifier")?
-    };
     // A row's own direction gives a high-margin nearest neighbour.
     for id in [1234, model.output.rows - 100] {
         let mut h = vec![0.; D];
@@ -388,85 +229,5 @@ pub(super) fn check_checkpoint(model: &mut Model<'_>) -> Result<()> {
         let reference = be.get::<f32>(&logits, 0, model.output.rows)?;
         assert_eq!(picked as usize, ops::argmax(&reference));
     }
-    let m = model
-        .layers
-        .iter()
-        .find_map(|l| l.ffn.as_ref()?.moe.as_ref())
-        .unwrap();
-    let cfg = &model.cfg;
-    let mut ids = Vec::new();
-    for k in [4, 5, 6] {
-        if let Some(id) = (0..cfg.n_expert).find(|&e| {
-            crate::gguf::exl3_slice(m.up.expert_host(e, cfg.n_expert).data)
-                .unwrap()
-                .k2
-                == k
-        }) {
-            ids.push(id);
-        }
-    }
-    assert!(!ids.is_empty());
-    let x: Vec<_> = (0..2 * LAT).map(|i| (i as f32 * 0.71).sin()).collect();
-    let io = be.alloc(8 * (cfg.n_expert + LAT))?;
-    let out = be.alloc(8 * LAT)?;
-    let check_routes =
-        |v: &mut Verify, routes: &[(usize, usize, f32)], label: &str| -> Result<()> {
-            be.put(&x, &io, 2 * cfg.n_expert)?;
-            v.run(gpu, m, &io, &out, 2, routes, cfg)?;
-            let got = be.get::<f32>(&out, 0, 2 * LAT)?;
-            let mut want = vec![0.; 2 * LAT];
-            for &(tok, e, w) in routes {
-                let base = tok * LAT;
-                let mut a = exact(&m.up.expert_host(e, cfg.n_expert), &x[base..base + LAT]);
-                activate(&mut a);
-                let b = exact(&m.down.expert_host(e, cfg.n_expert), &a);
-                for j in 0..LAT {
-                    want[base + j] += b[j] * w;
-                }
-            }
-            let denom = dot(&want, &want);
-            let err = got
-                .iter()
-                .zip(&want)
-                .map(|(x, y)| (x - y).powi(2))
-                .sum::<f32>()
-                / denom;
-            eprintln!("EXL3 {label} relative RMS error {}", err.sqrt());
-            assert!(err.sqrt() < 1e-4, "{label} RMS error {}", err.sqrt());
-            Ok(())
-        };
-    // Full-GPU window with shared experts across both tokens (exercises count > 1).
-    let full_routes: Vec<_> = (0..2 * cfg.n_used)
-        .map(|i| (i / cfg.n_used, ids[i % ids.len()], (i + 1) as f32 * 0.01))
-        .collect();
-    check_routes(v, &full_routes, "full-gpu")?;
-    // Partial/hybrid window: only token 0 has GPU experts; token 1 must be exact 0.0.
-    let partial_routes: Vec<_> = (0..2.min(ids.len()))
-        .map(|i| (0usize, ids[i], (i + 1) as f32 * 0.03))
-        .collect();
-    be.put(&x, &io, 2 * cfg.n_expert)?;
-    v.run(gpu, m, &io, &out, 2, &partial_routes, cfg)?;
-    let got_partial = be.get::<f32>(&out, 0, 2 * LAT)?;
-    let mut want0 = vec![0.; LAT];
-    for &(_, e, w) in &partial_routes {
-        let mut a = exact(&m.up.expert_host(e, cfg.n_expert), &x[..LAT]);
-        activate(&mut a);
-        let b = exact(&m.down.expert_host(e, cfg.n_expert), &a);
-        for j in 0..LAT {
-            want0[j] += b[j] * w;
-        }
-    }
-    let err0 = got_partial[..LAT]
-        .iter()
-        .zip(&want0)
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f32>()
-        / dot(&want0, &want0);
-    eprintln!("EXL3 hybrid token-0 relative RMS error {}", err0.sqrt());
-    assert!(err0.sqrt() < 1e-4);
-    assert!(
-        got_partial[LAT..].iter().all(|&v| v == 0.0),
-        "token 1 with no GPU experts must be exact 0.0"
-    );
     Ok(())
 }

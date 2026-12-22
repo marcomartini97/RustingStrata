@@ -381,7 +381,7 @@ impl Delta<'_> {
 // Compare the entire resident path, including strided Q/K/V projections, against
 // the same GPU matrices with host recurrence, both across and within chunks.
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA, HIP or Vulkan"]
+#[ignore = "run alone with CUDA, HIP or Vulkan"]
 fn gpu_chain_matches_host_recurrence() -> Result<()> {
     use crate::quant::GgmlType;
     let dev = dev::get().context("GPU unavailable")?;
@@ -476,7 +476,7 @@ fn gpu_chain_matches_host_recurrence() -> Result<()> {
 /// Exercise real Nano weights independently of the synthetic GPU test. The complete
 /// path uses the output projection after the three updates and the recurrent gate.
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and STRATA_DS_GPU=1 with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
 fn checkpoint_first_recurrent_layer() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
@@ -805,7 +805,7 @@ impl Attention<'_> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and STRATA_DS_GPU=1 with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
 fn checkpoint_attention_prefix_matches_host() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
@@ -1009,9 +1009,6 @@ pub(super) struct GpuExpertJob<'a> {
 
 impl GpuPipe {
     pub(super) fn try_new(layers: &[Layer], head: &Read, layer_card: &[usize]) -> Option<Self> {
-        if std::env::var("STRATA_NEMO_GPU_PIPE").as_deref() == Ok("0") {
-            return None;
-        }
         if layer_card.len() != layers.len() || layers.is_empty() {
             return None;
         }
@@ -1106,19 +1103,6 @@ impl GpuPipe {
         })
     }
 
-    pub(super) fn moe_verify_bufs(
-        &mut self,
-        dev: &dev::Dev,
-        card: usize,
-        work_floats: usize,
-    ) -> Result<(&Buf, &Buf)> {
-        let pp = self.parts[card].as_mut().unwrap();
-        let be = &*dev.parts[card].be;
-        if work_floats > 0 && pp.exp_work.len() < 4 * work_floats {
-            pp.exp_work = be.alloc(4 * work_floats.next_multiple_of(1024))?;
-        }
-        Ok((&pp.io, &pp.exp_work))
-    }
 
     pub(super) fn card_of(&self, il: usize) -> usize {
         self.layer_card[il]
@@ -2353,7 +2337,7 @@ impl GpuPipe {
 }
 
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA"]
+#[ignore = "run alone with CUDA"]
 fn cuda_mxfp4_gemv_and_gemm_match_cpu() -> Result<()> {
     use crate::quant::GgmlType;
     let dev_mtx = dev::get().context("GPU unavailable")?;
@@ -2399,7 +2383,7 @@ fn cuda_mxfp4_gemv_and_gemm_match_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "set STRATA_NEMO_MODEL and STRATA_DS_GPU=1 with CUDA or Vulkan"]
+#[ignore = "set STRATA_NEMO_MODEL and --gpu with CUDA or Vulkan"]
 fn checkpoint_ffn_matches_host_activation() -> Result<()> {
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
@@ -2482,7 +2466,7 @@ fn turbo_cuda_on(
 }
 
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA"]
+#[ignore = "run alone with CUDA"]
 fn packed_turbo4_attention_matches_host() {
     let mut keys = kv::Cache::Turbo(vec![]);
     let mut values = kv::Cache::Turbo(vec![]);
@@ -2547,7 +2531,7 @@ fn packed_turbo4_attention_matches_host() {
 }
 
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA"]
+#[ignore = "run alone with CUDA"]
 fn four_head_decode_scores_match_prefill() -> Result<()> {
     let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
     let be = &*dev.parts[0].be;
@@ -2586,7 +2570,7 @@ fn four_head_decode_scores_match_prefill() -> Result<()> {
 }
 
 #[test]
-#[ignore = "run alone with STRATA_DS_GPU=1 and CUDA, HIP or Vulkan"]
+#[ignore = "run alone with CUDA, HIP or Vulkan"]
 fn fused_streams_and_conv_match_separate_kernels() -> Result<()> {
     let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
     let be = &*dev.parts[0].be;

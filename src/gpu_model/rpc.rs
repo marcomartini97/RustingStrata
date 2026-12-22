@@ -19,8 +19,8 @@ use std::time::Duration;
 pub const VERSION: u32 = 2;
 const MAGIC: &[u8] = b"STRATA-RPC";
 
-/// The shared key from `STRATA_RPC_KEY`, empty when unset. A worker with a key takes only clients that send the same.
-pub fn key() -> Vec<u8> { std::env::var("STRATA_RPC_KEY").unwrap_or_default().into_bytes() }
+/// The shared key from `--rpc-key`, empty when unset. A worker with a key takes only clients that send the same.
+pub fn key() -> Vec<u8> { crate::settings::get().rpc_key.clone().into_bytes() }
 
 /// Compares in time that does not depend on where the keys differ.
 fn same_key(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
@@ -133,7 +133,7 @@ impl Remote {
             .with_context(|| format!("worker address {addr}: no such host"))?;
         let s = TcpStream::connect_timeout(&sa, Duration::from_secs(10)).with_context(|| format!("cannot reach worker {addr}"))?;
         s.set_nodelay(true)?;
-        let secs = std::env::var("STRATA_RPC_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let secs = 120;
         s.set_read_timeout(Some(Duration::from_secs(secs)))?;
         s.set_write_timeout(Some(Duration::from_secs(secs)))?;
         Ok(Remote { s, addr: addr.to_string(), range: 0..0, chunk: 0 })
@@ -252,7 +252,7 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
             // An old client sends no key: its version is checked by the client against HELLO_OK, so let it through
             // only when the worker has no key.
             if !(*op == HELLO && (hello_ok(b, &want) || want.is_empty() && Rd(b).bytes().is_ok_and(|m| m == MAGIC))) {
-                let msg = if *op == HELLO && !want.is_empty() { "wrong STRATA_RPC_KEY: give both machines the same key" } else { "not a RustingStrata client" };
+                let msg = if *op == HELLO && !want.is_empty() { "wrong --rpc-key: give both machines the same key" } else { "not a RustingStrata client" };
                 let _ = write_frame(&mut s, ERR, &Body::new().str(msg).0);
                 bail!("{msg}");
             }

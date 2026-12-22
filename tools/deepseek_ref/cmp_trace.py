@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare llama-debug dumps (last full pass) with ds_run STRATA_DS_TRACE lines.
+"""Compare llama-debug dumps (last full pass) with `generate --trace` lines.
 usage: cmp_trace.py llama_dump.txt mine.err
 llama prints 3 values at each end of every row; we compare the first row's first 3 values (token 0)
 and the last row's last 3 values (last token) against our per-token traces."""

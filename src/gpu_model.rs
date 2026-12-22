@@ -8,7 +8,7 @@ use crate::cpu_worker::{CpuWorker, TMAX};
 /// wider limit of a multi-token verify.
 pub const STEP_ROWS: usize = 4;
 pub fn step_rows_max() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| STEP_ROWS.clamp(1, TMAX - 1));
     *N
 }
 /// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
@@ -106,11 +106,6 @@ fn after_pools(gpu: &dyn Backend, m: &Model) -> usize {
     let c = &m.cfg;
     let mut buffers = 0usize;
     let mut bytes = 0usize;
-    if c.is_moe() && gpu.moe_prefetch_supported()
-        && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0") {
-        buffers += 1;
-        bytes += 4 * (c.n_layer + 1) * c.n_expert_used;
-    }
     if HostShare::will_build(m, gpu) {
         buffers += 1;
         bytes += HostShare::device_bytes(m);
@@ -200,10 +195,9 @@ enum Mixer {
 /// per block of 4 positions, one buffer per slot) and the byte offset of this layer's 32 rows in `QsaBufs::ring`.
 struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: Vec<Buf>, ring: u64 }
 
-/// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
-/// and their copy at `save_state`, block scores (rows of `nbs`), cell lists (rows of `sst`: decode rows 0 .. `TMAX`,
-/// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`). The tile sweep writes a mask of
-/// `mw` words per row into the same allocation. Only one layout is live per attention launch.
+/// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer) and
+/// their copy at `save_state`, block scores (rows of `nbs`), cell lists. The tile sweep writes a mask of `mw` words per
+/// row into the same allocation. Only one layout is live per attention launch.
 struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
 fn qsa_output_words(ctx: usize, top_k: usize, chunk: usize) -> usize {
@@ -260,12 +254,11 @@ struct DensePf { table: Buf, n: Vec<usize> }
 
 const DENSE_PF_MAX: usize = 8;
 
-/// `STRATA_DENSE_PREFETCH` in MiB (default 48, 0: off), where the backend has the kernel and the model has experts.
 /// Qwen4-35B-A3B on gfx1201: 48, 64 and 96 MiB all decode 2 % faster; 48 reads the least.
 const DENSE_PF_MIB: usize = 48;
 fn dense_prefetch_mib(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
     if !c.is_moe() || !gpu.dense_prefetch_supported() { return 0 }
-    std::env::var("STRATA_DENSE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(DENSE_PF_MIB)
+    DENSE_PF_MIB
 }
 
 /// What the layer's attention or DeltaNet reads first, in reading order: the hyper-connection read, then the mixer's
@@ -599,8 +592,6 @@ struct DFlashGpu {
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
-    /// Draft length that follows acceptance under `STRATA_DFLASH_GATE` (the #154 controller); unused otherwise.
-    gate: std::cell::Cell<DraftGate>,
 }
 
 /// For an offloaded eight-token DFlash2 block, two consecutive complete misses
@@ -658,7 +649,6 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend:
 }
 
 fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
-    if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
     let c = &m.cfg;
     if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
     let Some(out) = output else { return Ok(None); };
@@ -734,25 +724,18 @@ struct MtpHead {
     use_short: std::cell::Cell<bool>,
 }
 
-fn parse_mtp_adapt_thresh(s: &str) -> Option<(u32, u32)> {
-    let mut it = s.split(',').filter_map(|p| p.trim().parse::<u32>().ok());
-    Some((it.next()?, it.next()?))
-}
-
 fn graded_draft_len(k: usize, hits12: u32, hi: u32, mid: u32) -> usize {
     if hits12 >= hi { k } else if hits12 >= mid { k.min(2) } else { 1 }
 }
 
-/// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
-/// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
-/// Optional `STRATA_MTP_ADAPT_THRESH=hi,mid` (e.g. `7,5`) enables a graded curve on partially-resident MTP runs:
-/// `hits12 >= hi` -> `k`, `hits12 >= mid` -> `k.min(2)`, else `1` (default `(11, 11)` matches prior behavior).
+/// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can spill
+/// experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
 fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
     if k <= 1 { return k; }
     if partially_resident && !is_eagle {
         static THRESH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
         let (hi, mid) = *THRESH.get_or_init(|| {
-            std::env::var("STRATA_MTP_ADAPT_THRESH").ok().and_then(|s| parse_mtp_adapt_thresh(&s)).unwrap_or((11, 11))
+            (11, 11)
         });
         return graded_draft_len(k, hits12, hi, mid);
     }
@@ -764,9 +747,9 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
     if low { 1 } else { k }
 }
 
-/// `STRATA_SPEC_PROF`: mean draft, verify and rollback time of the MTP steps, said every 64 steps.
+/// `--profile`: mean draft, verify and rollback time of the MTP steps, said every 64 steps.
 fn spec_prof(parts: [Duration; 3], accepted: usize) {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_SPEC_PROF").is_some());
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::settings::profile());
     static ACC: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
     if !*ON { return; }
     let mut a = ACC.lock().unwrap();
@@ -780,15 +763,8 @@ fn spec_prof(parts: [Duration; 3], accepted: usize) {
     }
 }
 
-/// The acceptance gate's ceiling (`STRATA_DFLASH_GATE`): `--mtp` drafts, never more than the block can carry
-/// (`block_size - 1`).
-fn dflash_gate_max(k: usize, block_size: usize) -> usize {
-    k.min(block_size.saturating_sub(1))
-}
-
 /// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
 /// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
-/// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
 /// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct DraftGate { len: usize, pause: usize }
@@ -842,7 +818,7 @@ struct PfAuto { min: usize, max: usize }
 
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
-    /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
+    /// `--kv-host` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
@@ -870,7 +846,7 @@ pub struct GpuModel<'a> {
     slots: Buf,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
-    /// One [position, 0] pair for a PLE slice of a prefill chunk (`STRATA_PLE_TILE`).
+    /// One [position, 0] pair for a PLE slice of a prefill chunk.
     ple_step: Buf,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
@@ -916,10 +892,10 @@ pub struct GpuModel<'a> {
     pub cache: Option<ExpertCache>,
     /// Swap experts every this many tokens (0 = fixed placement).
     pub adapt_every: usize,
-    /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
+    /// Experts one `adapt` may swap per pool.
     pub adapt_swaps: usize,
     /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
-    /// turn starts with the last reply's hot set (`ExpertCache::settle`; `STRATA_RESET_COUNTS`; `serve` turns it on).
+    /// turn starts with the last reply's hot set.
     pub keep_decode_set: bool,
     pub hits: usize,
     pub misses: usize,
@@ -928,9 +904,7 @@ pub struct GpuModel<'a> {
     /// `moe_route` calls that wrote the mailbox (a GPU mailbox write) and `routing()` calls that read it back.
     pub mailbox_writes: std::cell::Cell<usize>,
     pub mailbox_reads: std::cell::Cell<usize>,
-    /// Last token's routing ids of each layer, the next token's prefetch prediction (`STRATA_MOE_PREFETCH=1`).
-    pids: Option<Buf>,
-    /// `STRATA_DENSE_PREFETCH`: the dense weights of each layer to read while the combine waits for the CPU worker.
+    /// Last token's routing ids of each layer, the next token's prefetch prediction.
     dense_pf: Option<DensePf>,
     /// The GPU's share of the missed experts, read from pinned host memory (see `HostShare`).
     host_exp: Option<HostShare>,
@@ -957,9 +931,6 @@ pub struct GpuModel<'a> {
     /// An adapter on the old path: routed-expert deltas added on the host (`apply_lora_gpu_down`), no graphs, no
     /// chunked prefill.
     lora_host: bool,
-    /// `lora_host`, or the test knob `STRATA_LORA_HOST` (deltas on the host, all else as on the device path; run it
-    /// with `STRATA_NO_GRAPH`).
-    lora_host_deltas: bool,
     /// MTP drafts (made, accepted).
     pub drafts: (usize, usize),
     /// Split model, all parts but the last: seconds from the start of this part's forward until its GPU is done, and
@@ -1014,7 +985,7 @@ pub struct GpuModel<'a> {
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
     kv_win: Vec<usize>,
     kv_drop: Vec<usize>,
-    /// Whether a slot that cannot grow may open such a window (`STRATA_KV_WINDOW=1`); off, it keeps the error.
+    /// Whether a slot that cannot grow may open such a window; off, it keeps the error.
     kv_window_on: bool,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
     rows: Vec<(usize, usize)>,
@@ -1218,10 +1189,9 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, crate::settings::get().draft_snapshots)
     }
 
-    /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
@@ -1331,8 +1301,7 @@ impl<'a> GpuModel<'a> {
         let kv = c.n_head_kv * c.head_dim;
         // Host-backed layers need fixed caches. Device caches can grow independently per slot.
         let can_grow = ctx > KV_START && !(0..c.n_layer).any(crate::host_attn::on_host);
-        let grow_moe = std::env::var_os("STRATA_KV_GROW_MOE").map(|v| v != "0");
-        let mut grow = can_grow && if ns == 1 { grow_moe == Some(true) } else { !c.is_moe() };
+        let mut grow = can_grow && ns > 1 && !c.is_moe();
         let mut kv0 = if grow { KV_START } else { ctx };
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
@@ -1345,7 +1314,7 @@ impl<'a> GpuModel<'a> {
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // CUDA shares physical KV pages across slots. Other backends grow
             // MoE caches when full caches would reduce concurrency.
-            if can_grow && c.is_moe() && grow_moe != Some(false) && (gpu.name() == "cuda" || room / per(ctx).max(1) < ns) {
+            if can_grow && c.is_moe() && (gpu.name() == "cuda" || room / per(ctx).max(1) < ns) {
                 grow = true;
                 kv0 = KV_START;
             }
@@ -1400,8 +1369,7 @@ impl<'a> GpuModel<'a> {
                 let head = il >= c.n_layer;
                 // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
                 // (the decode path tests the same conditions), and not with the KV window dropping positions.
-                let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
-                    && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
+                let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false);
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
@@ -1598,7 +1566,6 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(has_short),
                     cur_block: std::cell::Cell::new(dc.block_size),
                     low_streak: std::cell::Cell::new(0),
-                    gate: std::cell::Cell::new(DraftGate::default()),
                     cfg: dc,
                 })
             } else { None }
@@ -1878,8 +1845,8 @@ impl<'a> GpuModel<'a> {
                         if want > 0 && !kept {
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
                         } else {
-                            if std::env::var_os("STRATA_EXPERT_MB").is_some() {
-                                crate::say!("--chunk dynamic: STRATA_EXPERT_MB is not used, the arena sizes the expert pools");
+                            if crate::settings::get().expert_mb.is_some() {
+                                crate::say!("--chunk dynamic: --expert-mb is not used, the arena sizes the expert pools");
                             }
                             crate::say!("--chunk dynamic: arena {} MB of VRAM (expert pool {} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
                                 a.len() >> 20, c.slot_bytes_total() >> 20, held >> 20,
@@ -1969,11 +1936,11 @@ impl<'a> GpuModel<'a> {
         } else {
             None
         };
-        // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
+        // --kv-host: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
         let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+            Some(b) => match (gpu.alloc(b), gpu.alloc(b)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
                 _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
             },
@@ -1991,39 +1958,29 @@ impl<'a> GpuModel<'a> {
         let cache = if let Some(c) = arena_cache {
             Some(c)
         } else if c.is_moe() {
-            // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
+            // A set expert budget (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
-                Some(mb) => {
-                    crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
-                    mb << 20
-                }
-                // The buffers that follow the slots have no budget: without their room the slots end at the margin
-                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
+            let budget = match crate::settings::get().expert_mb {
+                Some(mb) => mb << 20,
+                // The buffers that follow the slots have no budget: without their room the slots end at the margin and
+                // the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
                 // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
-                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
-                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
-                // On Windows WDDM, `--vram-margin` triggers strict `VK_EXT_memory_budget` floor checks against
-                // reclaimable `dwm.exe` memory, while omitting it leaves `floor_on = false` so `ExpertCache` can pack
-                // VRAM to 0 MiB free and OOM on the first runtime scratch allocation (or spill weights to PCIe RAM).
-                // Reserve `lazy_scratch + slack` on Windows (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`),
-                // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
+                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes
+                // from the chunk and the widest GEMM input), and the floor refuses it when the slots took free minus
+                // margin to the byte. On Windows WDDM, `--vram-margin` triggers strict `VK_EXT_memory_budget` floor
+                // checks against reclaimable `dwm.exe` memory, while omitting it leaves `floor_on = false` so
+                // `ExpertCache` can pack VRAM to 0 MiB free and OOM on the first runtime scratch allocation (or spill
+                // weights to PCIe RAM).
                 None => {
-                    let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
-                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
+                    let wddm_reserve = cfg!(target_os = "windows");
+                    let slack = if cfg!(target_os = "windows") { 64 << 20 } else { 0 };
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
-        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
+        // --mlock has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
         // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
@@ -2066,14 +2023,6 @@ impl<'a> GpuModel<'a> {
                 host.warm(mats.into_iter());
             }
         }
-        // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
-        // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
-        let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
-        if c.is_moe() && want_prefetch && !gpu.moe_prefetch_supported() {
-            crate::say!("note: STRATA_MOE_PREFETCH ignored on {} (gfx11xx/iGPU L2 cache too small for MoE expert prefetch)", gpu.device());
-        }
-        let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
-        let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let dense_pf = match dense_prefetch_mib(&*gpu, c) {
             0 => None,
             mib => {
@@ -2085,7 +2034,7 @@ impl<'a> GpuModel<'a> {
                     if !flat.is_empty() { gpu.put(&flat, &table, 2 * DENSE_PF_MAX * i)?; }
                     n.push(r.len());
                 }
-                crate::say!("dense weights: next layer's first {mib} MiB are read while the combine waits for the CPU (STRATA_DENSE_PREFETCH)");
+                crate::say!("dense weights: next layer's first {mib} MiB are read while the combine waits for the CPU");
                 Some(DensePf { table, n })
             }
         };
@@ -2109,21 +2058,20 @@ impl<'a> GpuModel<'a> {
         if let Some(ca) = &cache {
             let k = c.n_expert_used;
             let per = (0..ca.layers_len()).map(|il| ca.active_set_bytes(il, k)).max().unwrap_or(0);
-            crate::detail!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
-                mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1),
-                if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
+            crate::detail!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers",
+                mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1));
         }
         let mtp = mtp_head;
-        let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-        let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
+        let adapt_every = 8;
+        let adapt_swaps = 64;
+        let keep_decode_set = false;
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, fixed_cpu_frac: m.w.g.moe.cpu_frac.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)), cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: false, rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, fixed_cpu_frac: m.w.g.moe.cpu_frac.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)), cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
     /// Override the fixed CPU share of missed prefill experts (e.g. from calibration), propagating across split GPUs.
@@ -2152,7 +2100,6 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
-            df.gate.set(DraftGate::default());
             for dl in &df.layers {
                 self.gpu.memset(&dl.kc[self.cur])?;
                 self.gpu.memset(&dl.vc[self.cur])?;
@@ -2206,7 +2153,7 @@ impl<'a> GpuModel<'a> {
     fn verify_gemm(&self, nt: usize) -> bool {
         // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
         if self.serial_decode_only() { return false; }
-        let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let min = 0;
         min > 0 && nt >= min && self.rows.is_empty()
     }
 
@@ -2221,7 +2168,6 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
-            df.gate.set(DraftGate::default());
         }
     }
 
@@ -2526,9 +2472,7 @@ impl<'a> GpuModel<'a> {
     /// `kv_need` for the current slot's positions up to `upto` (a forward's, or a whole prompt's), falling back to a
     /// sliding window when the card has no VRAM for the growth: the slot grows as far as it can (`KV_LADDER` smaller
     /// sizes), keeps its rows, and its attention from then on sees the last `cap - kv_slack()` positions; `kv_room`
-    /// drops the rows before that as the sequence passes them. The window stays until `reset`. Only a one-part model
-    /// windows, only with `STRATA_KV_WINDOW=1`, and only when the failed growth left every layer as it was; any other
-    /// failure stays an error.
+    /// drops the rows before that as the sequence passes them. The window stays until `reset`.
     fn kv_reserve(&mut self, upto: usize) -> anyhow::Result<()> {
         let s = self.cur;
         if self.windowed(s) { return Ok(()) }
@@ -2820,7 +2764,7 @@ impl<'a> GpuModel<'a> {
     /// `POST /v1/vram`: resize each part's expert cache so that `reserve` bytes of its device stay free, counting
     /// every program's use (`None`: the `--vram-margin` the part loaded with), between one slot a pool and the size
     /// it loaded with. An expert that loses its slot runs on the CPU, so answers go on, slower; growing back takes the
-    /// hottest experts by the routing counts. A mapped part (`STRATA_MAP_EXPERTS`) has no slots to resize: it reports
+    /// hottest experts by the routing counts. A mapped part (`--map-experts`) has no slots to resize: it reports
     /// its experts and leaves the device alone. After an error here the model should be loaded again.
     pub fn vram_reserve(&mut self, reserve: Option<usize>) -> anyhow::Result<serde_json::Value> {
         let (mut slots, mut full_slots, mut bytes, mut full_bytes, mut free_min) = (0, 0, 0, 0, usize::MAX);
@@ -2854,7 +2798,7 @@ impl<'a> GpuModel<'a> {
         }
         anyhow::ensure!(!devices.is_empty(), "this model has no expert cache to resize");
         if mapped {
-            crate::say!("vram: the experts are read in place (STRATA_MAP_EXPERTS), so there are no slots to resize; only the still-free device memory is reported");
+            crate::say!("vram: the experts are read in place (--map-experts), so there are no slots to resize; only the still-free device memory is reported");
         }
         Ok(serde_json::json!({"status": "ok", "reserve_mib": reserve.map(|r| r >> 20), "mapped": mapped, "expert_slots": slots,
             "expert_slots_full": full_slots, "expert_cache_mib": bytes >> 20, "expert_cache_full_mib": full_bytes >> 20,
@@ -2892,7 +2836,6 @@ impl<'a> GpuModel<'a> {
         let c = &m.cfg;
         c.is_moe() && c.mhc_streams == 0 && ns == 1 && (m.loras.is_empty() || c.hadamard.is_none())
             && !crate::expert_cache::map_wanted(m)
-            && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
     }
 
     fn pf_set(&mut self, chunk: usize) -> anyhow::Result<bool> {
@@ -3174,7 +3117,7 @@ impl<'a> GpuModel<'a> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
-        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
+        let prof = crate::settings::profile();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(&[token])?;
@@ -3226,7 +3169,7 @@ impl<'a> GpuModel<'a> {
     fn verify_spec_sampled(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
         let (m, nvoc) = (toks.len() - 1, self.m.cfg.n_vocab);
         const K_GPU: usize = 32;
-        if smp.can_use_topk(K_GPU) && std::env::var_os("STRATA_NO_GPU_TOPK").is_none() {
+        if smp.can_use_topk(K_GPU) {
             self.verify_run(toks)?;
             let t = self.tail();
             let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
@@ -3285,7 +3228,7 @@ impl<'a> GpuModel<'a> {
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
-        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
+        let prof = crate::settings::profile();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(tokens)?;
@@ -4227,8 +4170,7 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// The PLE block (see `Model::ple`) on the stacks at `x`, PLE input in `a.emb`.
-    /// `tile`: rows a PLE slice (`STRATA_PLE_TILE`, 0: the whole chunk, the untiled layout).
+    /// The PLE block (see `Model::ple`) on the stacks at `x`, PLE input in `a.emb`. `tile`: rows a PLE slice.
     fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt, tile: usize) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let g = self.gpu.as_ref();
@@ -4303,44 +4245,27 @@ impl<'a> GpuModel<'a> {
         let g = &self.gpu;
         let (ne, nkv, hd, eps) = (dc.n_embd, dc.n_head_kv, dc.head_dim, dc.eps);
         let kv = nkv * hd;
-        let use_gemm = std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && nt >= 8 && df.layers[0].k.cols % 64 == 0;
         let hq = self.bufs["hq"].addr();
-        if !use_gemm {
-            g.quant_xq(df.th.addr(), ne, ne, nt, hq)?;
-        }
+        g.quant_xq(df.th.addr(), ne, ne, nt, hq)?;
         let off = |li: usize| (4 * li * nt * kv) as u64;
-        if use_gemm {
+        g.batch(&mut || {
             for (li, dl) in df.layers.iter().enumerate() {
-                let first_act = if li == 0 { 0 } else { crate::backend::SAME_X };
                 let o = off(li);
-                g.gemm_dense(&dl.k, nt, df.th.addr(), ne, df.k_ctx.addr() + o, kv, first_act)?;
-                g.gemm_dense(&dl.v, nt, df.th.addr(), ne, df.v_ctx.addr() + o, kv, crate::backend::SAME_X)?;
+                g.gemvq2(&dl.k, &dl.v, df.th.addr(), ne, hq, df.k_ctx.addr() + o, df.v_ctx.addr() + o, nt)?;
+            }
+            Ok(())
+        })?;
+        g.batch(&mut || {
+            for (li, dl) in df.layers.iter().enumerate() {
+                let o = off(li);
                 g.rms_norm_rope_kv(
                     df.k_ctx.addr() + o, hd, dl.kn.ptr, df.k.addr() + o,
                     hd, nt * nkv, eps, nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
                     df.v_ctx.addr() + o, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
                 )?;
             }
-        } else {
-            g.batch(&mut || {
-                for (li, dl) in df.layers.iter().enumerate() {
-                    let o = off(li);
-                    g.gemvq2(&dl.k, &dl.v, df.th.addr(), ne, hq, df.k_ctx.addr() + o, df.v_ctx.addr() + o, nt)?;
-                }
-                Ok(())
-            })?;
-            g.batch(&mut || {
-                for (li, dl) in df.layers.iter().enumerate() {
-                    let o = off(li);
-                    g.rms_norm_rope_kv(
-                        df.k_ctx.addr() + o, hd, dl.kn.ptr, df.k.addr() + o,
-                        hd, nt * nkv, eps, nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
-                        df.v_ctx.addr() + o, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
-                    )?;
-                }
-                Ok(())
-            })?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -4350,9 +4275,7 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let g = &self.gpu;
         let (ne, nh, nkv, hd, eps) = (dc.n_embd, dc.n_head, dc.n_head_kv, dc.head_dim, dc.eps);
-        let kv = nkv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        let use_gemm = std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && b_len >= 8 && df.layers[0].q.cols % 64 == 0;
         let hq = self.bufs["hq"].addr();
         let swa_step = df.step_swa.addr();
         let full_step = df.step_full.addr();
@@ -4377,24 +4300,12 @@ impl<'a> GpuModel<'a> {
         };
 
         for dl in &df.layers {
-            if use_gemm {
-                g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, 0, res)?;
-                res = 0;
-                let q_in = conv_prepare(dl.attn_conv.as_ref(), df.h.addr(), true, false)?;
-                g.gemm_dense(&dl.q, b_len, q_in, ne, df.q.addr(), nh * hd, 0)?;
-                g.batch(&mut || {
-                    g.gemm_dense(&dl.k, b_len, q_in, ne, df.k_ctx.addr(), kv, crate::backend::SAME_X)?;
-                    g.gemm_dense(&dl.v, b_len, q_in, ne, df.v_ctx.addr(), kv, crate::backend::SAME_X)
-                })?;
-            } else {
-                g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, res)?;
-                res = 0;
-                let q_in = conv_prepare(dl.attn_conv.as_ref(), df.h.addr(), false, true)?;
-                g.batch(&mut || {
-                    g.gemvq(&dl.q, q_in, ne, hq, df.q.addr(), nh * hd, b_len)?;
-                    g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)
-                })?;
-            }
+            g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, res)?;
+            let q_in = conv_prepare(dl.attn_conv.as_ref(), df.h.addr(), false, true)?;
+            g.batch(&mut || {
+                g.gemvq(&dl.q, q_in, ne, hq, df.q.addr(), nh * hd, b_len)?;
+                g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)
+            })?;
 
             g.rms_norm_rope_qk(
                 df.q.addr(), hd, dl.qn.ptr, df.q.addr(), b_len * nh, nh,
@@ -4416,45 +4327,21 @@ impl<'a> GpuModel<'a> {
                 scale, attn_gq, b_len, 0, 0, 0, 0, win,
             )?;
 
-            if use_gemm && dl.o.cols % 64 == 0 {
-                let post_res = if dl.attn_conv.is_some() {
-                    g.gemm_dense(&dl.o, b_len, df.att.addr(), nh * hd, self.bufs["mix"].addr(), ne, 0)?;
-                    conv_finish(dl.attn_conv.as_ref(), self.bufs["mix"].addr())?
-                } else {
-                    g.gemm_dense(&dl.o, b_len, df.att.addr(), nh * hd, df.x.addr(), ne, 2)?;
-                    0
-                };
-                g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, 0, post_res)?;
-                let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), true, false)?;
-                g.gemm_dense(&dl.gate, b_len, m_in, ne, df.ge.addr(), dc.n_ff, 0)?;
-                g.gemm_dense(&dl.up, b_len, m_in, ne, df.ge.addr(), dc.n_ff, 1 | crate::backend::SAME_X)?;
-                if dl.down.cols % 64 == 0 && dl.mlp_conv.is_none() {
-                    g.gemm_dense(&dl.down, b_len, df.ge.addr(), dc.n_ff, df.x.addr(), ne, 2)?;
-                } else if dl.down.cols % 64 == 0 {
-                    g.gemm_dense(&dl.down, b_len, df.ge.addr(), dc.n_ff, self.bufs["ye"].addr(), ne, 0)?;
-                    res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
-                } else {
-                    g.quant_xq(df.ge.addr(), dc.n_ff, dc.n_ff, b_len, self.bufs["ffq"].addr())?;
-                    g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, self.bufs["ffq"].addr(), self.bufs["ye"].addr(), ne, b_len)?;
-                    res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
-                }
+            let attq = self.bufs["attq"].addr();
+            g.quant_xq(df.att.addr(), nh * hd, nh * hd, b_len, attq)?;
+            g.gemvq(&dl.o, df.att.addr(), nh * hd, attq, self.bufs["mix"].addr(), ne, b_len)?;
+            let post_res = conv_finish(dl.attn_conv.as_ref(), self.bufs["mix"].addr())?;
+            g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
+            let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
+            g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
+            let dq = if dl.down.ty.float_x() {
+                g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
+                0
             } else {
-                let attq = self.bufs["attq"].addr();
-                g.quant_xq(df.att.addr(), nh * hd, nh * hd, b_len, attq)?;
-                g.gemvq(&dl.o, df.att.addr(), nh * hd, attq, self.bufs["mix"].addr(), ne, b_len)?;
-                let post_res = conv_finish(dl.attn_conv.as_ref(), self.bufs["mix"].addr())?;
-                g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
-                let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
-                g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
-                let dq = if dl.down.ty.float_x() {
-                    g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
-                    0
-                } else {
-                    g.swiglu_q(df.ge.addr(), df.ue.addr(), dc.n_ff, b_len, self.bufs["ffq"].addr())?
-                };
-                g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, dq, self.bufs["ye"].addr(), ne, b_len)?;
-                res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
-            }
+                g.swiglu_q(df.ge.addr(), df.ue.addr(), dc.n_ff, b_len, self.bufs["ffq"].addr())?
+            };
+            g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, dq, self.bufs["ye"].addr(), ne, b_len)?;
+            res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
         }
 
         let n_draft = b_len - 1;
@@ -4467,15 +4354,8 @@ impl<'a> GpuModel<'a> {
         let res_draft = if res != 0 { res + row_off } else { 0 };
         let out_w = self.output.as_ref().unwrap();
         let use_short = greedy && df.use_short.get() && df.short.is_some();
-        let out_gemm = !use_short
-            && std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0")
-            && n_draft >= 8
-            && out_w.cols % 64 == 0;
-        g.rms_norm_q(x_draft, ne, df.norm.ptr, df.h.addr(), ne, ne, n_draft, eps, if out_gemm { 0 } else { hq }, res_draft)?;
+        g.rms_norm_q(x_draft, ne, df.norm.ptr, df.h.addr(), ne, ne, n_draft, eps, hq, res_draft)?;
         if let Some(sel) = &df.selector {
-            if out_gemm {
-                g.quant_xq(df.h.addr(), ne, ne, n_draft, hq)?;
-            }
             g.gemvq(&sel.hidden_proj, df.h.addr(), ne, hq, sel.h_proj.addr(), sel.rank, n_draft)?;
         }
         if use_short {
@@ -4483,11 +4363,6 @@ impl<'a> GpuModel<'a> {
             g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), n_draft)?;
             if df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), n_draft, self.amax.addr())?;
-            }
-        } else if out_gemm {
-            g.gemm_dense(out_w, n_draft, df.h.addr(), ne, self.logits.addr(), c.n_vocab, 0)?;
-            if greedy && df.selector.is_none() && df.markov.is_none() {
-                g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         } else {
             g.gemvq(out_w, df.h.addr(), ne, hq, self.logits.addr(), c.n_vocab, n_draft)?;
@@ -4503,32 +4378,8 @@ impl<'a> GpuModel<'a> {
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
-        let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
-        // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
-        // `--mtp` depth (and the block ladder) with a length that ramps on acceptance within the
-        // `--mtp` / block-size cap, and pauses drafting after a wholly rejected draft.
-        let gate_on = ov.is_none()
-            && std::env::var_os("STRATA_DFLASH_GATE").is_some_and(|v| v != "0");
-        // Warn once if gate is enabled but --mtp is 0 (gate would never draft)
-        if gate_on && self.k == 0 {
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::say!("warning: STRATA_DFLASH_GATE=1 requires --mtp > 0; gate will not draft without it");
-            }
-        }
         let max_k = self.tail().dflash.as_ref().map_or(0, |df| {
-            if gate_on {
-                let mut g = df.gate.get();
-                let d = g.take(dflash_gate_max(self.k, df.cfg.block_size));
-                df.gate.set(g);
-                d
-            } else {
-                let blk = match ov {
-                    Some(v) => v,
-                    None => df.cur_block.get().min(self.k + 1),
-                };
-                blk.clamp(2, df.cfg.block_size) - 1
-            }
+            df.cur_block.get().min(self.k + 1).clamp(2, df.cfg.block_size) - 1
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
@@ -4582,13 +4433,10 @@ impl<'a> GpuModel<'a> {
             } else {
                 tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
             }
-            // Optional looped multi-step DFlash refinement (`STRATA_DFLASH_STEPS=2..4`): re-anchors the prefix of
+            // Optional looped multi-step DFlash refinement: re-anchors the prefix of
             // the diffusion block with Pass-1 predicted embeddings and re-runs the shared 6-layer block drafter.
             // Skipped for DSpark (markov head present) due to different row layout.
-            let refine_steps = std::env::var("STRATA_DFLASH_STEPS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
+            let refine_steps = 1
                 .clamp(1, 4);
             if greedy && refine_steps > 1 && k_eff >= 4 && df.markov.is_none() {
                 let ne_df = t_emb.len();
@@ -4630,10 +4478,10 @@ impl<'a> GpuModel<'a> {
             static CPU_TOPK_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             static TOPK_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let cpu_topk_force = *CPU_TOPK_FORCE.get_or_init(|| {
-                std::env::var_os("STRATA_DFLASH_CPU_TOPK").is_some_and(|v| !v.is_empty() && v != "0")
+                false
             });
             let topk_check = *TOPK_CHECK.get_or_init(|| {
-                std::env::var_os("STRATA_DFLASH_TOPK_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+                false
             });
             let gpu_topk = if !cpu_topk_force {
                 tail.gpu.topk_rows(tail.logits.addr(), row_len, k_eff, k_top)?
@@ -4664,11 +4512,10 @@ impl<'a> GpuModel<'a> {
             let mk = tail.dflash.as_ref().and_then(|d| d.markov.as_ref());
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
             if let Some(mk) = mk {
-                // Confidence-head gating (llama.cpp's --spec-draft-p-min, greedy only): gate each proposed
-                // position on sigmoid(conf_proj·[h(i); markov_w1[prev(i)]] + b) and truncate the block below
-                // the threshold. h = the draft's normalized hidden rows the logits came from (read back once
-                // per step); STRATA_DFLASH_PMIN=0 (default) keeps the gate off.
-                let p_min = std::env::var("STRATA_DFLASH_PMIN").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                // Confidence-head gating (llama.cpp's --spec-draft-p-min, greedy only): gate each proposed position on
+                // sigmoid(conf_proj·[h(i); markov_w1[prev(i)]] + b) and truncate the block below the threshold. h =
+                // the draft's normalized hidden rows the logits came from (read back once per step).
+                let p_min = 0.0;
                 let conf_h = if p_min > 0.0 && mk.conf.is_some() {
                     let df = tail.dflash.as_ref().unwrap();
                     Some(tail.gpu.get::<f32>(&df.h, 0, k_eff * t_emb.len())?)
@@ -4741,16 +4588,7 @@ impl<'a> GpuModel<'a> {
         self.drafts.0 += k_prop;
         self.drafts.1 += n;
         if n < k_prop { self.rollback(start, n + 1)?; }
-        if gate_on
-            && let Some(df) = &self.tail().dflash
-        {
-            let cap = dflash_gate_max(self.k, df.cfg.block_size);
-            let mut g = df.gate.get();
-            g.feedback(k_prop, n, cap);
-            df.gate.set(g);
-        }
-        if !gate_on && ov.is_none()
-            && let Some(df) = &self.tail().dflash
+        if let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
             if df.cfg.block_size == 8 && df.selector.is_some() && self.k > 1 && self.has_offloaded_experts() {
@@ -4943,7 +4781,6 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
-        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
@@ -4953,7 +4790,7 @@ impl<'a> GpuModel<'a> {
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
         // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || adaptive && h.adapt_skip > 0 {
+        if k == 0 || h.adapt_skip > 0 {
             if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
@@ -4966,11 +4803,7 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
-        let k_eff = if adaptive {
-            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
-        } else {
-            k
-        };
+        let k_eff = adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle);
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         let t_draft = Instant::now();
@@ -4996,8 +4829,7 @@ impl<'a> GpuModel<'a> {
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
         h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
-        if adaptive && n == 0
-            && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
+        if n == 0 && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
         {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
@@ -5300,7 +5132,7 @@ impl<'a> GpuModel<'a> {
                 g.rope_neox(eg.k.addr(), hd, nt * nkv, nkv, ec.n_rot, h.step_buf.addr(), ec.rope_base)
             })?;
             g.kv_store(eg.k.addr(), eg.v.addr(), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, h.step_buf.addr(), hd)?;
-            // The head's cache is VRAM even under `STRATA_KV_HOST` (see its allocation): decode on the GPU.
+            // The head's cache is VRAM even under `--kv-host` (see its allocation): decode on the GPU.
             g.attn_decode_q(eg.q.addr(), kc[self.cur].addr(), vc[self.cur].addr(), 0, eg.att.addr(),
                 eg.attp.addr(), h.step_buf.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
             self.mv(o, eg.att.addr(), nh * hd, self.bufs["mix"].addr(), ne, nt)?;
@@ -5758,8 +5590,7 @@ impl<'a> GpuModel<'a> {
                         "the fast path needs every expert of layer {il} in VRAM");
                     let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
-                    // The previous token's routing of this layer, for the next token's prefetch (R3a).
-                    let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
+                    let pid = 0;
                     // Resuming: what the skipped part left (the swiglu_q of Vulkan, the only backend that resumes).
                     if resume { dq = if md.ty.float_x() { 0 } else { p("ffq") }; }
                     // Gyro files: the routed experts read the rotated h ("hr") and the rotated SwiGLU output, both as
@@ -5775,7 +5606,6 @@ impl<'a> GpuModel<'a> {
                         .and_then(|h| h.layers.get(il).copied().flatten().map(|l| (h.hid.addr(), h.hmin, l)));
                     let (hid, hmin) = hs.map_or((0, 0), |(a, n, _)| (a, n));
                     // Prefetch the next layer's predicted experts while this layer runs (knob off by default).
-                    if !resume { self.prefetch_next(il, &**g, cache, k)?; }
                     // The shared expert's GEMVs and swiglu share batches with the routed ones.
                     let sh_gemm = vg && ne % 64 == 0 && shared.as_ref().is_some_and(|s| s.gate.cols % 64 == 0 && s.down.cols % 64 == 0);
                     if !resume {
@@ -5900,11 +5730,11 @@ impl<'a> GpuModel<'a> {
                         }
                     }
                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
-                    for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {
+                    for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host) {
                         let tmp = self.lora_tmp.as_ref().unwrap().addr();
                         g.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_ff_exp, ne, d.nexp, p("ge"), dq, kt, ids, slots, p("wts"), d.mult, tmp, k, fx)?;
                     }
-                    if self.lora_host_deltas {
+                    if self.lora_host {
                         let use_ge = md.ty.float_x();
                         self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, l.hc.is_some(), use_ge)?;
                     }
@@ -5931,8 +5761,8 @@ impl<'a> GpuModel<'a> {
         self.keep_decode_set = on;
         // Fewer, larger swaps than a benchmark run: the reply's hot set is learned in a few steps, while 64 swaps
         // every 8 tokens spend more on uploads and page-cache churn than the extra hits return.
-        if std::env::var_os("STRATA_ADAPT_EVERY").is_none() { self.adapt_every = 16; }
-        if std::env::var_os("STRATA_ADAPT_SWAPS").is_none() { self.adapt_swaps = 16; }
+        self.adapt_every = 16;
+        self.adapt_swaps = 16;
         if let Some(n) = self.next.as_mut() { n.set_decode_only(on); }
     }
 
@@ -5947,18 +5777,9 @@ impl<'a> GpuModel<'a> {
         self.cache.as_ref().map_or(0, |c| c.token_bytes(self.m.cfg.n_expert_used))
     }
 
-    /// Hint the next MoE layer's predicted experts into L2 (their routing of the previous token: `pids`) while this
-    /// layer runs. R3a, `STRATA_MOE_PREFETCH=1` only (`pids` is None otherwise), a hint with no correctness role.
-    fn prefetch_next(&self, il: usize, g: &dyn Backend, cache: &ExpertCache, k: usize) -> anyhow::Result<()> {
-        let Some(pids) = &self.pids else { return Ok(()) };
-        let last = self.first + self.layers.len();
-        let Some(nil) = (il + 1..last).find(|&j| cache.layer(j).is_some()) else { return Ok(()) };
-        let Some((table, base, stride, bytes)) = cache.prefetch_geom(nil) else { return Ok(()) };
-        g.moe_prefetch(pids.addr() + (4 * k * nil) as u64, k, table, base, stride, bytes)
-    }
 
-    /// Read the next layer's dense weights into cache while the combine of layer `il` may wait for the CPU worker
-    /// (`STRATA_DENSE_PREFETCH`; `dense_pf` is None otherwise). A hint with no correctness role.
+    /// Read the next layer's dense weights into cache while the combine of layer `il` may wait for the CPU worker. A
+    /// hint with no correctness role.
     fn dense_prefetch_next(&self, il: usize, g: &dyn Backend, mb: u64, slots: u64, kt: usize, step: u64) -> anyhow::Result<()> {
         let Some(d) = &self.dense_pf else { return Ok(()) };
         let nx = il + 1 - self.first;
@@ -6097,7 +5918,7 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
+        adaptive_draft_len, adaptive_pause_after_miss, graded_draft_len, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
     use crate::backend::GpuTensor;
@@ -6105,7 +5926,7 @@ mod tests {
     use crate::model::Model;
     use crate::quant::GgmlType;
 
-    /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
+    /// PLE tiled in slices gives the bits of the untiled block on the same input, and the conv
     /// ring state carries across the slice boundary.
     #[test]
     fn ple_tiled_matches_untiled_bits() {
@@ -6438,10 +6259,7 @@ mod tests {
         // Partial MoE, EAGLE3 keeps its own threshold.
         assert!(adaptive_pause_after_miss(3, 1, true, true));
         assert!(!adaptive_pause_after_miss(4, 1, true, true));
-        // Graded partial-MoE MTP thresholds: default (11, 11) matches prior cliff; (7, 5) steps k -> 2 -> 1.
-        assert_eq!(parse_mtp_adapt_thresh("7,5"), Some((7, 5)));
-        assert_eq!(parse_mtp_adapt_thresh("10, 8"), Some((10, 8)));
-        assert_eq!(parse_mtp_adapt_thresh("bad"), None);
+        // The number of drafts steps down k -> 2 -> 1 as acceptance falls.
         assert_eq!(graded_draft_len(3, 11, 11, 11), 3);
         assert_eq!(graded_draft_len(3, 10, 11, 11), 1);
         assert_eq!(graded_draft_len(3, 7, 7, 5), 3);
@@ -6451,13 +6269,9 @@ mod tests {
     }
 
     #[test]
-    fn dflash_gate_ramps_down_to_a_pause_and_back() {
-        // The cap: --mtp drafts, never more than the 7-token DSpark block can carry (block_size - 1).
-        assert_eq!(dflash_gate_max(6, 7), 6);
-        assert_eq!(dflash_gate_max(4, 7), 4);
-        assert_eq!(dflash_gate_max(15, 7), 6);
+    fn draft_gate_ramps_down_to_a_pause_and_back() {
         let mut g = DraftGate::default();
-        assert_eq!(g.take(dflash_gate_max(6, 7)), 6); // cold start drafts the full cap
+        assert_eq!(g.take(6), 6); // cold start drafts the full cap
         g.feedback(6, 6, 6); // taken whole: holds the cap
         assert_eq!(g.take(6), 6);
         g.feedback(6, 0, 6); // nothing taken: one shorter
@@ -6527,9 +6341,9 @@ mod tests {
         }
     }
 
-    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP or CUDA device), one slot of 2048 positions whose
-    /// attention K/V starts at `KV_START` and grows (`STRATA_KV_GROW_MOE`, so an MoE grows too). Expert placement and
-    /// the prefill's CPU share are fixed, so two runs of one prompt compute the same bits.
+    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP or CUDA device), one slot of 2048 positions
+    /// whose attention K/V starts at `KV_START` and grows. Expert placement and the prefill's CPU share are fixed, so
+    /// two runs of one prompt compute the same bits.
     fn with_growing_slot(name: &str, f: impl FnOnce(&mut GpuModel<'_>)) { with_growing_slot_ctx(name, 2048, f) }
 
     /// `with_growing_slot` with a context of `ctx` positions.
@@ -6540,19 +6354,14 @@ mod tests {
         let Ok(g) = crate::gguf::Gguf::open(p.as_ref()) else { return eprintln!("{name}: {} is not a readable GGUF, skipping", std::path::Path::new(&p).display()) };
         let Some(gpu) = test_device(name) else { return };
         let m = crate::model::Model::load(&g).unwrap();
-        // SAFETY: LOCK serializes the tests that set these; no other library test reads them.
-        unsafe {
-            std::env::set_var("STRATA_KV_GROW_MOE", "1");
-            std::env::set_var("STRATA_FIXED_EXPERTS", "1");
-            std::env::set_var("STRATA_CPU_FRAC", "0.5");
-        }
+        crate::settings::update(|s| { s.fixed_experts = true; s.cpu_frac = Some(0.5); });
         let gm = GpuModel::load(&m, gpu, ctx, 256, 3000 << 20, 0);
-        unsafe { std::env::remove_var("STRATA_KV_GROW_MOE"); std::env::remove_var("STRATA_FIXED_EXPERTS") }
+        crate::settings::update(|s| s.fixed_experts = false);
         let mut gm = gm.unwrap();
         gm.adapt_every = 0;
         assert_eq!((gm.kv_cap.as_slice(), gm.kv0), (&[super::KV_START][..], super::KV_START), "{name}: the slot's K/V does not grow");
         f(&mut gm);
-        unsafe { std::env::remove_var("STRATA_CPU_FRAC") }
+        crate::settings::update(|s| s.cpu_frac = None);
     }
 
     /// The current slot's attention K and V caches, read back.
@@ -6705,14 +6514,13 @@ mod tests {
             let (p, n, fail) = (prompt(7020, 3), 40, 5632);
             let deltas = gm.layers.iter().filter(|l| matches!(l.mixer, super::Mixer::Delta { .. })).count();
             super::KV_FAIL_ABOVE.store(fail, Relaxed);
-            // Without STRATA_KV_WINDOW the out-of-VRAM error stays.
             gm.kv_window_on = false;
             let off = gm.prefill(&p);
             gm.reset().unwrap();
             gm.kv_window_on = true;
             let first = gm.prefill(&p);
             super::KV_FAIL_ABOVE.store(usize::MAX, Relaxed);
-            let off = off.err().expect("the slot opened a window without STRATA_KV_WINDOW");
+            let off = off.err().expect("the slot opened a window without being allowed to");
             assert!(off.chain().any(|c| c.to_string().contains("no VRAM to grow")), "{off:#}");
             let first = first.unwrap();
             let (cap, w, drop) = (gm.kv_cap[0], gm.kv_win[0], gm.kv_drop[0]);
@@ -6754,7 +6562,7 @@ mod tests {
     }
 }
 
-/// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
+/// `--kv-host N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
 /// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {

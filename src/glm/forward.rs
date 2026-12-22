@@ -2,9 +2,11 @@
 //! Not implemented: the k-pool indexer top-k (it selects everything while the context is <= idx_top_k tokens, so
 //! longer contexts are rejected) and the NextN/MTP block.
 use super::{GlmConfig, LayerKind};
-use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
+use crate::deepseek::mat::{Mat, matvec_many, vec_f32};
 use crate::deepseek::ops::*;
+use crate::engine::moe::{Act, Balance, Block, route_sigmoid};
 use crate::gguf::Gguf;
+use crate::ops::{l2_norm, sigmoid, silu};
 use anyhow::Result;
 use rayon::prelude::*;
 
@@ -56,18 +58,13 @@ enum Mixer<'a> {
     Dsa(Dsa<'a>),
 }
 
-enum Ffn<'a> {
-    Dense { gate: Mat<'a>, up: Mat<'a>, down: Mat<'a> },
-    Moe { gate_inp: Mat<'a>, bias: Vec<f32>, g: Mat<'a>, u: Mat<'a>, d: Mat<'a>, gsh: Mat<'a>, ush: Mat<'a>, dsh: Mat<'a> },
-}
-
 struct Layer<'a> {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     hc_attn: Hcw<'a>,
     hc_ffn: Hcw<'a>,
     mixer: Mixer<'a>,
-    ffn: Ffn<'a>,
+    ffn: Block<'a>,
 }
 
 /// Recurrent / cached state of one layer.
@@ -94,29 +91,17 @@ pub struct GlmModel<'a> {
     state: Vec<State>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    balance: Balance,
     /// Experts routed in the previous token, per layer, to read the next layer's likely pages while this one computes.
     last_routes: std::cell::RefCell<Vec<Vec<usize>>>,
     /// Routed-expert counts [layer * n_expert + expert], from the prompt, used to preload the decode hot set.
     route_counts: std::cell::RefCell<Vec<u32>>,
 }
 
-/// Context limit: `--ctx`, else `STRATA_GLM_CTX`, else the trained context. Beyond `idx_top_k` the k-pool indexer
-/// selects rows; that path is checked against llama.cpp up to ~3.6k tokens. The KV cache grows with the sequence, so RAM is the real bound.
+/// Context limit. Beyond `idx_top_k` the k-pool indexer selects rows; that path is checked against llama.cpp up to
+/// ~3.6k tokens. The KV cache grows with the sequence, so RAM is the real bound.
 pub fn max_ctx(cfg: &GlmConfig) -> usize {
-    crate::ctx_limit(std::env::var("STRATA_GLM_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(cfg.n_ctx_train))
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-/// x / max(||x||, eps), in place (ggml l2_norm).
-fn l2_norm(x: &mut [f32], eps: f32) {
-    let s = 1.0 / x.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
-    x.iter_mut().for_each(|v| *v *= s);
+    crate::ctx_limit(cfg.n_ctx_train)
 }
 
 impl<'a> GlmModel<'a> {
@@ -142,22 +127,14 @@ impl<'a> GlmModel<'a> {
                     ix_kn_w: v("indexer.k_norm.weight")?, ix_kn_b: v("indexer.k_norm.bias")?, ix_ape: v("indexer_compressor_ape.weight")?,
                 }),
             };
-            let ffn = if il < cfg.n_dense {
-                Ffn::Dense { gate: m("ffn_gate.weight")?, up: m("ffn_up.weight")?, down: m("ffn_down.weight")? }
-            } else {
-                Ffn::Moe {
-                    gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
-                    g: m("ffn_gate_exps.weight")?, u: m("ffn_up_exps.weight")?, d: m("ffn_down_exps.weight")?,
-                    gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
-                }
-            };
+            let ffn = Block::load(g, il, il < cfg.n_dense, cfg.n_expert)?;
             layers.push(Layer { attn_norm: v("attn_norm.weight")?, ffn_norm: v("ffn_norm.weight")?, hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, mixer, ffn });
         }
         let n = cfg.n_layer;
         Ok(GlmModel {
             tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            layers, state: (0..n).map(|_| State::default()).collect(), toks: vec![], trace: std::env::var("STRATA_GLM_TRACE").is_ok(),
-            last_routes: std::cell::RefCell::new(vec![vec![]; n]), route_counts: std::cell::RefCell::new(vec![0; n * cfg.n_expert]), cfg,
+            layers, state: (0..n).map(|_| State::default()).collect(), toks: vec![], trace: crate::settings::get().trace,
+            balance: Balance::new(n), last_routes: std::cell::RefCell::new(vec![vec![]; n]), route_counts: std::cell::RefCell::new(vec![0; n * cfg.n_expert]), cfg,
         })
     }
 
@@ -172,15 +149,14 @@ impl<'a> GlmModel<'a> {
     /// Put the prompt's hottest experts in VRAM before decoding. The prompt's routing predicts the reply's; filling
     /// the cache coldest-first leaves the hottest experts resident when decoding starts.
     fn preload_hot(&self) {
-        if std::env::var("STRATA_GLM_PRELOAD").ok().as_deref() == Some("0") { return; }
-        let Some(Ffn::Moe { g, u, d, .. }) = self.layers.iter().find_map(|l| match &l.ffn { Ffn::Moe { .. } => Some(&l.ffn), _ => None }) else { return };
+        let Some(m) = self.layers.iter().find_map(|l| l.ffn.moe()) else { return };
         let n = self.cfg.n_expert;
-        let slot = (g.data.len() + u.data.len() + d.data.len()) / n;
+        let slot = m.experts.bytes();
         let resident = crate::deepseek::mat::dev_info().map_or(0, |i| i.1) / 3;
         let cap = (crate::deepseek::mat::budget_left() / slot.max(1)).max(resident).min(4096);
         if cap == 0 { return; }
-        let host_cap: usize = std::env::var("STRATA_GLM_PRELOAD_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
-        if std::env::var_os("STRATA_GLM_PROF").is_some() { eprintln!("PRELOAD cap {cap} host {host_cap}"); }
+        let host_cap: usize = 1500;
+        if crate::settings::profile() { eprintln!("PRELOAD cap {cap} host {host_cap}"); }
         let counts = self.route_counts.borrow();
         let mut hot: Vec<(u32, usize)> = counts.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, c)| (*c, i)).collect();
         hot.sort_unstable();
@@ -189,36 +165,12 @@ impl<'a> GlmModel<'a> {
         for (idx, (_, i)) in hot.into_iter().enumerate() {
             if idx < host_from { continue; }
             let (il, e) = (i / n, i % n);
-            let Some(Ffn::Moe { g, u, d, .. }) = self.layers.get(il).map(|l| &l.ffn) else { continue };
-            if idx >= vram_from {
-                let _ = (g.expert(e, n), u.expert(e, n), d.expert(e, n));
-            } else {
-                for m in [g, u, d] { m.prefetch_expert(e, n); }
-            }
+            let Some(m) = self.layers[il].ffn.moe() else { continue };
+            if idx >= vram_from { m.experts.get(e, true); } else { m.experts.prefetch(e); }
         }
     }
 
-    /// Read the file pages of likely next-layer experts while the current layer computes.
-    fn prefetch_experts(&self, il: usize, es: &[usize]) {
-        let Ffn::Moe { g, u, d, .. } = &self.layers[il].ffn else { return };
-        for &e in es {
-            for m in [g, u, d] { m.prefetch_expert(e, self.cfg.n_expert); }
-        }
-    }
-
-    fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_GLM_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
-    }
+    fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
     fn hc_mix(&self, h: &Hcw, x: &[f32]) -> Hc {
         let mut xn = vec![0f32; x.len()];
@@ -406,194 +358,24 @@ impl<'a> GlmModel<'a> {
         res
     }
 
-    fn ffn(&self, il: usize, cur: &[f32]) -> Vec<f32> {
-        let cfg = &self.cfg;
-        let n = cfg.n_embd;
-        let mut out = vec![0f32; n];
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => {
-                let (mut g, mut u) = (vec![0f32; cfg.n_ff], vec![0f32; cfg.n_ff]);
-                gate.matvec(cur, &mut g);
-                up.matvec(cur, &mut u);
-                g.iter_mut().zip(&u).for_each(|(g, u)| *g = silu(*g) * u);
-                down.matvec(&g, &mut out);
+    /// The feed-forward block on each row of `xs`: [t][n_embd].
+    fn ffn(&self, il: usize, xs: &[Vec<f32>]) -> Vec<f32> {
+        let (cfg, step) = (&self.cfg, xs.len() == 1);
+        // A decode step reads the pages of the experts the last token picked in the next layers while this one computes.
+        if step && self.layers[il].ffn.moe().is_some() {
+            let routes = self.last_routes.borrow();
+            for j in il + 1..=il + crate::settings::get().place.prefetch.unwrap_or(1) {
+                let Some(m) = self.layers.get(j).and_then(|l| l.ffn.moe()) else { continue };
+                for &e in &routes[j] { m.experts.prefetch(e); }
             }
-            Ffn::Moe { gate_inp, bias, g: ge, u: ue, d: de, gsh, ush, dsh } => {
-                let ahead: usize = std::env::var("STRATA_GLM_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-                if ahead > 0 {
-                    let routes = self.last_routes.borrow();
-                    for j in 1..=ahead {
-                        if let Some(prev) = routes.get(il + j) {
-                            if !prev.is_empty() { self.prefetch_experts(il + j, prev); }
-                        }
-                    }
-                }
-                let mut logits = vec![0f32; cfg.n_expert];
-                gate_inp.matvec(cur, &mut logits);
-                self.tr("ffn_moe_logits", il as i32, &logits);
-                let sel = route_sigmoid(&logits, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
-                let ids: Vec<f32> = sel.iter().map(|s| s.0 as f32).collect();
-                self.tr("ffn_moe_topk", il as i32, &ids);
-                self.last_routes.borrow_mut()[il] = sel.iter().map(|s| s.0).collect();
+        }
+        self.layers[il].ffn.run(il, &self.balance, xs, (Act::SwiGlu(cfg.clamp_exp[il]), Act::SwiGlu(0.0)),
+            |l, bias| route_sigmoid(l, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale),
+            |picks| {
                 let mut counts = self.route_counts.borrow_mut();
-                for &(e, _) in &sel { counts[il * cfg.n_expert + e] += 1; }
-                if std::env::var_os("STRATA_GLM_ROUTE").is_some() {
-                    let line: Vec<String> = sel.iter().map(|s| s.0.to_string()).collect();
-                    eprintln!("ROUTE {il} {}", line.join(","));
-                }
-                for &(e, _) in &sel {
-                    for m in [ge, ue, de] {
-                        m.prefetch_expert(e, cfg.n_expert);
-                    }
-                }
-                let nf = cfg.n_ff_exp;
-                // One GPU round trip for all gate/up experts, one for all down experts, instead of 3 per expert.
-                let gu: Vec<Mat> = sel.iter().flat_map(|&(e, _)| [ge.expert(e, cfg.n_expert), ue.expert(e, cfg.n_expert)]).collect();
-                let dm: Vec<Mat> = sel.iter().map(|&(e, _)| de.expert(e, cfg.n_expert)).collect();
-                let gu_y = matvec_many(&gu, cur, 0);
-                let k = sel.len();
-                let mut acts = vec![0f32; k * nf];
-                for i in 0..k {
-                    for j in 0..nf {
-                        acts[i * nf + j] = swiglu_clamp(gu_y[2 * i * nf + j], gu_y[(2 * i + 1) * nf + j], cfg.clamp_exp[il]);
-                    }
-                }
-                let dy = matvec_many(&dm, &acts, nf);
-                for (i, &(_, w)) in sel.iter().enumerate() {
-                    for j in 0..n {
-                        out[j] += w * dy[i * n + j];
-                    }
-                }
-                self.tr("ffn_moe_out", il as i32, &out);
-                // shared expert: plain silu (llama.cpp builds it with build_ffn, no clamp)
-                let fs = cfg.n_ff_exp * cfg.n_shared;
-                let (mut g, mut u) = (vec![0f32; fs], vec![0f32; fs]);
-                gsh.matvec(cur, &mut g);
-                ush.matvec(cur, &mut u);
-                g.iter_mut().zip(&u).for_each(|(g, u)| *g = silu(*g) * u);
-                let mut d = vec![0f32; n];
-                dsh.matvec(&g, &mut d);
-                self.tr("ffn_shexp", il as i32, &d);
-                for j in 0..n {
-                    out[j] += d[j];
-                }
-            }
-        }
-        out
-    }
-
-    /// FFN for several tokens of one layer: each routed expert is loaded once and applied to every token that picked it.
-    /// Per-token numerics equal `ffn` (expert outputs summed in the token's own selection order).
-    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let cfg = &self.cfg;
-        let batch = std::env::var("STRATA_GLM_BATCH").ok().as_deref() != Some("0");
-        let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        if let Ffn::Dense { gate, up, down } = &self.layers[il].ffn {
-            if !batch {
-                return curs.iter().map(|c| self.ffn(il, c)).collect();
-            }
-            let (n, nf) = (cfg.n_embd, cfg.n_ff);
-            let gy = matvec_rows(gate, &xs);
-            let uy = matvec_rows(up, &xs);
-            let mut g = vec![0f32; curs.len() * nf];
-            for j in 0..g.len() { g[j] = silu(gy[j]) * uy[j]; }
-            let gs: Vec<&[f32]> = g.chunks_exact(nf).collect();
-            let dy = matvec_rows(down, &gs);
-            return dy.chunks_exact(n).map(|r| r.to_vec()).collect();
-        }
-        let Ffn::Moe { gate_inp, bias, g: ge, u: ue, d: de, gsh, ush, dsh } = &self.layers[il].ffn else { unreachable!() };
-        let (n, nf) = (cfg.n_embd, cfg.n_ff_exp);
-        let sels: Vec<Vec<(usize, f32)>> = if batch {
-            let logits = matvec_rows(gate_inp, &xs);
-            logits.chunks_exact(cfg.n_expert)
-                .map(|row| route_sigmoid(row, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale))
-                .collect()
-        } else {
-            curs.iter()
-                .map(|c| {
-                    let mut logits = vec![0f32; cfg.n_expert];
-                    gate_inp.matvec(c, &mut logits);
-                    route_sigmoid(&logits, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale)
-                })
-                .collect()
-        };
-        {
-            let mut counts = self.route_counts.borrow_mut();
-            for sel in &sels { for &(e, _) in sel { counts[il * cfg.n_expert + e] += 1; } }
-        }
-        let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
-        for (t, sel) in sels.iter().enumerate() {
-            for (k, &(e, _)) in sel.iter().enumerate() {
-                by_e.entry(e).or_default().push((t, k));
-            }
-        }
-        for &e in by_e.keys() {
-            for m in [ge, ue, de] {
-                m.prefetch_expert(e, cfg.n_expert);
-            }
-        }
-        let mut ds: Vec<Vec<Vec<f32>>> = sels.iter().map(|s| vec![vec![]; s.len()]).collect();
-        for (e, uses) in by_e {
-            let (me_g, me_u, me_d) = (ge.expert(e, cfg.n_expert), ue.expert(e, cfg.n_expert), de.expert(e, cfg.n_expert));
-            if !batch {
-                let (mut g, mut u) = (vec![0f32; nf], vec![0f32; nf]);
-                for (t, k) in uses {
-                    me_g.matvec(&curs[t], &mut g);
-                    me_u.matvec(&curs[t], &mut u);
-                    for j in 0..nf { g[j] = swiglu_clamp(g[j], u[j], cfg.clamp_exp[il]); }
-                    let mut d = vec![0f32; n];
-                    me_d.matvec(&g, &mut d);
-                    ds[t][k] = d;
-                }
-                continue;
-            }
-            let xs: Vec<&[f32]> = uses.iter().map(|&(t, _)| curs[t].as_slice()).collect();
-            let gy = matvec_rows(&me_g, &xs);
-            let uy = matvec_rows(&me_u, &xs);
-            let mut g = vec![0f32; uses.len() * nf];
-            for j in 0..g.len() {
-                g[j] = swiglu_clamp(gy[j], uy[j], cfg.clamp_exp[il]);
-            }
-            let gs: Vec<&[f32]> = g.chunks_exact(nf).collect();
-            let dy = matvec_rows(&me_d, &gs);
-            for (i, &(t, k)) in uses.iter().enumerate() {
-                ds[t][k] = dy[i * n..(i + 1) * n].to_vec();
-            }
-        }
-        let fs = nf * cfg.n_shared;
-        let shared = if batch {
-            let sg = matvec_rows(gsh, &xs);
-            let su = matvec_rows(ush, &xs);
-            let mut g = vec![0f32; curs.len() * fs];
-            for j in 0..g.len() { g[j] = silu(sg[j]) * su[j]; }
-            let gs: Vec<&[f32]> = g.chunks_exact(fs).collect();
-            matvec_rows(dsh, &gs)
-        } else { vec![] };
-        curs.iter()
-            .enumerate()
-            .map(|(t, c)| {
-                let mut out = vec![0f32; n];
-                for (k, &(_, w)) in sels[t].iter().enumerate() {
-                    for j in 0..n {
-                        out[j] += w * ds[t][k][j];
-                    }
-                }
-                if batch {
-                    for j in 0..n { out[j] += shared[t * n + j]; }
-                } else {
-                    let (mut g, mut u) = (vec![0f32; fs], vec![0f32; fs]);
-                    gsh.matvec(c, &mut g);
-                    ush.matvec(c, &mut u);
-                    g.iter_mut().zip(&u).for_each(|(g, u)| *g = silu(*g) * u);
-                    let mut d = vec![0f32; n];
-                    dsh.matvec(&g, &mut d);
-                    for j in 0..n {
-                        out[j] += d[j];
-                    }
-                }
-                out
+                for &(e, _) in picks.iter().flatten() { counts[il * cfg.n_expert + e] += 1; }
+                if step { self.last_routes.borrow_mut()[il] = picks[0].iter().map(|s| s.0).collect(); }
             })
-            .collect()
     }
 
     /// Layer-major pass over a chunk of prompt tokens (no logits).
@@ -633,14 +415,14 @@ impl<'a> GlmModel<'a> {
                 nrms.push(nrm.clone());
                 fs.push(f);
             }
-            let ffs = self.ffn_batch(il, &nrms);
-            for ((x, f), ff) in xs.iter_mut().zip(&fs).zip(&ffs) {
+            let ffs = self.ffn(il, &nrms);
+            for ((x, f), ff) in xs.iter_mut().zip(&fs).zip(ffs.chunks_exact(n)) {
                 let mut x2 = vec![0f32; 4 * n];
                 hc_post(ff, x, f, &mut x2);
                 *x = x2;
             }
         }
-        if std::env::var_os("STRATA_GLM_PROF").is_some() {
+        if crate::settings::profile() {
             eprintln!("PROF chunk {} toks, now {} total {:.0}ms", toks.len(), self.toks.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
     }
@@ -650,24 +432,12 @@ impl<'a> GlmModel<'a> {
         self.step_opt(tok, true)
     }
 
-    /// Feed prompt tokens; only the last one computes logits.
+    /// Reads `toks`; the logits of the last one.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let chunk: usize = crate::engine::chunk(512);
-        if toks.is_empty() {
-            return vec![];
-        }
-        let (head, last) = toks.split_at(toks.len() - 1);
-        if chunk > 1 {
-            for c in head.chunks(chunk) {
-                self.prefill_chunk(c);
-                crate::term::prefilled(c.len());
-            }
-        } else {
-            for &t in head {
-                self.step_opt(t, false);
-            }
-        }
-        let out = self.step_opt(last[0], true);
+        let out = crate::engine::in_chunks(self, toks, 512, |m, c, last| match c {
+            [t] => m.step_opt(*t, last),
+            _ => { m.prefill_chunk(c); vec![] }
+        });
         self.preload_hot();
         out
     }
@@ -705,7 +475,7 @@ impl<'a> GlmModel<'a> {
             rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut nrm);
             self.tr("ffn_norm", il as i32, &nrm);
             let t1 = std::time::Instant::now();
-            let ff = self.ffn(il, &nrm);
+            let ff = self.ffn(il, std::slice::from_ref(&nrm));
             prof[1] += t1.elapsed().as_secs_f64();
             self.tr("ffn_out", il as i32, &ff);
             let mut x2 = vec![0f32; 4 * n];
@@ -713,7 +483,7 @@ impl<'a> GlmModel<'a> {
             x = x2;
             self.tr("l_out", il as i32, &x);
         }
-        if std::env::var_os("STRATA_GLM_PROF").is_some() {
+        if crate::settings::profile() {
             let l = &crate::deepseek::mat::EX_LOOKUPS;
             let (h, m) = (l[0].swap(0, std::sync::atomic::Ordering::Relaxed), l[1].swap(0, std::sync::atomic::Ordering::Relaxed));
             let di = crate::deepseek::mat::dev_info();
@@ -731,17 +501,6 @@ impl<'a> GlmModel<'a> {
         self.tr("result_output", -1, &logits);
         logits
     }
-}
-
-/// Sigmoid router: probs = sigmoid(logit); pick top n_used by probs+bias (ties to the lower index);
-/// weights = probs[sel], normalised by their sum (clamped like ggml), then scaled.
-pub fn route_sigmoid(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, scale: f32) -> Vec<(usize, f32)> {
-    let probs: Vec<f32> = logits.iter().map(|&l| sigmoid(l)).collect();
-    let mut idx: Vec<usize> = (0..probs.len()).collect();
-    idx.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b)));
-    idx.truncate(n_used);
-    let sum = idx.iter().map(|&i| probs[i]).sum::<f32>().max(6.103515625e-5);
-    idx.into_iter().map(|i| (i, if norm { probs[i] / sum } else { probs[i] } * scale)).collect()
 }
 
 #[cfg(test)]

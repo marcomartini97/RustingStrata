@@ -14,22 +14,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn set_kv_mode(kv: Option<&str>) {
-    match kv {
-        Some("q8") => {
-            unsafe { std::env::set_var("STRATA_KV", "q8") };
-            unsafe { std::env::set_var("STRATA_KV_Q8", "1") };
-        }
-        Some(m) => {
-            unsafe { std::env::set_var("STRATA_KV", m) };
-            unsafe { std::env::remove_var("STRATA_KV_Q8") };
-        }
-        None => {
-            unsafe { std::env::remove_var("STRATA_KV") };
-            unsafe { std::env::remove_var("STRATA_KV_Q8") };
-        }
-    }
-}
+fn set_kv_mode(kv: Option<&str>) { let kv = kv.unwrap_or("f16"); let (k, v) = kv.split_once('-').unwrap_or((kv, kv)); common::set_kv(k, v) }
 
 /// Prefill and decode attention over a cache filled by kv_store: q8 vs f16 within q8 rounding, q8 prefill vs q8
 /// decode as close as with f16, q8 batched decode bit-identical to single-token decode, and Vulkan q8 bit-identical

@@ -1,14 +1,13 @@
 //! Exercise the process-wide expert scratch on one backend per process.
-//! Run with STRATA_DS_GPU=1 and STRATA_DS_BACKEND=cuda or vulkan.
+//! Run with STRATA_TEST_GPU=cuda or vulkan.
+mod common;
 use rusting_strata::{deepseek::mat::{self, Mat}, quant::GgmlType};
 
 #[test]
 fn nemo_staged_experts_overwrite_reused_scratch() {
-    if !matches!(std::env::var("STRATA_DS_BACKEND").as_deref(), Ok("cuda" | "vulkan")) {
-        return eprintln!("SKIP: select CUDA or Vulkan with STRATA_DS_BACKEND");
-    }
+    let Some(want) = common::test_gpu() else { return eprintln!("SKIP: select a GPU with STRATA_TEST_GPU") };
     let Some((name, ..)) = mat::dev_info() else { return eprintln!("SKIP: no device") };
-    assert_eq!(name, std::env::var("STRATA_DS_BACKEND").unwrap());
+    assert_eq!(name, want);
     const N: usize = 256;
     let diagonal = |gain: f32| -> Vec<u8> {
         (0..N * N).flat_map(|i| if i % (N + 1) == 0 { gain } else { 0.0 }.to_le_bytes()).collect()

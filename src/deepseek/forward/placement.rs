@@ -79,8 +79,7 @@ impl Lookup {
     }
 
     pub(super) fn for_model(g: &crate::gguf::Gguf, layers: &[Layer], n: usize, budget: usize, remember: bool) -> Option<Arc<Mutex<Self>>> {
-        if n == 0 || std::env::var("STRATA_DS_LUT").as_deref() == Ok("0")
-            || ["STRATA_FIXED_EXPERTS", "STRATA_DS_LFU", "STRATA_DS_LRU", "STRATA_DS_NOEVICT"].iter().any(|key| std::env::var_os(key).is_some()) {
+        if n == 0 || { let s = crate::settings::get(); s.fixed_experts || s.place.fixed } {
             return None;
         }
         let bytes: Vec<_> = layers.iter().map(|l| (l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len()) / n).collect();
@@ -91,15 +90,11 @@ impl Lookup {
         // and a changing set of previously unseen experts.
         let free = crate::weights::ram_budget().unwrap_or(0) as usize;
         let ceiling = free.saturating_sub(6 << 30);
-        let ram = if crate::weights::fits_ram() { size } else {
-            std::env::var("STRATA_DS_RAM_MIB").ok().and_then(|v| v.parse::<usize>().ok())
-                .map_or(ceiling / 4 * 3, |m| m.saturating_mul(1 << 20).min(ceiling))
-        }.min(size - budget);
+        let ram = if crate::weights::fits_ram() { size } else { ceiling / 4 * 3 }.min(size - budget);
         crate::say!("DeepSeek expert lookup: {} layers x {n} experts, {} MiB GPU, {} MiB file-backed RAM target, remaining weights on demand",
             layers.len(), budget >> 20, ram >> 20);
         let mut table = Self::new(bytes, n, budget, ram);
-        let persist = std::env::var("STRATA_DS_LUT_PROFILE").map_or(remember, |s| s == "1");
-        if persist {
+        if remember {
             if let Some(profile) = profile::Profile::for_model(g) {
                 table.attach(profile);
             } else {
@@ -191,9 +186,8 @@ impl DsModel<'_> {
     pub(super) fn prime_lookup(&self) {
         let (Some(table), Some(device)) = (&self.lookup, dev::get()) else { return };
         let mut table = table.lock().unwrap();
-        if !table.ranked || std::env::var_os("STRATA_DS_NOPREFETCH").is_some() { return; }
-        let limit = std::env::var("STRATA_DS_LUT_WARM_MIB").ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1024).saturating_mul(1 << 20);
+        if !table.ranked { return; }
+        let limit = 1usize << 30;
         let n = table.per_layer;
         let mut selected = Vec::new();
         let mut bytes = 0;
@@ -232,7 +226,7 @@ impl DsModel<'_> {
     pub(super) fn warm_host(&self) {
         let (Some(table), Some(host)) = (&self.lookup, &self.host) else { return };
         let table = table.lock().unwrap();
-        if !table.ranked || std::env::var_os("STRATA_DS_NOPREFETCH").is_some() { return; }
+        if !table.ranked { return; }
         let n = table.per_layer;
         let budget = host.capacity() / 10 * 9;
         let device = dev::get().map(|d| d.lock().unwrap());
@@ -281,7 +275,7 @@ impl DsModel<'_> {
             for &i in &changes.retire { gpu.retire_expert(group(i)); }
         }
         // The host cache, when present, decides what stays in RAM itself.
-        if !crate::weights::fits_ram() && self.host.is_none() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+        if !crate::weights::fits_ram() && self.host.is_none() {
             changes.warm.par_iter().for_each(|&i| {
                 for data in group(i) { pages::prefetch(data); }
             });
@@ -289,7 +283,7 @@ impl DsModel<'_> {
                 for data in group(i) { pages::cool(data); }
             });
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
+        if crate::settings::profile() {
             eprintln!("DeepSeek placement: GPU target {} MiB, RAM target {} MiB, retired {} experts, warmed {}, cooled {}, resident {} matrices",
                 changes.bytes[0] >> 20, changes.bytes[1] >> 20, changes.retire.len(), changes.warm.len(), changes.cool.len(),
                 mat::dev_info().map_or(0, |info| info.1));
@@ -344,12 +338,9 @@ impl HostLookup {
     /// The table for `sizes[layer]` bytes per expert. `ram` is the host cache's capacity, 0 when the whole model is in
     /// RAM. `vram`: the experts also have VRAM slots that `score` ranks; such a table exists even without a profile.
     pub(crate) fn new(g: &crate::gguf::Gguf, sizes: Vec<usize>, n: usize, ram: usize, vram: bool) -> Option<Self> {
-        let off = std::env::var("STRATA_DS_LUT").as_deref() == Ok("0");
-        if off && !vram { return None; }
         let mut table = Lookup::new(sizes, n, 0, ram / 10 * 9);
         if vram { table.aging = Aging::SWAPPED; }
-        if !off && std::env::var("STRATA_DS_LUT_PROFILE").as_deref() != Ok("0")
-            && let Some(profile) = profile::Profile::for_model(g) {
+        if let Some(profile) = profile::Profile::for_model(g) {
             table.attach(profile);
         }
         Some(Self(table))

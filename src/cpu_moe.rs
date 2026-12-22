@@ -4,7 +4,7 @@
 
 use crate::model::Model;
 use crate::ops;
-use crate::quant::{GgmlType, KVALUES_FP4, tables::*};
+use crate::quant::{GgmlType, tables::*};
 use crate::weights::Tensor;
 use half::f16;
 use rayon::prelude::*;
@@ -93,10 +93,12 @@ pub(crate) fn quantize_q8k_block(b: &[f32]) -> Q8K {
 fn d16(b: &[u8]) -> f32 { f16::from_le_bytes([b[0], b[1]]).to_f32() }
 
 #[inline]
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot8(g: [u8; 8], s: &[i8; 8], q: &[i8]) -> i32 {
     (0..8).map(|j| g[j] as i32 * s[j] as i32 * q[j] as i32).sum()
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq2xs(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(74).zip(xq) {
@@ -116,6 +118,7 @@ fn dot_iq2xs(row: &[u8], xq: &[Q8K]) -> f32 {
     0.125 * sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq2xxs(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(66).zip(xq) {
@@ -130,6 +133,7 @@ fn dot_iq2xxs(row: &[u8], xq: &[Q8K]) -> f32 {
     0.125 * sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq2s(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(82).zip(xq) {
@@ -149,8 +153,10 @@ fn dot_iq2s(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// Dot of 8 IQ1 grid values (-1, 0, 1) with `q`.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot1(g: u64, q: &[i8]) -> i32 { g.to_le_bytes().iter().zip(&q[..8]).map(|(&a, &b)| a as i8 as i32 * b as i32).sum() }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq1s(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(50).zip(xq) {
@@ -173,10 +179,12 @@ fn iq1m_d(b: &[u8]) -> f32 {
 }
 
 /// Scale of values 16 * (2 * ib + h)..+16 of an IQ1_M block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn iq1m_ls(b: &[u8], ib: usize, h: usize) -> i32 {
     2 * ((u16::from_le_bytes([b[48 + ib / 2 * 2], b[49 + ib / 2 * 2]]) >> (6 * (ib % 2) + 3 * h)) & 7) as i32 + 1
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq1m(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(56).zip(xq) {
@@ -195,6 +203,7 @@ fn dot_iq1m(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq3xxs(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(98).zip(xq) {
@@ -216,6 +225,7 @@ fn dot_iq3xxs(row: &[u8], xq: &[Q8K]) -> f32 {
     0.25 * sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq3s(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(110).zip(xq) {
@@ -237,6 +247,7 @@ fn dot_iq3s(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq4xs(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(136).zip(xq) {
@@ -257,6 +268,7 @@ fn dot_iq4xs(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// IQ4_NL: 32 values d * KVALUES_IQ4NL[q] per block, eight blocks per Q8_K block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_iq4nl(row: &[u8], xq: &[Q8K]) -> f32 {
     row.chunks_exact(18).enumerate().map(|(i, b)| {
         let (y, o) = (&xq[i / 8], i % 8 * 32);
@@ -269,6 +281,7 @@ fn dot_iq4nl(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// NVFP4: 64 values per block in four sub-blocks of 16, each with its own UE4M3 scale; four blocks per Q8_K block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_nvfp4(row: &[u8], xq: &[Q8K]) -> f32 {
     row.chunks_exact(36).enumerate().map(|(i, b)| {
         let (y, o) = (&xq[i / 4], i % 4 * 64);
@@ -276,7 +289,7 @@ fn dot_nvfp4(row: &[u8], xq: &[Q8K]) -> f32 {
             let q8 = &y.qs[o + 16 * s..];
             let v: i32 = (0..8).map(|j| {
                 let q = b[4 + 8 * s + j];
-                KVALUES_FP4[(q & 0xF) as usize] as i32 * q8[j] as i32 + KVALUES_FP4[(q >> 4) as usize] as i32 * q8[j + 8] as i32
+                crate::quant::KVALUES_FP4[(q & 0xF) as usize] as i32 * q8[j] as i32 + crate::quant::KVALUES_FP4[(q >> 4) as usize] as i32 * q8[j + 8] as i32
             }).sum();
             crate::quant::ue4m3(b[s]) * y.d * v as f32
         }).sum::<f32>()
@@ -285,10 +298,12 @@ fn dot_nvfp4(row: &[u8], xq: &[Q8K]) -> f32 {
 
 /// Sum over the 16 groups of 16 of `sc(group) * (a · q)`, written so the compiler vectorizes it.
 #[inline(always)]
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn grouped(a: &[i8; 256], q: &[i8; 256], sc: impl Fn(usize) -> i32) -> i32 {
     (0..16).map(|j| sc(j) * (16 * j..16 * j + 16).map(|i| a[i] as i32 * q[i] as i32).sum::<i32>()).sum()
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q2k(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(84).zip(xq) {
@@ -302,6 +317,7 @@ fn dot_q2k(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q3k(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(110).zip(xq) {
@@ -317,6 +333,7 @@ fn dot_q3k(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// Q2_0: 64 values (q - 1) * d with q in 0..4, four to a byte; four blocks per Q8_K block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q2_0(row: &[u8], xq: &[Q8K]) -> f32 {
     row.chunks_exact(18).enumerate().map(|(i, b)| {
         let (y, o) = (&xq[i / 4], i % 4 * 64);
@@ -327,6 +344,7 @@ fn dot_q2_0(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// TQ1_0: five base-3 trits per byte in qs, four in qh; values -1, 0, 1 times d.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_tq1_0(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(54).zip(xq) {
@@ -523,6 +541,7 @@ const fn q4_layout(t: u8) -> (usize, usize, usize) { match t { 2 => (18, 0, 2), 
 fn q4_min(t: u8, b: &[u8]) -> f32 { match t { 3 | 7 => d16(&b[2..]), 2 => -8.0 * d16(b), _ => -16.0 * d16(b) } }
 
 /// Q4_0, Q4_1, Q5_0, Q5_1 (`q4_layout`): 32 values d * q + m per block, eight blocks per Q8_K block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q4<const T: u8>(row: &[u8], xq: &[Q8K]) -> f32 {
     let (bb, oh, oq) = q4_layout(T);
     row.chunks_exact(bb).enumerate().map(|(i, b)| {
@@ -537,6 +556,7 @@ fn dot_q4<const T: u8>(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// Q8_0: 32 values d * q per block, eight blocks per Q8_K block.
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q8_0(row: &[u8], xq: &[Q8K]) -> f32 {
     row.chunks_exact(34).enumerate().map(|(i, b)| {
         let (y, o) = (&xq[i / 8], i % 8 * 32);
@@ -545,6 +565,7 @@ fn dot_q8_0(row: &[u8], xq: &[Q8K]) -> f32 {
     }).sum()
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(144).zip(xq) {
@@ -559,6 +580,7 @@ fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 {
 }
 
 /// Q5_K: Q4_K plus a fifth bit per value from `qh` (bit 2 * (i / 64) + i / 32 % 2 of byte i % 32).
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(176).zip(xq) {
@@ -578,6 +600,7 @@ fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
+#[cfg(any(test, not(target_feature = "avx2")))]
 fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
     let mut sumf = 0.0;
     for (b, y) in row.chunks_exact(210).zip(xq) {
@@ -597,11 +620,11 @@ fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
-/// SSSE3 versions of `dot_q4k`, `dot_q5k` and `dot_q6k` for builds without AVX2 (x86-64 CPUs from before Haswell),
-/// with `N` activations per row: each block is decoded once for all of them. pmaddubsw/pmaddwd sums are exact
-/// integers, and the float steps are those of the scalar kernels in their order, so every result has their bits.
-/// Picked where those kernels would be (`STRATA_SCALAR` in a build without AVX2). Tests build it wherever SSSE3 is
-/// enabled: `target-cpu=native` on such a CPU, and x86-64-v2 or later (so x86-64-v3 builds too).
+/// SSSE3 versions of `dot_q4k`, `dot_q5k` and `dot_q6k` for builds without AVX2 (x86-64 CPUs from before Haswell), with
+/// `N` activations per row: each block is decoded once for all of them. pmaddubsw/pmaddwd sums are exact integers, and
+/// the float steps are those of the scalar kernels in their order, so every result has their bits. Picked where those
+/// kernels would be. Tests build it wherever SSSE3 is enabled: `target-cpu=native` on such a CPU, and x86-64-v2 or
+/// later (so x86-64-v3 builds too).
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", any(test, not(target_feature = "avx2"))))]
 mod ssse3 {
     use super::{d16, Q8K};
@@ -2912,7 +2935,7 @@ mod avx2 {
 
     /// A trellis row (blocks of B bytes for 128 values) times Q8_K activations: the int16 codebook of
     /// `quant::TQ_STATES_I16`, one 8-byte table row per state, `_mm256_madd_epi16` against the sign-extended
-    /// activations. Two trellis blocks share one Q8_K block. Not the bits of the f32 kernel (`STRATA_TQ_F32=1` keeps that one).
+    /// activations. Two trellis blocks share one Q8_K block. Not the bits of the f32 kernel.
     pub fn dot_tq_i<const B: usize>(row: &[u8], xq: &[Q8K]) -> f32 {
         unsafe {
             let tab = crate::quant::TQ_STATES_I16.as_ptr() as *const i64;
@@ -3199,525 +3222,6 @@ mod avx2 {
         pub fn dot_iq3xxs(row: &[u8], xq: &[Q8K]) -> f32 { dot1_iq3xxs(row, [xq])[0] }
         #[cfg(test)] pub fn dot_iq3s(row: &[u8], xq: &[Q8K]) -> f32 { dot1_iq3s(row, [xq])[0] }
         #[cfg(test)] pub fn dot_iq2s(row: &[u8], xq: &[Q8K]) -> f32 { dot1_iq2s(row, [xq])[0] }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-mod avx512 {
-    use super::{Q8K, d16};
-    use crate::quant::tables::*;
-    use std::arch::x86_64::*;
-
-    #[inline(always)]
-    unsafe fn q8_512(y: &Q8K, i: usize) -> __m512i { unsafe { _mm512_loadu_si512(y.qs.as_ptr().add(i) as *const __m512i) } }
-    #[inline(always)]
-    unsafe fn mul3_512(v: __m512i) -> __m512i { unsafe { _mm512_add_epi8(_mm512_add_epi8(v, v), v) } }
-    #[inline(always)]
-    unsafe fn mul3_256(v: __m256i) -> __m256i { unsafe { _mm256_add_epi8(_mm256_add_epi8(v, v), v) } }
-    #[inline(always)]
-    unsafe fn mul3_128(v: __m128i) -> __m128i { unsafe { _mm_add_epi8(_mm_add_epi8(v, v), v) } }
-
-    /// Q8_0 (2 blocks = 64 values per 512-bit `vpdpbusd`).
-    pub fn dot_q8_0(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let mut acc = _mm512_setzero_ps();
-            for (j, b2) in row.chunks_exact(68).enumerate() {
-                let (y, o) = (&xq[j / 4], (j % 4) * 64);
-                let w0 = _mm256_loadu_si256(b2[2..34].as_ptr() as *const __m256i);
-                let w1 = _mm256_loadu_si256(b2[36..68].as_ptr() as *const __m256i);
-                let w = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
-                let q = q8_512(y, o);
-                let neg = _mm512_movepi8_mask(w);
-                let p32 = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(w), _mm512_mask_sub_epi8(q, neg, zero, q));
-                let dv = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d16(b2) * y.d), _mm512_set1_ps(d16(&b2[34..]) * y.d));
-                acc = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc);
-            }
-            let mut sum = _mm512_reduce_add_ps(acc);
-            let n = row.len() / 34;
-            if n % 2 == 1 {
-                let i = n - 1;
-                let b = &row[34 * i..34 * i + 34];
-                let (y, o) = (&xq[i / 8], (i % 8) * 32);
-                let s: i32 = b[2..34].iter().zip(&y.qs[o..o + 32]).map(|(&w, &q)| w as i8 as i32 * q as i32).sum();
-                sum += d16(b) * y.d * s as f32;
-            }
-            sum
-        }
-    }
-
-    /// Q4_0, Q4_1, Q5_0, Q5_1: two 32-value blocks per 512-bit `vpdpbusd` + 64-bit mask high-bit expansion.
-    pub fn dot_q4<const T: u8>(row: &[u8], xq: &[Q8K]) -> f32 {
-        let (bb, oh, oq) = super::q4_layout(T);
-        unsafe {
-            let (m4, sixteen, zero) = (_mm_set1_epi8(0xF), 16i8, _mm512_setzero_si512());
-            let mut acc = _mm512_setzero_ps();
-            let mut sumf = 0.0f32;
-            for (j, b2) in row.chunks_exact(2 * bb).enumerate() {
-                let (b0, b1) = (&b2[..bb], &b2[bb..]);
-                let (y, o) = (&xq[j / 4], (j % 4) * 64);
-                let q0 = _mm_loadu_si128(b0[oq..oq + 16].as_ptr() as *const __m128i);
-                let q1 = _mm_loadu_si128(b1[oq..oq + 16].as_ptr() as *const __m128i);
-                let w0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0, 4), m4), _mm_and_si128(q0, m4));
-                let w1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1, 4), m4), _mm_and_si128(q1, m4));
-                let mut w = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
-                if oh > 0 {
-                    let qh0 = u32::from_le_bytes(b0[oh..oh + 4].try_into().unwrap()) as u64;
-                    let qh1 = u32::from_le_bytes(b1[oh..oh + 4].try_into().unwrap()) as u64;
-                    w = _mm512_or_si512(w, _mm512_maskz_set1_epi8(qh0 | (qh1 << 32), sixteen));
-                }
-                let p32 = _mm512_dpbusd_epi32(zero, w, q8_512(y, o));
-                let dv = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d16(b0) * y.d), _mm512_set1_ps(d16(b1) * y.d));
-                acc = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc);
-                let bs0 = (y.bs[o / 16] as i32 + y.bs[o / 16 + 1] as i32) as f32;
-                let bs1 = (y.bs[o / 16 + 2] as i32 + y.bs[o / 16 + 3] as i32) as f32;
-                sumf += y.d * (super::q4_min(T, b0) * bs0 + super::q4_min(T, b1) * bs1);
-            }
-            let mut sum = _mm512_reduce_add_ps(acc) + sumf;
-            let n = row.len() / bb;
-            if n % 2 == 1 {
-                let i = n - 1;
-                let b = &row[bb * i..bb * i + bb];
-                let (y, o) = (&xq[i / 8], (i % 8) * 32);
-                let mut s = 0i32;
-                let qh = if oh > 0 { u32::from_le_bytes(b[oh..oh + 4].try_into().unwrap()) } else { 0 };
-                for l in 0..16 {
-                    s += ((b[oq + l] & 0xF) as i32 | ((qh as i32 >> l) & 1) << 4) * y.qs[o + l] as i32;
-                    s += ((b[oq + l] >> 4) as i32 | ((qh as i32 >> (l + 16)) & 1) << 4) * y.qs[o + 16 + l] as i32;
-                }
-                sum += d16(b) * y.d * s as f32 + super::q4_min(T, b) * y.d * (y.bs[o / 16] as i32 + y.bs[o / 16 + 1] as i32) as f32;
-            }
-            sum
-        }
-    }
-
-    /// IQ4_NL: two 32-value blocks via broadcasted 512-bit `vpshufb` + `vpdpbusd`.
-    pub fn dot_iq4nl(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let values = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
-            let (m4, zero) = (_mm_set1_epi8(0xF), _mm512_setzero_si512());
-            let mut acc = _mm512_setzero_ps();
-            for (j, b2) in row.chunks_exact(36).enumerate() {
-                let (b0, b1) = (&b2[..18], &b2[18..]);
-                let (y, o) = (&xq[j / 4], (j % 4) * 64);
-                let bits0 = _mm_loadu_si128(b0[2..].as_ptr() as *const __m128i);
-                let bits1 = _mm_loadu_si128(b1[2..].as_ptr() as *const __m128i);
-                let idx0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits0, 4), m4), _mm_and_si128(bits0, m4));
-                let idx1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits1, 4), m4), _mm_and_si128(bits1, m4));
-                let w = _mm512_shuffle_epi8(values, _mm512_inserti64x4(_mm512_castsi256_si512(idx0), idx1, 1));
-                let q = q8_512(y, o);
-                let neg = _mm512_movepi8_mask(w);
-                let p32 = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(w), _mm512_mask_sub_epi8(q, neg, zero, q));
-                let dv = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d16(b0) * y.d), _mm512_set1_ps(d16(b1) * y.d));
-                acc = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc);
-            }
-            let mut sum = _mm512_reduce_add_ps(acc);
-            let n = row.len() / 18;
-            if n % 2 == 1 {
-                let i = n - 1;
-                let b = &row[18 * i..18 * i + 18];
-                let (y, o) = (&xq[i / 8], (i % 8) * 32);
-                let mut s = 0i32;
-                for l in 0..16 {
-                    s += KVALUES_IQ4NL[(b[2 + l] & 0xF) as usize] as i32 * y.qs[o + l] as i32;
-                    s += KVALUES_IQ4NL[(b[2 + l] >> 4) as usize] as i32 * y.qs[o + 16 + l] as i32;
-                }
-                sum += d16(b) * y.d * s as f32;
-            }
-            sum
-        }
-    }
-
-    /// IQ4_XS: 4 pairs of 32-value sub-blocks per super-block via 512-bit `vpshufb` + `vpdpbusd`.
-    pub fn dot_iq4xs(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let values = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
-            let (m4, zero) = (_mm_set1_epi8(0xF), _mm512_setzero_si512());
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(136).zip(xq) {
-                let sh = u16::from_le_bytes([b[2], b[3]]);
-                let mut sumi = zero;
-                for p in 0..4 {
-                    let ib0 = 2 * p;
-                    let ib1 = ib0 + 1;
-                    let bits0 = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib0) as *const __m128i);
-                    let bits1 = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib1) as *const __m128i);
-                    let idx0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits0, 4), m4), _mm_and_si128(bits0, m4));
-                    let idx1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits1, 4), m4), _mm_and_si128(bits1, m4));
-                    let w = _mm512_shuffle_epi8(values, _mm512_inserti64x4(_mm512_castsi256_si512(idx0), idx1, 1));
-                    let q = q8_512(y, 64 * p);
-                    let neg = _mm512_movepi8_mask(w);
-                    let d32 = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(w), _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let sc = |ib: usize| (((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i32 | ((((sh >> (2 * ib)) & 3) as i32) << 4)) - 32;
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(sc(ib0)), 0xFF00, sc(ib1));
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(d32, sv));
-                }
-                sumf += d16(b) * y.d * _mm512_reduce_add_epi32(sumi) as f32;
-            }
-            sumf
-        }
-    }
-
-    /// Q4_K: 4 x 64 weights per super-block using 512-bit `vpdpbusd`.
-    pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let (m4, zero) = (_mm512_set1_epi8(0xF), _mm512_setzero_si512());
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(144).zip(xq) {
-                let sm: [(u8, u8); 8] = std::array::from_fn(|j| crate::quant::scale_min_k4(j, &b[4..16]));
-                let mut sumi = zero;
-                for j in 0..4 {
-                    let bits256 = _mm256_loadu_si256(b[16 + 32 * j..].as_ptr() as *const __m256i);
-                    let bits = _mm512_inserti64x4(_mm512_castsi256_si512(bits256), bits256, 1);
-                    let hi = _mm512_srli_epi16(bits, 4);
-                    let w = _mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, bits, hi), m4);
-                    let d32 = _mm512_dpbusd_epi32(zero, w, q8_512(y, 64 * j));
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(sm[2 * j].0 as i32), 0xFF00, sm[2 * j + 1].0 as i32);
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(d32, sv));
-                }
-                let m: i32 = (0..8).map(|j| sm[j].1 as i32 * (y.bs[2 * j] + y.bs[2 * j + 1]) as i32).sum();
-                sumf += y.d * d16(b) * _mm512_reduce_add_epi32(sumi) as f32 - y.d * d16(&b[2..]) * m as f32;
-            }
-            sumf
-        }
-    }
-
-    /// Q6_K: 4 x 64 weights per super-block using 512-bit `vpdpbusd`.
-    pub fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let (m4, m2, zero) = (_mm512_set1_epi8(0xF), _mm512_set1_epi8(3), _mm512_setzero_si512());
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(210).zip(xq) {
-                let sc = |g: usize| b[192 + g] as i8 as i32;
-                let mut sumi = zero;
-                for n in 0..2 {
-                    let ql = _mm512_loadu_si512(b[64 * n..].as_ptr() as *const __m512i);
-                    let qh256 = _mm256_loadu_si256(b[128 + 32 * n..].as_ptr() as *const __m256i);
-                    let qh = _mm512_inserti64x4(_mm512_castsi256_si512(qh256), qh256, 1);
-                    let lo_h = _mm512_and_si512(ql, m4);
-                    let hi_h = _mm512_and_si512(_mm512_srli_epi16(ql, 4), m4);
-                    let h0 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, qh, _mm512_srli_epi16(qh, 2)), m2), 4);
-                    let h1 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, _mm512_srli_epi16(qh, 4), _mm512_srli_epi16(qh, 6)), m2), 4);
-                    let g = 8 * n;
-                    let s0 = _mm512_set_epi32(sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 2), sc(g + 2), sc(g + 2), sc(g + 2),
-                                              sc(g + 1), sc(g + 1), sc(g + 1), sc(g + 1), sc(g), sc(g), sc(g), sc(g));
-                    let s1 = _mm512_set_epi32(sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 6), sc(g + 6), sc(g + 6), sc(g + 6),
-                                              sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 4), sc(g + 4), sc(g + 4), sc(g + 4));
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_or_si512(lo_h, h0), q8_512(y, 128 * n)), s0));
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, _mm512_or_si512(hi_h, h1), q8_512(y, 128 * n + 64)), s1));
-                }
-                let m: i32 = (0..16).map(|g| sc(g) * y.bs[g] as i32).sum();
-                let d = y.d * d16(&b[208..]);
-                sumf += d * (_mm512_reduce_add_epi32(sumi) as f32 - 32.0 * m as f32);
-            }
-            sumf
-        }
-    }
-
-    /// Four-activation Q8_0 dot: decodes each 64-weight pair once and scores all 4 Q8_K vectors via `vpdpbusd`.
-    pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let mut acc = [_mm512_setzero_ps(); 4];
-            for (j, b2) in row.chunks_exact(68).enumerate() {
-                let (bi, o) = (j / 4, (j % 4) * 64);
-                let w0 = _mm256_loadu_si256(b2[2..34].as_ptr() as *const __m256i);
-                let w1 = _mm256_loadu_si256(b2[36..68].as_ptr() as *const __m256i);
-                let w = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
-                let neg = _mm512_movepi8_mask(w);
-                let aw = _mm512_abs_epi8(w);
-                let d0 = d16(b2);
-                let d1 = d16(&b2[34..]);
-                for k in 0..4 {
-                    let y = &xq[k][bi];
-                    let q = q8_512(y, o);
-                    let p32 = _mm512_dpbusd_epi32(zero, aw, _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let dv = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d0 * y.d), _mm512_set1_ps(d1 * y.d));
-                    acc[k] = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc[k]);
-                }
-            }
-            let mut out = std::array::from_fn(|k| _mm512_reduce_add_ps(acc[k]));
-            let n = row.len() / 34;
-            if n % 2 == 1 {
-                let i = n - 1;
-                let b = &row[34 * i..34 * i + 34];
-                let (bi, o) = (i / 8, (i % 8) * 32);
-                let d = d16(b);
-                for k in 0..4 {
-                    let y = &xq[k][bi];
-                    let s: i32 = b[2..34].iter().zip(&y.qs[o..o + 32]).map(|(&w, &q)| w as i8 as i32 * q as i32).sum();
-                    out[k] += d * y.d * s as f32;
-                }
-            }
-            out
-        }
-    }
-
-    /// Four-activation IQ4_NL dot: decodes each 64-weight pair once via 512-bit `vpshufb`.
-    pub fn dot4_iq4nl(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        unsafe {
-            let values = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
-            let (m4, zero) = (_mm_set1_epi8(0xF), _mm512_setzero_si512());
-            let mut acc = [_mm512_setzero_ps(); 4];
-            for (j, b2) in row.chunks_exact(36).enumerate() {
-                let (b0, b1) = (&b2[..18], &b2[18..]);
-                let (bi, o) = (j / 4, (j % 4) * 64);
-                let bits0 = _mm_loadu_si128(b0[2..].as_ptr() as *const __m128i);
-                let bits1 = _mm_loadu_si128(b1[2..].as_ptr() as *const __m128i);
-                let idx0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits0, 4), m4), _mm_and_si128(bits0, m4));
-                let idx1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits1, 4), m4), _mm_and_si128(bits1, m4));
-                let w = _mm512_shuffle_epi8(values, _mm512_inserti64x4(_mm512_castsi256_si512(idx0), idx1, 1));
-                let neg = _mm512_movepi8_mask(w);
-                let aw = _mm512_abs_epi8(w);
-                let (d0, d1) = (d16(b0), d16(b1));
-                for k in 0..4 {
-                    let y = &xq[k][bi];
-                    let q = q8_512(y, o);
-                    let p32 = _mm512_dpbusd_epi32(zero, aw, _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let dv = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(d0 * y.d), _mm512_set1_ps(d1 * y.d));
-                    acc[k] = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc[k]);
-                }
-            }
-            let mut out = std::array::from_fn(|k| _mm512_reduce_add_ps(acc[k]));
-            let n = row.len() / 18;
-            if n % 2 == 1 {
-                let i = n - 1;
-                let b = &row[18 * i..18 * i + 18];
-                let (bi, o) = (i / 8, (i % 8) * 32);
-                let d = d16(b);
-                for k in 0..4 {
-                    let y = &xq[k][bi];
-                    let mut s = 0i32;
-                    for l in 0..16 {
-                        s += KVALUES_IQ4NL[(b[2 + l] & 0xF) as usize] as i32 * y.qs[o + l] as i32;
-                        s += KVALUES_IQ4NL[(b[2 + l] >> 4) as usize] as i32 * y.qs[o + 16 + l] as i32;
-                    }
-                    out[k] += d * y.d * s as f32;
-                }
-            }
-            out
-        }
-    }
-
-    /// Four-activation IQ4_XS dot: decodes each 256-weight super-block once via 512-bit `vpshufb`.
-    pub fn dot4_iq4xs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        unsafe {
-            let values = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
-            let (m4, zero) = (_mm_set1_epi8(0xF), _mm512_setzero_si512());
-            let mut sumf = [0.0f32; 4];
-            for (bi, b) in row.chunks_exact(136).enumerate() {
-                let sh = u16::from_le_bytes([b[2], b[3]]);
-                let d = d16(b);
-                let mut sumi = [zero; 4];
-                for p in 0..4 {
-                    let (ib0, ib1) = (2 * p, 2 * p + 1);
-                    let bits0 = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib0) as *const __m128i);
-                    let bits1 = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib1) as *const __m128i);
-                    let idx0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits0, 4), m4), _mm_and_si128(bits0, m4));
-                    let idx1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bits1, 4), m4), _mm_and_si128(bits1, m4));
-                    let w = _mm512_shuffle_epi8(values, _mm512_inserti64x4(_mm512_castsi256_si512(idx0), idx1, 1));
-                    let neg = _mm512_movepi8_mask(w);
-                    let aw = _mm512_abs_epi8(w);
-                    let sc = |ib: usize| (((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i32 | ((((sh >> (2 * ib)) & 3) as i32) << 4)) - 32;
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(sc(ib0)), 0xFF00, sc(ib1));
-                    for k in 0..4 {
-                        let q = q8_512(&xq[k][bi], 64 * p);
-                        let d32 = _mm512_dpbusd_epi32(zero, aw, _mm512_mask_sub_epi8(q, neg, zero, q));
-                        sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(d32, sv));
-                    }
-                }
-                for k in 0..4 {
-                    sumf[k] += d * xq[k][bi].d * _mm512_reduce_add_epi32(sumi[k]) as f32;
-                }
-            }
-            sumf
-        }
-    }
-
-    /// Four-activation Q6_K dot: decodes each 256-weight super-block once via 512-bit `vpdpbusd`.
-    pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        unsafe {
-            let (m4, m2, zero) = (_mm512_set1_epi8(0xF), _mm512_set1_epi8(3), _mm512_setzero_si512());
-            let mut sumf = [0.0f32; 4];
-            for (bi, b) in row.chunks_exact(210).enumerate() {
-                let sc = |g: usize| b[192 + g] as i8 as i32;
-                let db = d16(&b[208..]);
-                let mut sumi = [zero; 4];
-                for n in 0..2 {
-                    let ql = _mm512_loadu_si512(b[64 * n..].as_ptr() as *const __m512i);
-                    let qh256 = _mm256_loadu_si256(b[128 + 32 * n..].as_ptr() as *const __m256i);
-                    let qh = _mm512_inserti64x4(_mm512_castsi256_si512(qh256), qh256, 1);
-                    let lo_h = _mm512_and_si512(ql, m4);
-                    let hi_h = _mm512_and_si512(_mm512_srli_epi16(ql, 4), m4);
-                    let h0 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, qh, _mm512_srli_epi16(qh, 2)), m2), 4);
-                    let h1 = _mm512_slli_epi16(_mm512_and_si512(_mm512_mask_blend_epi32(0xFF00, _mm512_srli_epi16(qh, 4), _mm512_srli_epi16(qh, 6)), m2), 4);
-                    let w0 = _mm512_or_si512(lo_h, h0);
-                    let w1 = _mm512_or_si512(hi_h, h1);
-                    let g = 8 * n;
-                    let s0 = _mm512_set_epi32(sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 3), sc(g + 2), sc(g + 2), sc(g + 2), sc(g + 2),
-                                              sc(g + 1), sc(g + 1), sc(g + 1), sc(g + 1), sc(g), sc(g), sc(g), sc(g));
-                    let s1 = _mm512_set_epi32(sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 7), sc(g + 6), sc(g + 6), sc(g + 6), sc(g + 6),
-                                              sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 5), sc(g + 4), sc(g + 4), sc(g + 4), sc(g + 4));
-                    for k in 0..4 {
-                        let y = &xq[k][bi];
-                        sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, q8_512(y, 128 * n)), s0));
-                        sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, q8_512(y, 128 * n + 64)), s1));
-                    }
-                }
-                for k in 0..4 {
-                    let y = &xq[k][bi];
-                    let m: i32 = (0..16).map(|g| sc(g) * y.bs[g] as i32).sum();
-                    sumf[k] += y.d * db * (_mm512_reduce_add_epi32(sumi[k]) as f32 - 32.0 * m as f32);
-                }
-            }
-            sumf
-        }
-    }
-
-    /// TQ1_0: all 256 trits per block evaluated in 4 512-bit `vpdpbusd` instructions.
-    pub fn dot_tq1_0(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let th85 = _mm512_set1_epi8(85u8 as i8);
-            let th170 = _mm512_set1_epi8(170u8 as i8);
-            let (one8, zero) = (_mm512_set1_epi8(1), _mm512_setzero_si512());
-            let trits_u = |q: __m512i| -> __m512i {
-                let m1 = _mm512_cmpgt_epu8_mask(q, th85);
-                let m2 = _mm512_cmpgt_epu8_mask(q, th170);
-                let u = _mm512_maskz_set1_epi8(m1, 1);
-                _mm512_mask_add_epi8(u, m2, u, one8)
-            };
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(54).zip(xq) {
-                let b0 = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
-                let raw0 = _mm512_inserti64x4(_mm512_castsi256_si512(b0), mul3_256(b0), 1);
-                let raw1 = mul3_512(mul3_512(raw0));
-                let b0_4 = mul3_256(_mm512_extracti64x4_epi64::<1>(raw1));
-                let b1_0 = _mm_loadu_si128(b.as_ptr().add(32) as *const __m128i);
-                let b1_01 = _mm256_set_m128i(mul3_128(b1_0), b1_0);
-                let raw2 = _mm512_inserti64x4(_mm512_castsi256_si512(b0_4), b1_01, 1);
-                let b1_23 = mul3_256(mul3_256(b1_01));
-                let b1_4 = mul3_128(_mm256_extracti128_si256::<1>(b1_23));
-                let bm = |m: u8| u32::from_le_bytes([b[48].wrapping_mul(m), b[49].wrapping_mul(m), b[50].wrapping_mul(m), b[51].wrapping_mul(m)]) as i32;
-                let qh = _mm_set_epi32(bm(27), bm(9), bm(3), bm(1));
-                let b14_qh = _mm256_set_m128i(qh, b1_4);
-                let raw3 = _mm512_inserti64x4(_mm512_castsi256_si512(b1_23), b14_qh, 1);
-
-                let mut s32 = zero;
-                s32 = _mm512_dpbusd_epi32(s32, trits_u(raw0), q8_512(y, 0));
-                s32 = _mm512_dpbusd_epi32(s32, trits_u(raw1), q8_512(y, 64));
-                s32 = _mm512_dpbusd_epi32(s32, trits_u(raw2), q8_512(y, 128));
-                s32 = _mm512_dpbusd_epi32(s32, trits_u(raw3), q8_512(y, 192));
-                let bs: i32 = y.bs.iter().map(|&v| v as i32).sum();
-                sumf += d16(&b[52..]) * y.d * (_mm512_reduce_add_epi32(s32) - bs) as f32;
-            }
-            sumf
-        }
-    }
-
-    /// IQ1_S: two 32-value blocks per 512-bit `vpdpbusd` + delta bs term.
-    pub fn dot_iq1s(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let (m7, ones, lo1) = (_mm_set1_epi16(7), _mm_set1_epi16(1), _mm_set1_epi16(1));
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(50).zip(xq) {
-                let mut sumi = zero;
-                for p in 0..4 {
-                    let (ib0, ib1) = (2 * p, 2 * p + 1);
-                    let qh0 = u16::from_le_bytes([b[34 + 2 * ib0], b[35 + 2 * ib0]]) as usize;
-                    let qh1 = u16::from_le_bytes([b[34 + 2 * ib1], b[35 + 2 * ib1]]) as usize;
-                    let g64 = |ib: usize, qh: usize, l: usize| IQ1S_GRID[b[2 + 4 * ib + l] as usize | ((qh >> (3 * l)) & 7) << 8] as i64;
-                    let g0 = _mm256_set_epi64x(g64(ib0, qh0, 3), g64(ib0, qh0, 2), g64(ib0, qh0, 1), g64(ib0, qh0, 0));
-                    let g1 = _mm256_set_epi64x(g64(ib1, qh1, 3), g64(ib1, qh1, 2), g64(ib1, qh1, 1), g64(ib1, qh1, 0));
-                    let g = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
-                    let q = q8_512(y, 64 * p);
-                    let neg = _mm512_movepi8_mask(g);
-                    let p32 = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(g), _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let ls0 = 2 * ((qh0 >> 12) & 7) as i32 + 1;
-                    let ls1 = 2 * ((qh1 >> 12) & 7) as i32 + 1;
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls0), 0xFF00, ls1);
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p32, sv));
-                }
-                let qh = _mm_loadu_si128(b[34..50].as_ptr() as *const __m128i);
-                let ls = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh, 12), m7), 1), ones);
-                let ls = _mm_sign_epi16(ls, _mm_or_si128(qh, lo1));
-                let bs = |i: usize| _mm_loadu_si128(y.bs[8 * i..].as_ptr() as *const __m128i);
-                let s = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(ls, ls), bs(0)), _mm_madd_epi16(_mm_unpackhi_epi16(ls, ls), bs(1)));
-                let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
-                let s1 = _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01)));
-                let dy = d16(b) * y.d;
-                sumf += dy * _mm512_reduce_add_epi32(sumi) as f32 + dy * 0.125 * s1 as f32;
-            }
-            sumf
-        }
-    }
-
-    /// IQ2_XXS: two 32-value blocks per 512-bit `vpdpbusd` using 64-bit sign masks from `KSIGNS_IQ2XS`.
-    pub fn dot_iq2xxs(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let ks = |aux: u32| -> u64 {
-                (KSIGNS_IQ2XS[(aux & 127) as usize] as u64)
-                    | ((KSIGNS_IQ2XS[((aux >> 7) & 127) as usize] as u64) << 8)
-                    | ((KSIGNS_IQ2XS[((aux >> 14) & 127) as usize] as u64) << 16)
-                    | ((KSIGNS_IQ2XS[((aux >> 21) & 127) as usize] as u64) << 24)
-            };
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(66).zip(xq) {
-                let mut sumi = zero;
-                for p in 0..4 {
-                    let (ib0, ib1) = (2 * p, 2 * p + 1);
-                    let g = |ib: usize, l: usize| IQ2XXS_GRID[b[2 + 8 * ib + l] as usize] as i64;
-                    let g0 = _mm256_set_epi64x(g(ib0, 3), g(ib0, 2), g(ib0, 1), g(ib0, 0));
-                    let g1 = _mm256_set_epi64x(g(ib1, 3), g(ib1, 2), g(ib1, 1), g(ib1, 0));
-                    let grid = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
-                    let aux0 = u32::from_le_bytes(b[6 + 8 * ib0..10 + 8 * ib0].try_into().unwrap());
-                    let aux1 = u32::from_le_bytes(b[6 + 8 * ib1..10 + 8 * ib1].try_into().unwrap());
-                    let neg = ks(aux0) | (ks(aux1) << 32);
-                    let q = q8_512(y, 64 * p);
-                    let p32 = _mm512_dpbusd_epi32(zero, grid, _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let (ls0, ls1) = (2 * (aux0 >> 28) as i32 + 1, 2 * (aux1 >> 28) as i32 + 1);
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls0), 0xFF00, ls1);
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p32, sv));
-                }
-                sumf += 0.125 * d16(b) * y.d * _mm512_reduce_add_epi32(sumi) as f32;
-            }
-            sumf
-        }
-    }
-
-    /// IQ3_S: two 32-value blocks per 512-bit `vpdpbusd` with zero-cost 64-bit sign mask.
-    pub fn dot_iq3s(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let shl = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
-            let h256 = _mm256_set1_epi32(256);
-            let mut sumf = 0.0f32;
-            for (b, y) in row.chunks_exact(110).zip(xq) {
-                let (qs, qh) = (&b[2..66], &b[66..74]);
-                let g256 = |ib: usize| -> __m256i {
-                    let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs[8 * ib..].as_ptr() as *const __m128i));
-                    let hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(qh[ib] as i32), shl), h256);
-                    _mm256_i32gather_epi32(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo, hi), 4)
-                };
-                let mut sumi = zero;
-                for p in 0..4 {
-                    let (ib0, ib1) = (2 * p, 2 * p + 1);
-                    let grid = _mm512_inserti64x4(_mm512_castsi256_si512(g256(ib0)), g256(ib1), 1);
-                    let sb0 = u32::from_le_bytes(b[74 + 4 * ib0..78 + 4 * ib0].try_into().unwrap()) as u64;
-                    let sb1 = u32::from_le_bytes(b[74 + 4 * ib1..78 + 4 * ib1].try_into().unwrap()) as u64;
-                    let neg = sb0 | (sb1 << 32);
-                    let q = q8_512(y, 64 * p);
-                    let p32 = _mm512_dpbusd_epi32(zero, grid, _mm512_mask_sub_epi8(q, neg, zero, q));
-                    let ls0 = 2 * ((b[106 + ib0 / 2] >> (4 * (ib0 % 2))) & 0xF) as i32 + 1;
-                    let ls1 = 2 * ((b[106 + ib1 / 2] >> (4 * (ib1 % 2))) & 0xF) as i32 + 1;
-                    let sv = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls0), 0xFF00, ls1);
-                    sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p32, sv));
-                }
-                sumf += d16(b) * y.d * _mm512_reduce_add_epi32(sumi) as f32;
-            }
-            sumf
-        }
     }
 }
 
@@ -4384,85 +3888,48 @@ mod shared_ssse3 {
     pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q8_0::<4>(row, xq) }
 }
 
-/// `STRATA_SHARED_SSSE3=0`: the shared path's plain loop instead of its SSSE3 version (same bits; A/B and fallback).
-#[allow(dead_code)]
-fn shared_ssse3_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STRATA_SHARED_SSSE3").as_deref() != Ok("0"))
-}
-
-/// Read once: `int_dot` and `int_dot4` ask per matrix, on every token and layer.
-pub(crate) fn prefer_shared_int() -> bool {
-    static PREFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PREFER.get_or_init(|| std::env::var("STRATA_CPU_SHARED_INT").as_deref() == Ok("1")
-        || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
-}
+/// Without AVX2 every integer type runs on the shared kernels.
+pub(crate) const fn prefer_shared_int() -> bool { !cfg!(target_feature = "avx2") }
 
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
-            if let Some(dot) = affine_dot1::<true>(ty) { return Some(dot); }
-        }
-        // The same path with SSSE3 where there is no AVX2 (its bits; `STRATA_SHARED_SSSE3=0` keeps the plain loop).
+        if let Some(dot) = affine_dot1::<true>(ty) { return Some(dot); }
+        // The same path with SSSE3 where there is no AVX2 (its bits).
         #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-        if shared_ssse3_on() {
-            match ty {
-                GgmlType::Q4K => return Some(shared_ssse3::dot_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot_iq2xxs),
-                GgmlType::Q8_0 => return Some(shared_ssse3::dot_q8_0),
-                GgmlType::IQ1S => return Some(shared_ssse3::dot_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot_iq1m),
-                GgmlType::Q5K => return Some(shared_ssse3::dot_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot_q6k),
-                GgmlType::IQ4NL => return Some(shared_ssse3::dot_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot_iq4xs),
-                GgmlType::Q4_0 => return Some(shared_ssse3::dot_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot_q4::<false, true>),
-                GgmlType::Q5_0 => return Some(shared_ssse3::dot_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot_q4::<true, true>),
-                GgmlType::Q2_0 => return Some(shared_ssse3::dot_q2_0),
-                GgmlType::IQ2XS => return Some(shared_ssse3::dot_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot_iq2s),
-                GgmlType::IQ3XXS => return Some(shared_ssse3::dot_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot_iq3s),
-                GgmlType::Q2K => return Some(shared_ssse3::dot_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot_q3k), _ => {}
-            }
+        match ty {
+            GgmlType::Q4K => return Some(shared_ssse3::dot_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot_iq2xxs),
+            GgmlType::Q8_0 => return Some(shared_ssse3::dot_q8_0),
+            GgmlType::IQ1S => return Some(shared_ssse3::dot_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot_iq1m),
+            GgmlType::Q5K => return Some(shared_ssse3::dot_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot_q6k),
+            GgmlType::IQ4NL => return Some(shared_ssse3::dot_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot_iq4xs),
+            GgmlType::Q4_0 => return Some(shared_ssse3::dot_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot_q4::<false, true>),
+            GgmlType::Q5_0 => return Some(shared_ssse3::dot_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot_q4::<true, true>),
+            GgmlType::Q2_0 => return Some(shared_ssse3::dot_q2_0),
+            GgmlType::IQ2XS => return Some(shared_ssse3::dot_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot_iq2s),
+            GgmlType::IQ3XXS => return Some(shared_ssse3::dot_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot_iq3s),
+            GgmlType::Q2K => return Some(shared_ssse3::dot_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot_q3k), _ => {}
         }
         if let Some(dot) = affine_dot1::<false>(ty) { return Some(dot); }
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    // Opt-in: these kernels add the block sums in a different order than the AVX2 ones, so their results differ in the
-    // last bits, and that is enough to make a drafted run and a plain greedy run pick different tokens at a near tie.
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
+    #[cfg(target_feature = "avx2")]
+    // Same bits as dot_tq_i; picked at run time, so a binary built without AVX-512 still uses it where it exists.
+    if avx2::has_avx512_tq() {
         match ty {
-            GgmlType::Q8_0 => return Some(avx512::dot_q8_0),
-            GgmlType::Q4_0 => return Some(avx512::dot_q4::<2>),
-            GgmlType::Q4_1 => return Some(avx512::dot_q4::<3>),
-            GgmlType::Q5_0 => return Some(avx512::dot_q4::<6>),
-            GgmlType::Q5_1 => return Some(avx512::dot_q4::<7>),
-            GgmlType::IQ4NL => return Some(avx512::dot_iq4nl),
-            GgmlType::IQ4XS => return Some(avx512::dot_iq4xs),
-            GgmlType::Q4K => return Some(avx512::dot_q4k),
-            GgmlType::Q6K => return Some(avx512::dot_q6k),
-            GgmlType::TQ1_0 => return Some(avx512::dot_tq1_0),
-            GgmlType::IQ1S => return Some(avx512::dot_iq1s),
-            GgmlType::IQ2XXS => return Some(avx512::dot_iq2xxs),
-            GgmlType::IQ3S => return Some(avx512::dot_iq3s),
+            GgmlType::TQK6 => return Some(avx2::dot_tq_v::<26>),
+            GgmlType::TQK7 => return Some(avx2::dot_tq_v::<30>),
             _ => {}
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_TQ_F32").is_none() {
-        // Same bits as dot_tq_i; picked at run time, so a binary built without AVX-512 still uses it where it exists.
-        if avx2::has_avx512_tq() {
-            match ty {
-                GgmlType::TQK6 => return Some(avx2::dot_tq_v::<26>),
-                GgmlType::TQK7 => return Some(avx2::dot_tq_v::<30>),
-                _ => {}
-            }
-        }
-        match ty {
-            GgmlType::TQ2T => return Some(avx2::dot_tq_i::<34>),
-            GgmlType::TQK6 => return Some(avx2::dot_tq_i::<26>),
-            GgmlType::TQK7 => return Some(avx2::dot_tq_i::<30>),
-            _ => {}
-        }
+    match ty {
+        GgmlType::TQ2T => return Some(avx2::dot_tq_i::<34>),
+        GgmlType::TQK6 => return Some(avx2::dot_tq_i::<26>),
+        GgmlType::TQK7 => return Some(avx2::dot_tq_i::<30>),
+        _ => {}
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && avx2::z::has() {
+    if avx2::z::has() {
         match ty {
             GgmlType::IQ2XXS => return Some(avx2::z::dot_iq2xxs),
             GgmlType::IQ2XS => return Some(avx2::z::dot_iq2xs),
@@ -4471,11 +3938,12 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
+    {
         if ty == GgmlType::MXFP4 { return Some(avx2::dot_mxfp4); }
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
-    // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
+    #[cfg(not(target_feature = "avx2"))]
+    {
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
     match ty {
         GgmlType::Q4K => return Some(ssse3::dot_q4k), GgmlType::Q5K => return Some(ssse3::dot_q5k),
@@ -4485,6 +3953,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         GgmlType::IQ3S => return Some(ssse3::dot_iq3s), GgmlType::IQ2S => return Some(ssse3::dot_iq2s), GgmlType::Q2_0 => return Some(ssse3::dot_q2_0), _ => {}
     }
     match ty { GgmlType::IQ2XS => Some(dot_iq2xs), GgmlType::IQ3XXS => Some(dot_iq3xxs), GgmlType::IQ4XS => Some(dot_iq4xs), GgmlType::IQ4NL => Some(dot_iq4nl), GgmlType::IQ3S => Some(dot_iq3s), GgmlType::Q6K => Some(dot_q6k), GgmlType::Q5K => Some(dot_q5k), GgmlType::Q8_0 => Some(dot_q8_0), GgmlType::IQ2XXS => Some(dot_iq2xxs), GgmlType::IQ2S => Some(dot_iq2s), GgmlType::IQ1S => Some(dot_iq1s), GgmlType::IQ1M => Some(dot_iq1m), GgmlType::Q2K => Some(dot_q2k), GgmlType::Q3K => Some(dot_q3k), GgmlType::Q4K => Some(dot_q4k), GgmlType::Q2_0 => Some(dot_q2_0), GgmlType::TQ1_0 => Some(dot_tq1_0), GgmlType::NVFP4 => Some(dot_nvfp4), GgmlType::Q4_0 => Some(dot_q4::<2>), GgmlType::Q4_1 => Some(dot_q4::<3>), GgmlType::Q5_0 => Some(dot_q4::<6>), GgmlType::Q5_1 => Some(dot_q4::<7>), _ => affine_dot1::<false>(ty) }
+    }
 }
 
 fn shared_int_by_default(ty: GgmlType) -> bool {
@@ -4500,41 +3969,25 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
-            if let Some(dot) = affine_kernel::<4, true>(ty) { return Some(dot); }
-        }
+        if let Some(dot) = affine_kernel::<4, true>(ty) { return Some(dot); }
         #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-        if shared_ssse3_on() {
-            match ty {
-                GgmlType::Q4K => return Some(shared_ssse3::dot4_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot4_iq2xxs),
-                GgmlType::Q8_0 => return Some(shared_ssse3::dot4_q8_0),
-                GgmlType::IQ1S => return Some(shared_ssse3::dot4_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot4_iq1m),
-                GgmlType::Q5K => return Some(shared_ssse3::dot4_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot4_q6k),
-                GgmlType::IQ4NL => return Some(shared_ssse3::dot4_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot4_iq4xs),
-                GgmlType::Q4_0 => return Some(shared_ssse3::dot4_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot4_q4::<false, true>),
-                GgmlType::Q5_0 => return Some(shared_ssse3::dot4_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot4_q4::<true, true>),
-                GgmlType::Q2_0 => return Some(shared_ssse3::dot4_q2_0),
-                GgmlType::IQ2XS => return Some(shared_ssse3::dot4_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot4_iq2s),
-                GgmlType::IQ3XXS => return Some(shared_ssse3::dot4_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot4_iq3s),
-                GgmlType::Q2K => return Some(shared_ssse3::dot4_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot4_q3k), _ => {}
-            }
+        match ty {
+            GgmlType::Q4K => return Some(shared_ssse3::dot4_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot4_iq2xxs),
+            GgmlType::Q8_0 => return Some(shared_ssse3::dot4_q8_0),
+            GgmlType::IQ1S => return Some(shared_ssse3::dot4_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot4_iq1m),
+            GgmlType::Q5K => return Some(shared_ssse3::dot4_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot4_q6k),
+            GgmlType::IQ4NL => return Some(shared_ssse3::dot4_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot4_iq4xs),
+            GgmlType::Q4_0 => return Some(shared_ssse3::dot4_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot4_q4::<false, true>),
+            GgmlType::Q5_0 => return Some(shared_ssse3::dot4_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot4_q4::<true, true>),
+            GgmlType::Q2_0 => return Some(shared_ssse3::dot4_q2_0),
+            GgmlType::IQ2XS => return Some(shared_ssse3::dot4_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot4_iq2s),
+            GgmlType::IQ3XXS => return Some(shared_ssse3::dot4_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot4_iq3s),
+            GgmlType::Q2K => return Some(shared_ssse3::dot4_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot4_q3k), _ => {}
         }
         if let Some(dot) = affine_kernel::<4, false>(ty) { return Some(dot); }
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
-        return match ty {
-            GgmlType::Q8_0 => Some(avx512::dot4_q8_0),
-            GgmlType::IQ4NL => Some(avx512::dot4_iq4nl),
-            GgmlType::IQ4XS => Some(avx512::dot4_iq4xs),
-            GgmlType::Q6K => Some(avx512::dot4_q6k),
-            GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r),
-            _ => default_affine4::<true>(ty),
-        };
-    }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none()
-        && (std::env::var_os("STRATA_AVX512").is_none() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
+    {
         // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
         let vl = avx2::has_avx512_vl();
         if vl && avx2::z::has() {
@@ -4546,10 +3999,8 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
         return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r), _ => default_affine4::<true>(ty) };
     }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
-        return default_affine4::<true>(ty);
-    }
+    #[cfg(not(target_feature = "avx2"))]
+    {
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
     match ty {
         GgmlType::Q4K => return Some(ssse3::dot4_q4k), GgmlType::Q5K => return Some(ssse3::dot4_q5k),
@@ -4559,6 +4010,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         GgmlType::IQ3S => return Some(ssse3::dot4_iq3s), GgmlType::IQ2S => return Some(ssse3::dot4_iq2s), GgmlType::Q2_0 => return Some(ssse3::dot4_q2_0), _ => {}
     }
     default_affine4::<false>(ty)
+    }
 }
 
 /// Eight dots of one row at once, with `int_dot`'s bits (see `int_dot4`): the grid types, whose decoding costs more
@@ -4566,7 +4018,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
 /// AVX-512VL for the registers; None elsewhere.
 pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() && avx2::has_avx512_vl() {
+    if !prefer_shared_int() && avx2::has_avx512_vl() {
         if avx2::z::has() {
             return match ty {
                 GgmlType::IQ2XXS => Some(avx2::z::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8_iq2s),
@@ -4643,19 +4095,16 @@ pub const Q2_X8_BLOCK: usize = 2368;
 /// Bytes of one Q8_0 block (32 columns) of 8 rows: d[8] as f32 (32), the values as 8 runs of 4 bytes of the 8 rows.
 pub const Q8_X8_BLOCK: usize = 288;
 
-/// Q4_K, Q6_K, Q3_K, Q2_K or Q8_0 (`ty`) rows of `w` (`rb` bytes each, a multiple of 8 rows) times every activation
-/// of `xq`, scaled by `sc`: `o[r * n + t]`, n = `xq.len()`. Each 8 rows are repacked into an L1/L2-sized tile and then
+/// Q4_K, Q6_K, Q3_K, Q2_K or Q8_0 (`ty`) rows of `w` (`rb` bytes each, a multiple of 8 rows) times every activation of
+/// `xq`, scaled by `sc`: `o[r * n + t]`, n = `xq.len()`. Each 8 rows are repacked into an L1/L2-sized tile and then
 /// read once for all the activations, so the repack costs no resident memory. The bits of the scalar dot per (row,
 /// activation), which are also those of `int_dot` and `int_dot4`. VNNI `vpdpbusd` where the CPU has AVX-512VL/VNNI,
-/// also in a binary built for x86-64-v3. False when the binary has no AVX2 kernel, `ty` is another type, or
-/// STRATA_Q4K_X8=0 (off for all types): then the caller takes its usual path.
+/// also in a binary built for x86-64-v3.
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
-    }
-    let _ = (ty, w, rb, xq, sc, o);
-    false
+    return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
+    #[cfg(not(target_feature = "avx2"))]
+    { let _ = (ty, w, rb, xq, sc, o); false }
 }
 
 /// y = t · x for every row, using the integer kernel when the type has one.
@@ -4673,11 +4122,9 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
 /// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
 #[cfg(target_feature = "avx2")]
 fn ptq1r_tiles(ty: GgmlType) -> bool {
-    ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
+    ty == GgmlType::PTQ1R && !prefer_shared_int()
 }
 
-/// True when `dot` returned by `int_dot` is the exact `avx2` kernel `target`, so fast-path dispatch respects
-/// `STRATA_SCALAR`, `STRATA_CPU_SHARED_INT`, and `STRATA_AVX512`.
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
 fn uses_avx2_dot(dot: fn(&[u8], &[Q8K]) -> f32, target: fn(&[u8], &[Q8K]) -> f32) -> bool {
@@ -4729,7 +4176,6 @@ pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &
 fn grouped_iq_dot<const N: usize>(ty: GgmlType) -> Option<AffineDot<N>> {
     #[cfg(target_feature = "avx2")]
     if !prefer_shared_int() && !avx2::has_avx512_vl()
-        && std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none()
     {
         return match ty {
             GgmlType::IQ1S => Some(avx2::dotn_iq1s),
@@ -5418,7 +4864,7 @@ fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
 /// last chunk makes the SwiGLU inputs of its tokens, which opens that expert's down chunks. The same kernels in the
 /// same order per row as `group_rows`: the bits of `expert_rows`. None where it does not apply.
 pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Option<Vec<f32>> {
-    if pairs.is_empty() || !fused_experts_supported(m, il) || std::env::var_os("STRATA_PAIR_ROWS").is_some() || m.w.g.moe.no_fused {
+    if pairs.is_empty() || !fused_experts_supported(m, il) {
         return None;
     }
     let mut scratch = MultiExpertScratch::new();
@@ -5803,7 +5249,7 @@ impl MultiExpertScratch {
     pub fn run(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> {
         let ne = m.cfg.n_embd;
         if hs.is_empty() || !fused_experts_supported(m, il) || !m.loras.is_empty()
-            || std::env::var_os("STRATA_PAIR_ROWS").is_some() || m.w.g.moe.no_fused {
+            {
             return None;
         }
         self.ys.resize(hs.len() * ne, 0.0);
@@ -5868,7 +5314,7 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
     let hr: Option<Vec<Vec<f32>>> = rot.map(|r| hs.iter().map(|h| r.rotated(h)).collect());
     let hs = hr.as_deref().unwrap_or(hs);
     // The pairs of one expert share its weight rows, including formats with only a decoder.
-    if gate.ty == up.ty && std::env::var_os("STRATA_PAIR_ROWS").is_none() {
+    if gate.ty == up.ty {
         let mut order: Vec<usize> = (0..k).collect();
         order.sort_by_key(|&p| pairs[p].1);
         let groups: Vec<&[usize]> = order.chunk_by(|&a, &b| pairs[a].1 == pairs[b].1).collect();
@@ -6477,17 +5923,6 @@ mod tests {
         }
     }
 
-    /// The shared-kernel mode is read once, so a later change of the environment does not reach the hot path.
-    #[test]
-    fn prefer_shared_int_is_read_once() {
-        let first = prefer_shared_int();
-        let flipped = if first { "0" } else { "1" };
-        unsafe { std::env::set_var("STRATA_CPU_SHARED_INT", flipped); }
-        let later = prefer_shared_int();
-        unsafe { std::env::remove_var("STRATA_CPU_SHARED_INT"); }
-        assert_eq!(first, later);
-    }
-
     /// Q8_K activations stay in -127..=127 (the scale maps the largest magnitude to 127), which the kernels that negate
     /// an activation with `_mm256_sign_epi8` (PTQ1_0, IQ2/IQ3) rely on: -128 would not negate.
     #[test]
@@ -6663,81 +6098,6 @@ mod tests {
         }
     }
 
-    /// AVX-512 VNNI+VBMI kernels match AVX2 and scalar dequantized dot, including odd-block tails.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    #[test]
-    fn avx512_dots_match_avx2_and_dequant() {
-        let mut r = 0xD1B54A32D192ED03u64;
-        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
-        let x: Vec<f32> = (0..1024).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
-        for (ty, n) in [
-            (GgmlType::Q8_0, 672),
-            (GgmlType::Q8_0, 1024),
-            (GgmlType::Q4_0, 672),
-            (GgmlType::Q4_1, 672),
-            (GgmlType::Q5_0, 672),
-            (GgmlType::Q5_1, 672),
-            (GgmlType::IQ4NL, 672),
-            (GgmlType::IQ4XS, 1024),
-            (GgmlType::Q4K, 1024),
-            (GgmlType::Q6K, 1024),
-            (GgmlType::TQ1_0, 1024),
-            (GgmlType::IQ1S, 1024),
-            (GgmlType::IQ2XXS, 1024),
-            (GgmlType::IQ3S, 1024),
-        ] {
-            let xq = quantize_q8k(&x[..n]);
-            let mut row: Vec<u8> = (0..n / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
-            let fs: &[usize] = match ty {
-                GgmlType::TQ1_0 => &[52],
-                GgmlType::Q6K => &[208],
-                GgmlType::Q4K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
-                _ => &[0],
-            };
-            for b in row.chunks_exact_mut(ty.block_bytes()) {
-                for &o in fs { b[o..o + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); }
-            }
-            let mut w = vec![0f32; n];
-            crate::quant::dequant_row(ty, &row, &mut w);
-            let want: f64 = w.iter().enumerate().map(|(i, &v)| v as f64 * (xq[i / 256].d * xq[i / 256].qs[i % 256] as f32) as f64).sum();
-            let got512 = match ty {
-                GgmlType::Q8_0 => avx512::dot_q8_0(&row, &xq),
-                GgmlType::Q4_0 => avx512::dot_q4::<2>(&row, &xq),
-                GgmlType::Q4_1 => avx512::dot_q4::<3>(&row, &xq),
-                GgmlType::Q5_0 => avx512::dot_q4::<6>(&row, &xq),
-                GgmlType::Q5_1 => avx512::dot_q4::<7>(&row, &xq),
-                GgmlType::IQ4NL => avx512::dot_iq4nl(&row, &xq),
-                GgmlType::IQ4XS => avx512::dot_iq4xs(&row, &xq),
-                GgmlType::Q4K => avx512::dot_q4k(&row, &xq),
-                GgmlType::Q6K => avx512::dot_q6k(&row, &xq),
-                GgmlType::TQ1_0 => avx512::dot_tq1_0(&row, &xq),
-                GgmlType::IQ1S => avx512::dot_iq1s(&row, &xq),
-                GgmlType::IQ2XXS => avx512::dot_iq2xxs(&row, &xq),
-                GgmlType::IQ3S => avx512::dot_iq3s(&row, &xq),
-                _ => unreachable!(),
-            };
-            let got256 = match ty {
-                GgmlType::Q8_0 => avx2::dot_q8_0(&row, &xq),
-                GgmlType::Q4_0 => avx2::dot_q4::<2>(&row, &xq),
-                GgmlType::Q4_1 => avx2::dot_q4::<3>(&row, &xq),
-                GgmlType::Q5_0 => avx2::dot_q4::<6>(&row, &xq),
-                GgmlType::Q5_1 => avx2::dot_q4::<7>(&row, &xq),
-                GgmlType::IQ4NL => avx2::dot_iq4nl(&row, &xq),
-                GgmlType::IQ4XS => avx2::dot_iq4xs(&row, &xq),
-                GgmlType::Q4K => avx2::dot_q4k(&row, &xq),
-                GgmlType::Q6K => avx2::dot_q6k(&row, &xq),
-                GgmlType::TQ1_0 => avx2::dot_tq1_0(&row, &xq),
-                GgmlType::IQ1S => avx2::dot_iq1s(&row, &xq),
-                GgmlType::IQ2XXS => avx2::dot_iq2xxs(&row, &xq),
-                GgmlType::IQ3S => avx2::dot_iq3s(&row, &xq),
-                _ => unreachable!(),
-            };
-            assert!((got512 - got256).abs() <= 1e-5 * got256.abs().max(1.0), "{} n={n}: avx512={got512} vs avx2={got256}", ty.name());
-            for got in [got512, got256] {
-                assert!(((got as f64 - want) / want.abs().max(0.05)).abs() < 1e-5, "{} n={n}: {got} vs {want} (avx512={got512}, avx2={got256})", ty.name());
-            }
-        }
-    }
 
     #[test]
     fn quantize_q8k_avx2_matches_scalar_reference() {

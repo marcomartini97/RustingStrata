@@ -7,7 +7,7 @@ use std::io::Write;
 #[test]
 fn a_closed_model_file_is_not_counted() {
     let Some(ram) = total_ram() else { return };
-    if std::env::var_os("STRATA_PRELOAD").is_some() || ram < 8 << 30 { return; }
+    if ram < 8 << 30 { return; }
     // An empty GGUF (version 3, no tensors, no keys) in a sparse file of half the RAM: one fits, two do not.
     let p = std::env::temp_dir().join(format!("strata-preload-{}.gguf", std::process::id()));
     let mut f = std::fs::File::create(&p).unwrap();

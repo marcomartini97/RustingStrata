@@ -23,47 +23,9 @@ pub(super) struct HandOut {
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
-/// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
-/// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
-/// Off by default because it is slower. A direct read moves the same bytes over the link as the copy (an expert's
-/// second 128-slot tile comes from the cache), but kernel reads reach ~11.8 GB/s against the DMA's 14.1, and blocks
-/// waiting on the bus hold the CUs that the resident experts' tiles would use. RX 9070 XT on PCIe 3.0 x16, this step loop
-/// on 10 GB of Qwen3.8-Flash-Next UD-IQ4_XS experts with a 4096-token chunk's slot counts: 2.91 ms a step staged,
-/// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
-/// staged, 894/892 in place. The logits are bit-identical either way.
-static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
-static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
-
-/// `STRATA_STAGE_EARLY=N`: stage up to N of the next layer's predicted missed experts while its mixer runs (HIP: on a
-/// copy queue of its own, see `hip::STAGE_EARLY`) instead of the three sections (48 experts). The sections past the first `STAGE_GROUPS` live in the slab,
-/// so `--chunk dynamic` lends expert slots for them only while a prompt's buffer is grown. Unset: as before.
-static STAGE_EARLY: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(||
-    std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0));
-
-/// `STRATA_STAGE_EARLY_SCALE=1`: N is the window at a 16384-token chunk and scales with the chunk's tokens, as the
-/// mixer's time does (a 4096-token chunk stages N / 4), so a short mixer is not left waiting on copies.
-static STAGE_EARLY_SCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
-    std::env::var_os("STRATA_STAGE_EARLY_SCALE").is_some_and(|v| v != "0"));
-
-/// Chunks below this keep the three sections: a resting buffer does not pay slab bytes for the early window.
-const EARLY_MIN_CHUNK: usize = 1024;
-
-/// Experts the early window holds for a chunk of `t` tokens (`STRATA_STAGE_EARLY`), at least the three sections.
-fn early_window(n: usize, t: usize) -> usize {
-    let n = if *STAGE_EARLY_SCALE { n * t / 16384 } else { n };
-    n.max(STAGE_GROUPS * STAGE)
-}
-
-/// Staging sections for a buffer of `chunk` tokens.
-fn stage_groups(chunk: usize) -> usize {
-    match *STAGE_EARLY {
-        Some(n) if chunk >= EARLY_MIN_CHUNK => early_window(n, chunk).div_ceil(STAGE),
-        _ => STAGE_GROUPS,
-    }
-}
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
@@ -121,7 +83,6 @@ struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usi
 
 pub(super) struct Scratch {
     pub chunk: usize,
-    /// `STRATA_PLE_TILE` rows a PLE slice (0: the whole chunk, today's layout and behaviour).
     pub ple_rows: usize,
     lay: Lay,
     slab: Buf,
@@ -132,7 +93,7 @@ pub(super) struct Scratch {
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
-    /// The first `STAGE_GROUPS` staging sections; sections past them (`STRATA_STAGE_EARLY`) are in the slab.
+    /// The first `STAGE_GROUPS` staging sections; sections past them are in the slab.
     staging: Buf,
     /// Staging sections in all, the bytes of one, and the slab byte offset of section `STAGE_GROUPS`.
     groups: usize,
@@ -143,7 +104,7 @@ pub(super) struct Scratch {
 struct Plan { lay: Lay, total: usize, ple_rows: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize, groups: usize, sec: usize, stage_off: usize }
 
 fn plan(m: &Model, chunk: usize) -> Plan {
-    let ple_rows = if m.cfg.hc_n > 0 { std::env::var("STRATA_PLE_TILE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) } else { 0 };
+    let ple_rows = if m.cfg.hc_n > 0 { 0 } else { 0 };
     plan_with(m, chunk, ple_rows)
 }
 
@@ -181,14 +142,10 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-    // STRATA_PLE_TILE=N: the PLE temporaries (`pk pq pg pn pv`) hold N rows of a slice, not the whole chunk, so the
-    // shared region they alias is sized by the mixer/FFN or by the PLE slice, whichever is larger. 0 = off.
     if c.hc_n > 0 {
-        // PLE finishes before hc_read, so its work space only needs to cover the
-        // larger of the two operations. In ple(), the raw key (xn) dies at the
-        // first norm. The gate can reuse it, then the conv norm can reuse pk.
-        // Keep the embedding, mixer output and injection weights outside both.
-        // STRATA_PLE_TILE shrinks the PLE side to `pt` rows; hc_read keeps the whole chunk.
+        // PLE finishes before hc_read, so its work space only needs to cover the larger of the two operations. In
+        // ple(), the raw key (xn) dies at the first norm. The gate can reuse it, then the conv norm can reuse pk. Keep
+        // the embedding, mixer output and injection weights outside both.
         let pt = if ple_rows == 0 { chunk } else { ple_rows.min(chunk).max(crate::cpu_worker::TMAX.min(chunk)).max(1) };
         xn = base;
         lo = xn + hd * chunk;
@@ -214,7 +171,7 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     let sec = STAGE * stage_bytes;
-    let groups = if c.is_moe() { stage_groups(chunk) } else { STAGE_GROUPS };
+    let groups = STAGE_GROUPS;
     // The early window's sections past the first three, at the end of the slab on a 256-byte boundary.
     let stage_off = 4 * total.next_multiple_of(64);
     if groups > STAGE_GROUPS { total = (stage_off + (groups - STAGE_GROUPS) * sec).div_ceil(4); }
@@ -245,7 +202,7 @@ impl Scratch {
 
     fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
         if p.ple_rows > 0 && chunk > 0 {
-            crate::say!("prefill slab: {} bytes per token ({} KB), PLE tiled in {} rows a slice (STRATA_PLE_TILE)",
+            crate::say!("prefill slab: {} bytes per token ({} KB), PLE tiled in {} rows a slice",
                 p.total * 4 / chunk, p.total * 4 / chunk >> 10, p.ple_rows.min(chunk));
         }
         Ok(Scratch {
@@ -350,14 +307,12 @@ impl GpuModel<'_> {
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
-        // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
-        // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
-        let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let every = 0;
         let nchunks = tokens.len().div_ceil(chunk);
         // The n-gram (PLE) table is not preloaded, so each prompt reads its rows from the drive. Queue the whole
         // prompt's rows on a `Prefetch` thread, `PLE_AHEAD_BATCH` tokens a batch in order, so they arrive while the chunks run
-        // instead of one page fault per row at the start of each chunk. STRATA_PLE_AHEAD=0 turns it off.
-        let ple_pre = (self.ple_ring.is_some() && std::env::var("STRATA_PLE_AHEAD").map_or(true, |v| v != "0")).then(|| {
+        // instead of one page fault per row at the start of each chunk.
+        let ple_pre = (self.ple_ring.is_some()).then(|| {
             let pre = crate::weights::Prefetch::start();
             for rs in self.m.ple_page_batches(self.ple_prev, tokens) {
                 if rs.is_empty() { break; }
@@ -393,13 +348,9 @@ impl GpuModel<'_> {
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
-    /// Whether `prefill_with` may pipeline this prompt over the parts of a `--device` split: one request
-    /// (`--parallel 1`, so `between` has no other slot to decode), a text prompt of two or more chunks, no
-    /// `STRATA_PF_ADAPT`, no DFlash draft. `STRATA_PF_PIPE=0` turns it off.
     fn pipe_ok(&self, every: usize, nchunks: usize) -> bool {
         self.next.is_some() && nchunks > 1 && every == 0 && self.slots() == 1 && self.pf_mrope.is_none()
             && self.parts().all(|p| p.dflash.is_none() && p.pf.is_some())
-            && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0")
     }
 
     /// Pipelined prefill over a `--device` split: each part runs on its own thread, and a part starts chunk k + 1
@@ -416,15 +367,14 @@ impl GpuModel<'_> {
         let mut nx = self.next.take();
         while let Some(mut b) = nx { nx = b.next.take(); b.rope_offset = ro; rest.push(b); }
         let n = rest.len();
-        // Two pinned hand-off buffers per hop, kept on the receiving part and reused (`STRATA_PF_PINNED=0`: Vecs).
-        // A sender takes a free one from the hop's return channel, the receiver gives it back once its upload is done.
+        // Two pinned hand-off buffers per hop, kept on the receiving part and reused. A sender takes a free one from
+        // the hop's return channel, the receiver gives it back once its upload is done.
         let cap = self.pf.as_ref().unwrap().chunk * self.m.cfg.hc_n.max(1) * self.m.cfg.n_embd;
-        let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
         let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
         for part in rest.iter_mut() {
             if part.hand.iter_mut().any(|b| b.f32s().len() < cap) { part.hand.clear(); }
             // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
-            while pinned && part.hand.len() < 2 {
+            while true && part.hand.len() < 2 {
                 let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
                 part.hand.push(b);
             }
@@ -638,7 +588,7 @@ impl GpuModel<'_> {
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
-        // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
+        // Why a request reused nothing (the caller reports only the count): one line per request at --verbose.
         crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
             tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
@@ -851,30 +801,14 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
-        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
-        // STRATA_QSA_GATHER/default policy.
+        // QSA gather is selected per eligible prompt position.
         let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
-        let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
-        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
-        // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
-        // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
-        let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
-        let mut tr = String::new();
-        let probe = |tr: &mut String, what: &str, b: &Buf, o: u64, w: usize, rows: usize| -> anyhow::Result<()> {
-            if !trace { return Ok(()); }
-            let v: Vec<f32> = g.get(b, ((o - b.addr()) / 4) as usize, rows * w)?;
-            let max = v.iter().filter(|a| a.is_finite()).fold(0f32, |m, a| m.max(a.abs()));
-            tr.push_str(&format!(" {what} {max:.2e}"));
-            if let Some(i) = v.iter().position(|a| !a.is_finite()) { tr.push_str(&format!(" (non-finite row {})", i / w)); }
-            Ok(())
-        };
+        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none());
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read h read its rotation (`hm`, region
         // hr), except ssm_beta and ssm_alpha; the attention and ssm_out outputs and the SwiGLU output are rotated
         // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
@@ -894,17 +828,14 @@ impl GpuModel<'_> {
             if cache.layer(il).is_none() { return Vec::new(); }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = STAGE_EARLY.map_or(pf.groups * STAGE, |n| early_window(n, t).min(pf.groups * STAGE)) as f64 * utilization;
+            let window = (pf.groups * STAGE) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
             cold.truncate(gpu_share.min(window.round() as usize));
             cold.sort_unstable();
             cold
         };
-        // Returns a copy mark per staged group when `STRATA_STAGE_EARLY` is set: the step that reads group j waits for
-        // mark j only, so the resident experts' GEMMs start while the later groups still copy.
-        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<Vec<usize>> {
-            let mut marks = Vec::new();
-            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(marks); };
+        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
+            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
                     for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -918,11 +849,10 @@ impl GpuModel<'_> {
                             i += run.len();
                         }
                     }
-                    if STAGE_EARLY.is_some() { marks.push(g.copy_mark()?); }
                 }
                 Ok(())
             })?;
-            Ok(marks)
+            Ok(())
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
@@ -934,14 +864,14 @@ impl GpuModel<'_> {
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-            let (early, early_marks) = if let Some(ahead) = ahead.take() {
+            let early = if let Some(ahead) = ahead.take() {
                 ahead
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
                 let experts = plan_early(cache, il, t, cpu_frac, early_utilization, false);
-                let marks = stage_early(cache, il, &experts)?;
-                (experts, marks)
+                stage_early(cache, il, &experts)?;
+                experts
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
@@ -1073,10 +1003,6 @@ impl GpuModel<'_> {
                         g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
                     })?;
                     g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?;
-                    probe(&mut tr, "qkv", &pf.slab, at(l.a), channels, t)?;
-                    probe(&mut tr, "conv", &pf.slab, at(l.c), channels, t)?;
-                    probe(&mut tr, "beta", &pf.slab, eb, nv, t)?;
-                    probe(&mut tr, "alpha", &pf.slab, eg, nv, t)?;
                     let scan = || -> anyhow::Result<()> {
                         let scale = 1.0 / (dk as f32).sqrt();
                         match rows {
@@ -1097,9 +1023,6 @@ impl GpuModel<'_> {
                     } else {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
-                    probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
-                    probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
-                    probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
                     let ox = rot(at(l.d), c.ssm_d_inner, perm, t)?;
@@ -1160,9 +1083,9 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
-                    // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
-                    // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
-                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
+                    // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output rows
+                    // (row 0 of `x` took the last hidden state above).
+                    if il == c.n_layer && qsa.is_none() { g.kick()?; continue; }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
@@ -1217,17 +1140,12 @@ impl GpuModel<'_> {
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
-                    probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
-                    probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
-                    probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
-                    probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     let ox = rot(at(l.d), nh * hd, 0, t)?;
                     g.gemm_dense(o, t, ox, nh * hd, mx, ne, mact)?;
                     self.add_dense_lora(o, ox, 0, mx, t)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
-            probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
                 let s = c.mhc_streams;
                 let md = s * ne;
@@ -1257,7 +1175,6 @@ impl GpuModel<'_> {
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                     g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
-                    probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
                     if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                     if let Some((mk, _, mhc_f)) = &ly.mhc {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
@@ -1302,14 +1219,12 @@ impl GpuModel<'_> {
                         None => (0, 0),
                     };
                     pp.mark(&**g, pf_prof::MOE_SHARED)?;
-                    probe(&mut tr, "router", &pf.slab, at(l.rl), c.n_expert, t)?;
-                    probe(&mut tr, "weights", &pf.slab, at(l.wts), k, t)?;
                     let ids = g.get::<i32>(&pf.ints, 0, t * k)?;
                     // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
                     if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
                         anyhow::bail!("prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}; \
-                            lower --chunk (for example --chunk 1024) or --ctx, and try STRATA_NAN_TRACE=1 for a non-finite hidden state", self.pos);
+                            lower --chunk (for example --chunk 1024) or --ctx; --trace shows where the values stop being finite", self.pos);
                     }
                     if let Some((timer, cpu_time)) = pending_timing.take() {
                         self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
@@ -1400,18 +1315,10 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let half = |j: usize| pf.section(j % pf.groups);  // group j's section: buffer and offset
                     let ne0 = early_runs.len();
-                    let npin: Option<Vec<u64>> = if *ZERO_COPY {
-                        MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
-                    } else { None };
                     let slot_at = |j: usize, i: usize| { let (b, o) = half(j); lx.mats.each_ref().map(|m| b.addr() + (o + STAGE * m.off + i * m.bytes) as u64) };
-                    // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
-                    // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
-                    // in their slots.
+                    // The addresses of a run's experts in their staging slots.
                     let run_at = |j: usize, run: &[(usize, usize)]| -> Vec<(usize, [u64; 3])> {
-                        run.iter().map(|&(e, i)| (e, match &npin {
-                            Some(b) if j >= ne0 => [0, 1, 2].map(|mi| b[mi] + (e * lx.mats[mi].bytes) as u64),
-                            _ => slot_at(j, i),
-                        })).collect()
+                        run.iter().map(|&(e, i)| (e, slot_at(j, i))).collect()
                     };
                     let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
                         .map(|(j, run)| run_at(j, run))
@@ -1480,10 +1387,8 @@ impl GpuModel<'_> {
                     // Groups the layer start staged already (`early`): their copies are not repeated.
                     let pre_staged = |j: usize| j < ne0;
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    // With per-group marks (`STRATA_STAGE_EARLY`) each step waits for its own early group instead.
-                    if !early.is_empty() && early_marks.is_empty() { g.copy_join()?; }
+                    if !early.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
-                        if npin.is_some() { return Ok(()); }
                         let grp = &staged[j];
                         for (name, mat) in MATS.iter().zip(&lx.mats) {
                             let w = self.m.w.layer(il, name)?;
@@ -1522,12 +1427,7 @@ impl GpuModel<'_> {
                         }
                         let mut gate_flags = MOE_GATE_X;
                         pp.mark(&**g, pf_prof::MOE_SETUP)?;
-                        for (s, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
-                            // Step s runs staged group s - 2: an early one waits for its copy mark.
-                            if let Some(&m) = s.checked_sub(2).filter(|&j| j < ne0).and_then(|j| early_marks.get(j)) { g.copy_wait(m)?; }
-                            // A copy into a section whose early group was dropped as unused (past ne0) waits for that
-                            // early copy first, so the two queues never write one section at once.
-                            if let Some(&m) = cp.filter(|&j| !pre_staged(j)).map(|j| j % pf.groups).filter(|&k| k >= ne0).and_then(|k| early_marks.get(k)) { g.copy_wait(m)?; }
+                        for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
@@ -1578,13 +1478,6 @@ impl GpuModel<'_> {
                     }
                     pp.mark(&**g, pf_prof::MOE_SHARED_DOWN)?;
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
-                    probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
-                    probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;
-                    if shared.is_some() {
-                        probe(&mut tr, "shared_gate_up", &pf.slab, at(l.shg), c.n_ff_shexp, t)?;
-                        probe(&mut tr, "shared_down", &pf.slab, at(l.shy), ne, t)?;
-                        probe(&mut tr, "shared_gate", &pf.slab, at(l.sg), 1, t)?;
-                    }
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
                     if early_enabled && c.hadamard.is_none()
@@ -1592,8 +1485,8 @@ impl GpuModel<'_> {
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        let marks = stage_early(cache, il + 1, &experts)?;
-                        ahead = Some((experts, marks));
+                        stage_early(cache, il + 1, &experts)?;
+                        ahead = Some(experts);
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
                     // (expert -1 here) come from `expert_rows` with their delta added.
@@ -1613,8 +1506,6 @@ impl GpuModel<'_> {
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;
-            probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
-            if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
@@ -1651,18 +1542,6 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
-        } else if fill && hc_step {
-            // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
-            // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
-            // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
-            if self.pos > 0 { self.mtp_run(&toks[..1], self.x.addr(), false)?; }
-            let tm = self.tmax();
-            for (off, ch) in toks[1..].chunks(tm).enumerate() {
-                self.gpu.dtod(&self.pf.as_ref().unwrap().slab, 4 * off * tm * d, &self.x, 0, 4 * ch.len() * d)?;
-                self.mtp_run(ch, self.x.addr(), false)?;
-            }
-            let pf = self.pf.as_ref().unwrap();
-            self.gpu.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
         } else {
             if let Some(mh) = self.mtp.as_mut().filter(|_| fill) { mh.pos += t; }
             // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).

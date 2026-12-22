@@ -229,8 +229,7 @@ fn unloaded_raon_keeps_its_effective_context() {
     }
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model", "tiny.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--threads", "2"])
-        .env("STRATA_DS_GPU", "0")
+        .args(["serve", "--model", "tiny.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--threads", "2", "--backend", "cpu"])
         .current_dir(&dir).spawn().unwrap(), dir);
     let http: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(5))).build().into();
     let health = || -> Option<serde_json::Value> {

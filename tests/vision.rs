@@ -640,7 +640,7 @@ fn embedded_vision_tower() {
 fn deepseek41v_projector() {
     let Some(path) = std::env::var_os("STRATA_DS_MMPROJ") else { return };
     let p = VisionProjector::open(Path::new(&path)).unwrap();
-    if std::env::var_os("STRATA_IMAGE_MIN_TOKENS").is_none() && std::env::var_os("STRATA_IMAGE_MAX_TOKENS").is_none() {
+    {
         let small = p.preprocess(&rusting_strata::vision::Rgb::new(192, 192)).unwrap();
         assert_eq!((small.width, small.height), (546, 546));
         assert_eq!(p.count_tokens(192, 192).unwrap(), (184, 1));

@@ -149,9 +149,6 @@ impl CpuWorker {
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
-        // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
-        // worker reading experts from a cold drive would (tests the combines that give up).
-        let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
         // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
@@ -169,9 +166,8 @@ impl CpuWorker {
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
-            let fused_enabled = !m.w.g.moe.no_fused;
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
-                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+                .map(|il| crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
             let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
             let mut route_words = Vec::new();
@@ -297,7 +293,6 @@ impl CpuWorker {
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
                     // mailbox through the BAR): y before DONE, and DONE out now.
-                    if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
                     fence(Ordering::SeqCst);
                     unsafe { AtomicU32::from_ptr(at(DONE)) }.store(seq, Ordering::Release);
                     fence(Ordering::SeqCst);
@@ -453,11 +448,7 @@ fn read_missed_y_from_host(
 
 fn wait_timeout() -> Duration {
     const DEFAULT_MS: u64 = 30_000;
-    let ms = std::env::var("STRATA_CPU_WAIT_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MS);
+    let ms = DEFAULT_MS;
     Duration::from_millis(ms)
 }
 

@@ -54,7 +54,7 @@ impl Class {
 struct Card {
     card: usize,
     classes: Vec<Class>,
-    /// Most bytes the slots may take (`STRATA_NEMO_GPU_EXPS`).
+    /// Most bytes the slots may take.
     limit: usize,
 }
 
@@ -66,8 +66,7 @@ pub(super) struct Vram {
     reserve: usize,
     /// Images being encoded: no growth meanwhile.
     held: usize,
-    /// Free the RAM of the experts in VRAM. Not with drafts, whose verifier reads experts from RAM, nor with
-    /// `STRATA_NEMO_KEEP_RAM=1`.
+    /// Free the RAM of the experts in VRAM.
     free_ram: bool,
     pub(super) swaps: usize,
 }
@@ -130,12 +129,11 @@ impl Vram {
                 }
             }
         }
-        let mib = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
         (!by_card.is_empty()).then(|| Self {
             cards: by_card, tables, n_expert,
-            reserve: mib("STRATA_NEMO_VRAM_RESERVE_MIB").unwrap_or(RESERVE) + dev::max_margin(),
+            reserve: RESERVE + dev::max_margin(),
             held: 0, swaps: 0,
-            free_ram: free_ram && std::env::var("STRATA_NEMO_KEEP_RAM").as_deref() != Ok("1"),
+            free_ram: free_ram,
         })
     }
 

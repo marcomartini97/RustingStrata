@@ -1,5 +1,5 @@
 //! Inkling 2 decode attention on a quantized KV cache (CUDA). Its own process: the kernel module is compiled per KV
-//! format, and the kernel choice is read from the environment when the `Gpu` is made.
+//! format, and the kernel choice is read from the settings when the `Gpu` is made.
 mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
@@ -19,17 +19,10 @@ fn hash32(v: &[f32]) -> u64 {
     h
 }
 
-/// A `Gpu` whose K and V caches are both `kv`, with the fast Inkling kernels on or off and the scalar decode
-/// attention kept or not.
-fn open(kv: &str, fast: bool, old: bool) -> Option<Gpu> {
-    unsafe {
-        std::env::set_var("STRATA_KV_K", kv);
-        std::env::set_var("STRATA_KV_V", kv);
-        std::env::set_var("STRATA_KV", kv);
-        if kv == "q8" { std::env::set_var("STRATA_KV_Q8", "1"); } else { std::env::remove_var("STRATA_KV_Q8"); }
-        std::env::set_var("STRATA_DS_FAST_KERNELS", if fast { "1" } else { "0" });
-        if old { std::env::set_var("STRATA_DS_ATTN_OLD", "1"); } else { std::env::remove_var("STRATA_DS_ATTN_OLD"); }
-    }
+/// A `Gpu` whose K and V caches are both `kv`, with the fast Inkling kernels (of more than one card) on or off.
+fn open(kv: &str, fast: bool) -> Option<Gpu> {
+    common::set_kv(kv, kv);
+    rusting_strata::settings::update(|s| s.devices = if fast { vec![0, 0] } else { vec![0] });
     match Gpu::new(0) {
         Ok(g) => Some(g),
         Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: no CUDA device: {e:#}"); None }
@@ -82,8 +75,6 @@ f16 6 2 64 0d1fd51b15e2905c
 f16 6 2 128 e41e6d30e1e5c8ff
 f16 24 8 128 6c36f406efbdd7d5
 q8 6 2 64 4a08be494886397d
-q8 6 2 128 b13de7ff0ec52979
-q8 24 8 128 0eb3d0b98579a40d
 q4 6 2 64 dabab8fd920d91dd
 q4 6 2 128 f2b4e702575ec505
 q4 24 8 128 d99eb35528c031dd
@@ -103,11 +94,12 @@ fn ink_attn_scalar_keeps_the_bytes_of_main() {
     let steps = [Step::At(200, 199), Step::At(200, 37), Step::At(70, 69), Step::At(1, 0), Step::Pos(137, 192), Step::Pos(437, 200)];
     let mut diff = vec![];
     for kv in ["f16", "q8", "q4", "q2"] {
-        // Q8 HD128 is enabled by default; keep this reference explicitly on scalar.
-        let Some(g) = open(kv, false, true) else { return };
+        // Q8 with 128 dimensions has its own kernel, which inkling2_q8_attention.rs checks.
+        let shapes = &shapes[..if kv == "q8" { 1 } else { 3 }];
+        let Some(g) = open(kv, false) else { return };
         let rows: Vec<_> = MAIN_REFERENCE.lines().filter(|l| l.starts_with(kv)).collect();
         assert_eq!(rows.len(), shapes.len(), "{kv}: one reference line a shape");
-        for (line, (nh, nkv, hd)) in rows.iter().zip(shapes) {
+        for (line, &(nh, nkv, hd)) in rows.iter().zip(shapes) {
             let got = format!("{kv} {nh} {nkv} {hd} {:016x}", hash32(&decode(&g, nh, nkv, hd, 16, 200, &steps)));
             eprintln!("{got}");
             if got != *line { diff.push(format!("{got} (main: {line})")); }
@@ -124,8 +116,8 @@ fn ink_attn_scalar_keeps_the_bytes_of_main() {
 #[test]
 fn ink_attn_128_q4_matches_scalar() {
     let _gpu = common::gpu_lock();
-    let Some(scalar) = open("q4", true, true) else { return };
-    let Some(tile) = open("q4", true, false) else { return };
+    let Some(scalar) = open("q4", false) else { return };
+    let Some(tile) = open("q4", true) else { return };
     let (hd, ring) = (128usize, 300usize);
     let steps = [Step::At(300, 299), Step::At(300, 37), Step::At(129, 128), Step::At(128, 127), Step::At(100, 99), Step::At(1, 0),
                  Step::Pos(137, 192), Step::Pos(128, 192), Step::Pos(10, 300), Step::Pos(437, 300)];

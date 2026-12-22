@@ -26,15 +26,7 @@ fn hash16(v: &[u16]) -> u64 {
     for x in v { for b in x.to_le_bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); } }
     h
 }
-fn set_kv(k: &str, v: &str) {
-    unsafe {
-        std::env::set_var("STRATA_KV_K", k);
-        std::env::set_var("STRATA_KV_V", v);
-        std::env::set_var("STRATA_KV", if k == v { k } else { "q4" });
-        if k == "q8" || v == "q8" { std::env::set_var("STRATA_KV_Q8", "1"); }
-        else { std::env::remove_var("STRATA_KV_Q8"); }
-    }
-}
+use common::set_kv;
 
 /// Cache bytes, prefill output and decode output of f16/q8/q4/q2 for four (nh, nkv, hd) shapes.
 /// Each line is `mode nh nkv hd k_hash v_hash prefill_hash decode_hash` from main @ bbd57c2.

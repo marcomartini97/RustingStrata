@@ -13,6 +13,18 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
 
 pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+/// SiTU-GLU: `(gate_beta * tanh(g / gate_beta) * sigmoid(g)) * (value_beta * tanh(v / value_beta))`.
+pub fn situ_glu(g: f32, v: f32, gate_beta: f32, value_beta: f32) -> f32 {
+    (gate_beta * (g / gate_beta).tanh() * sigmoid(g)) * (value_beta * (v / value_beta).tanh())
+}
+/// The `n` best of `scored` (score, index): highest score first, the lower index on a tie. Returns the indices.
+pub fn top_n(mut scored: Vec<(f32, u32)>, n: usize) -> Vec<u32> {
+    if scored.len() > n {
+        scored.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(n);
+    }
+    scored.into_iter().map(|s| s.1).collect()
+}
 pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
 
 pub fn softmax(x: &mut [f32]) {

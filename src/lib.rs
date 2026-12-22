@@ -11,6 +11,7 @@ pub static CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub fn ctx_limit(trained: usize) -> usize {
     match CTX.load(std::sync::atomic::Ordering::Relaxed) { 0 => trained, n => n }
 }
+pub mod settings;
 pub mod config;
 pub mod kazet;
 pub mod gguf;

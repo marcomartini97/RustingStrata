@@ -47,11 +47,6 @@ unsafe impl Sync for ZstdLib {}
 impl ZstdLib {
     fn load() -> anyhow::Result<Self> {
         let mut names: Vec<String> = Vec::new();
-        if let Ok(p) = std::env::var("STRATA_ZSTD")
-            && !p.trim().is_empty()
-        {
-            names.push(p);
-        }
         #[cfg(target_os = "linux")]
         names.extend(["libzstd.so.1", "libzstd.so", "/usr/lib/libzstd.so.1", "/usr/lib64/libzstd.so.1"].map(String::from));
         #[cfg(target_os = "macos")]
@@ -98,7 +93,7 @@ impl ZstdLib {
             }
         }
         bail!(
-            "reading .strata files requires libzstd (tried: {}); install zstd or set STRATA_ZSTD to the library path ({})",
+            "reading .strata files requires libzstd (tried: {}); install zstd ({})",
             names.join(", "),
             last.unwrap_or_default()
         )

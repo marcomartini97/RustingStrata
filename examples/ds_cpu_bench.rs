@@ -4,7 +4,6 @@
 //!     cargo run --release --example ds_cpu_bench -- [types, default Q4_K,IQ2_XXS] [threads, default all] [tokens per expert, default 8] [n_embd, default 4096] [expert FFN, default 2048]
 //! Prints, per quant type: one-thread dot rate, the decode expert step (6 experts on one token) as three separate
 //! matvecs per expert and as two fused passes, and the prefill step (every expert of a chunk on its tokens).
-//! Set STRATA_AVX512=1 to time the AVX-512 kernels of a binary built with them.
 //! Set STRATA_BENCH_GAP_US=300 to idle 300 us before each timed run (the GPU part of a layer) and print the mean.
 use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
 use rusting_strata::quant::GgmlType;
@@ -40,7 +39,7 @@ fn main() {
     // DeepSeek-V3/R1 shapes: 7168 2048.
     let nn: usize = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(4096);
     let ff: usize = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(2048);
-    println!("threads {} avx512 {}", rayon::current_num_threads(), std::env::var_os("STRATA_AVX512").is_some());
+    println!("threads {}", rayon::current_num_threads());
     let mut r = 0x9E3779B97F4A7C15u64;
     let x: Vec<f32> = (0..nn).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
     for ty in types {

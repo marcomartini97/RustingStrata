@@ -1,15 +1,16 @@
 //! Hy4-flash forward, mirroring llama.cpp `src/models/hy-v4-flash.cpp` (trace names are its callback names, so
-//! `STRATA_DS_DUMP` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
+//! `--dump` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! ponytail: the attention scores and the Engram projection of a chunk still run on the CPU one position at a time;
 //! a GPU kernel for the scores is the next step when prompt speed matters more.
 use super::Hy4Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, vec_f32};
-use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w, swiglu_clamp};
+use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
+use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w};
+use crate::engine::moe::{Act, Balance, Ffn, Moe, route_sigmoid};
 use crate::gguf::Gguf;
-use crate::quant::GgmlType;
+use crate::ops::sigmoid;
 use crate::weights::dot;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rayon::prelude::*;
 
 /// Epsilon of every Engram norm (FLT_EPSILON).
@@ -30,20 +31,10 @@ struct Engram<'a> {
     pre_gamma: Vec<f32>,
 }
 
-enum Ffn<'a> {
-    Dense { gate: Mat<'a>, up: Mat<'a>, down: Mat<'a> },
-    Moe {
-        gate_inp: Mat<'a>,
-        bias: Vec<f32>,
-        gexps: Mat<'a>,
-        uexps: Mat<'a>,
-        dexps: Mat<'a>,
-        routed_down: Mat<'a>,
-        routed_up: Mat<'a>,
-        gate_sh: Mat<'a>,
-        up_sh: Mat<'a>,
-        down_sh: Mat<'a>,
-    },
+enum FfnBlock<'a> {
+    Dense(Ffn<'a>),
+    /// The router and the shared expert read the full-width input, the routed experts the latent one of `down`.
+    Moe { moe: Moe<'a>, down: Mat<'a>, up: Mat<'a> },
 }
 
 /// kpool indexer of a sparse layer: picks the groups of earlier positions the layer attends.
@@ -78,7 +69,7 @@ struct Layer<'a> {
     post_attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     post_ffw_norm: Vec<f32>,
-    ffn: Ffn<'a>,
+    ffn: FfnBlock<'a>,
     engram: Option<Engram<'a>>,
     rope: Rope,
     nh: usize,
@@ -99,83 +90,9 @@ pub struct Hy4Model<'a> {
     idx_open: Vec<Vec<f32>>,
     idx_pools: Vec<Vec<f32>>,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
-    cpu_share: std::cell::Cell<f32>,
+    balance: Balance,
     pub toks: Vec<u32>,
     pub trace: bool,
-}
-
-/// A table that is only read row by row: never uploaded (the Engram table is 36 GB).
-pub(crate) fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
-    let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
-    Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows: t.dims[1] as usize, cols: t.dims[0] as usize, cpu: false, gpu: None, scale: 1.0, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
-}
-
-pub(crate) fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-pub(crate) fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
-}
-
-fn act(gate: f32, up: f32, limit: f32) -> f32 {
-    if limit > 1e-6 { swiglu_clamp(gate, up, limit) } else { silu(gate) * up }
-}
-
-/// Weighted sum of the listed experts' outputs, `(gate, up, down, weight)` each, for the latent input `x`. Experts
-/// that share a GPU run as two batched round trips; otherwise each matvec runs where its matrix lives.
-pub(crate) fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], clamp: f32, nl: usize) -> Vec<f32> {
-    let mut mix = vec![0f32; nl];
-    let Some(first) = list.first() else { return mix };
-    let (k, nf) = (list.len(), first.0.rows);
-    let batched = list.iter().all(|e| e.0.gpu.is_some()).then(|| {
-        let gu: Vec<Mat> = list.iter().map(|e| e.0).chain(list.iter().map(|e| e.1)).collect();
-        let y = matvec_many_opt(&gu, x, 0)?;
-        let a: Vec<f32> = (0..k * nf).map(|i| act(y[i], y[k * nf + i], clamp)).collect();
-        matvec_many_opt(&list.iter().map(|e| e.2).collect::<Vec<_>>(), &a, nf)
-    }).flatten();
-    match batched {
-        Some(dy) => {
-            for (i, e) in list.iter().enumerate() {
-                for j in 0..nl { mix[j] += e.3 * dy[i * nl + j]; }
-            }
-        }
-        None => {
-            // Host experts: every gate and up row in one parallel pass, then every down row in another (the dots of
-            // `Mat::matvec`, so the same bits): two pool wake-ups a layer instead of three an expert.
-            let gu: Vec<Mat> = list.iter().flat_map(|e| [e.0, e.1]).collect();
-            if let Some(y) = crate::deepseek::mat::matvec_many_cpu_shared(&gu, x) {
-                let a: Vec<Vec<f32>> = y.chunks_exact(2 * nf).map(|c| c[..nf].iter().zip(&c[nf..]).map(|(g, u)| act(*g, *u, clamp)).collect()).collect();
-                let downs: Vec<Mat> = list.iter().map(|e| e.2).collect();
-                if let Some(dy) = crate::deepseek::mat::matvec_many_cpu(&downs, &a.iter().map(|a| a.as_slice()).collect::<Vec<_>>()) {
-                    for (e, d) in list.iter().zip(dy.chunks_exact(nl)) {
-                        for j in 0..nl { mix[j] += e.3 * d[j]; }
-                    }
-                    return mix;
-                }
-            }
-            let (mut gy, mut uy, mut dy) = (vec![0f32; nf], vec![0f32; nf], vec![0f32; nl]);
-            for (g, u, d, w) in list {
-                g.matvec(x, &mut gy);
-                u.matvec(x, &mut uy);
-                for (g, u) in gy.iter_mut().zip(&uy) { *g = act(*g, *u, clamp); }
-                d.matvec(&gy, &mut dy);
-                for j in 0..nl { mix[j] += w * dy[j]; }
-            }
-        }
-    }
-    mix
-}
-
-/// The routed experts of one token and their weights, best first.
-fn route(logits: &[f32], bias: &[f32], cfg: &Hy4Config) -> Vec<(usize, f32)> {
-    let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
-    let mut sel: Vec<usize> = (0..probs.len()).collect();
-    sel.sort_by(|&a, &b| (probs[b] + bias[b]).partial_cmp(&(probs[a] + bias[a])).unwrap().then(a.cmp(&b)));
-    sel.truncate(cfg.n_used);
-    // llama.cpp clamps the sum to the smallest F16 before dividing.
-    let sum = if cfg.exp_norm { sel.iter().map(|&e| probs[e]).sum::<f32>().max(6.103515625e-5) } else { 1.0 };
-    sel.into_iter().map(|e| (e, probs[e] / sum * cfg.exp_scale)).collect()
 }
 
 /// One head's softmax mix of the compressed value rows of `keys`, for the query parts `qa` (against the compressed row)
@@ -258,20 +175,9 @@ impl<'a> Hy4Model<'a> {
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}.weight"));
             let nh = cfg.n_head[il];
             let ffn = if il < cfg.n_dense {
-                Ffn::Dense { gate: m("ffn_gate")?, up: m("ffn_up")?, down: m("ffn_down")? }
+                FfnBlock::Dense(Ffn::load(g, il, ["ffn_gate", "ffn_up", "ffn_down"])?)
             } else {
-                Ffn::Moe {
-                    gate_inp: m("ffn_gate_inp")?,
-                    bias: vec_f32(g, &format!("blk.{il}.exp_probs_b.bias"))?,
-                    gexps: m("ffn_gate_exps")?,
-                    uexps: m("ffn_up_exps")?,
-                    dexps: m("ffn_down_exps")?,
-                    routed_down: m("ffn_routed_down")?,
-                    routed_up: m("ffn_routed_up")?,
-                    gate_sh: m("ffn_gate_shexp")?,
-                    up_sh: m("ffn_up_shexp")?,
-                    down_sh: m("ffn_down_shexp")?,
-                }
+                FfnBlock::Moe { moe: Moe::load(g, il, cfg.n_expert)?, down: m("ffn_routed_down")?, up: m("ffn_routed_up")? }
             };
             let engram = if cfg.engram_index(il).is_some() {
                 Some(Engram { gate: v("engram_gate")?, hc_scale: v("engram_hc_scale")?, kv: m("engram_kv")?, kv_b: v("engram_kv_b")?, lookup_norm: v("engram_lookup_norm")?, pre_gamma: v("engram_pre_gamma")? })
@@ -312,19 +218,19 @@ impl<'a> Hy4Model<'a> {
             });
         }
         Ok(Hy4Model {
-            tok_embd: host_mat(g, "token_embd.weight")?,
+            tok_embd: Mat::host(g, "token_embd.weight")?,
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
-            engram_tab: if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None },
+            engram_tab: if cfg.engram.is_some() { Some(Mat::host(g, "per_layer_token_embd.weight")?) } else { None },
             keys: vec![vec![]; cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
-            cpu_share: std::cell::Cell::new(0.5),
+            balance: Balance::new(cfg.n_layer),
             layers,
             cfg,
             toks: vec![],
-            trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            trace: crate::settings::get().trace,
         })
     }
 
@@ -333,19 +239,7 @@ impl<'a> Hy4Model<'a> {
         self.toks.clear();
     }
 
-    fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
-    }
+    fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
     /// Hyper-connection mixes of the 4 streams: `w.f` on the RMS-normed flat state.
     fn hc_mixes(&self, x: &[f32], w: &Hcw) -> Vec<f32> {
@@ -569,177 +463,33 @@ impl<'a> Hy4Model<'a> {
         out
     }
 
-    fn ffn(&self, il: usize, cur: &[f32]) -> Vec<f32> {
-        let cfg = &self.cfg;
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => {
-                let y = matvec_many(&[*gate, *up], cur, 0);
-                let a: Vec<f32> = (0..gate.rows).map(|i| silu(y[i]) * y[gate.rows + i]).collect();
-                let mut out = vec![0f32; down.rows];
-                down.matvec(&a, &mut out);
-                out
-            }
-            Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, routed_down, routed_up, gate_sh, up_sh, down_sh } => {
-                // The router and the shared expert read the full-width input, the routed experts the latent one.
-                let y = matvec_many(&[*gate_inp, *routed_down, *gate_sh, *up_sh], cur, 0);
-                let (logits, rest) = y.split_at(cfg.n_expert);
-                let (rin, sh) = rest.split_at(routed_down.rows);
-                self.tr("ffn_moe_logits", il as i32, logits);
-                let sel = route(logits, bias, cfg);
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-                    for &(e, _) in &sel {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, cfg.n_expert); }
-                    }
-                }
-                let ne = cfg.n_expert;
-                let nl = dexps.rows / ne;
-                // Experts resident in VRAM run on the GPU. Of the others, the CPU computes `cpu_share` from the mapped
-                // file while the GPU uploads and runs the rest, both at once. The share follows the two
-                // sides' times, so a machine with many cores or the model in RAM leans on the CPU and one with a fast
-                // card on the GPU. `STRATA_DS_CPU_SHARE` fixes it; 0 (also `--fixed-experts`) runs every expert on
-                // the GPU, replacing the least recently used VRAM slots: the same numerics on every run.
-                let (share, fixed) = self.share();
-                // A miss the GPU takes replaces the least recently used VRAM slot, so the expert is resident the next
-                // time it is picked (`STRATA_DS_NOEVICT`: a copy per use instead). The upload is part of the GPU side.
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<Mat> = sel.iter().map(|s| gexps.expert_opt(s.0, ne, share == 0.0)).collect();
-                let n_miss = gates.iter().filter(|m| m.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
-                let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
-                for (g, &(e, w)) in gates.into_iter().zip(&sel) {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
-                        on_cpu.push((g, uexps.expert_host(e, ne), dexps.expert_host(e, ne), w));
-                    } else {
-                        on_gpu.push((g, e, w));
-                    }
-                }
-                let clamp = cfg.clamp_exp[il];
-                let timed = |list: &[(Mat, Mat, Mat, f32)]| { let t = std::time::Instant::now(); (run_experts(list, rin, clamp, nl), t.elapsed().as_secs_f32()) };
-                let gpu_side = || {
-                    let t = std::time::Instant::now();
-                    let list: Vec<_> = on_gpu.iter().map(|&(g, e, w)| (if g.gpu.is_some() { g } else { on(gexps, e) }, on(uexps, e), on(dexps, e), w)).collect();
-                    (run_experts(&list, rin, clamp, nl), t.elapsed().as_secs_f32())
-                };
-                let ((a, tg), (b, tc)) = crate::overlap::join(gpu_side, || timed(&on_cpu));
-                let mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
-                if !fixed { crate::deepseek::mat::follow_routing(&on_cpu.iter().map(|e| vec![e.0, e.1, e.2]).collect::<Vec<_>>()); }
-                self.tr("ffn_moe_out", il as i32, &mix);
-                let a: Vec<f32> = (0..gate_sh.rows).map(|i| silu(sh[i]) * sh[gate_sh.rows + i]).collect();
-                let y = matvec_many(&[*routed_up, *down_sh], &[mix, a].concat(), nl.max(gate_sh.rows));
-                let n = routed_up.rows;
-                self.tr("ffn_moe_up", il as i32, &y[..n]);
-                self.tr("ffn_shexp", il as i32, &y[n..]);
-                (0..n).map(|j| y[j] + y[n + j]).collect()
-            }
-        }
-    }
-
-    /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self) -> (f32, bool) {
-        static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let fixed = *FIXED.get_or_init(|| {
-            let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
-            share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
-        });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
-        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
-    }
-
-    /// Move the share toward the side that finished first (`tg`, `tc`: seconds the GPU and the CPU side took).
-    fn balance(&self, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
-    }
-
-    /// `ffn` for the tokens of a prefill chunk. A routed expert is read once and applied to every token that picked
-    /// it; the experts are split between the GPU and the CPU like the misses in `ffn`.
-    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let cfg = &self.cfg;
-        let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        let split = |y: Vec<f32>, w: usize| -> Vec<Vec<f32>> { y.chunks_exact(w).map(|r| r.to_vec()).collect() };
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => {
-                let (gy, uy) = (matvec_rows(gate, &xs), matvec_rows(up, &xs));
-                let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| silu(*g) * u).collect();
-                split(matvec_rows(down, &a.chunks_exact(gate.rows).collect::<Vec<_>>()), down.rows)
-            }
-            Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, routed_down, routed_up, gate_sh, up_sh, down_sh } => {
-                let ne = cfg.n_expert;
-                let (nf, nl, nin, clamp) = (gexps.rows / ne, dexps.rows / ne, routed_down.rows, cfg.clamp_exp[il]);
-                let logits = matvec_rows(gate_inp, &xs);
-                let rin = matvec_rows(routed_down, &xs);
-                let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).map(|l| route(l, bias, cfg)).collect();
-                // Per expert: the (token, rank in the token's selection) pairs that use it.
-                let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
-                for (t, sel) in sels.iter().enumerate() {
-                    for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
-                }
-                if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
-                    for &e in by_e.keys() {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
-                    }
-                }
-                let (share, fixed) = self.share();
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
-                let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
-                let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
-                for (e, g) in gates {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
-                        on_cpu.push((e, g, uexps.expert_host(e, ne), dexps.expert_host(e, ne)));
-                    } else {
-                        on_gpu.push((e, if g.gpu.is_some() { g } else { g.staged() }, on(uexps, e), on(dexps, e)));
-                    }
-                }
-                let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| &rin[t * nin..(t + 1) * nin]).collect() };
-                let gpu = || {
-                    let t = std::time::Instant::now();
-                    let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, g, u, d)| {
-                        let x = rows_of(*e);
-                        let (gy, uy) = (matvec_rows(g, &x), matvec_rows(u, &x));
-                        let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| act(*g, *u, clamp)).collect();
-                        (*e, matvec_rows(d, &a.chunks_exact(nf).collect::<Vec<_>>()))
-                    }).collect();
-                    (out, t.elapsed().as_secs_f32())
-                };
-                let cpu = || {
-                    let t = std::time::Instant::now();
-                    let out: Vec<(usize, Vec<f32>)> = on_cpu.par_iter().map(|(e, g, u, d)| {
-                        let x = rows_of(*e);
-                        let (mut gy, mut uy, mut dy) = (vec![0f32; nf], vec![0f32; nf], vec![0f32; x.len() * nl]);
-                        for (x, dy) in x.iter().zip(dy.chunks_exact_mut(nl)) {
-                            g.matvec(x, &mut gy);
-                            u.matvec(x, &mut uy);
-                            for (g, u) in gy.iter_mut().zip(&uy) { *g = act(*g, *u, clamp); }
-                            d.matvec(&gy, dy);
-                        }
-                        (*e, dy)
-                    }).collect();
-                    (out, t.elapsed().as_secs_f32())
-                };
-                let ((a, tg), (b, tc)) = crate::overlap::join(gpu, cpu);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
-                // Each token sums its experts in its own selection order, as `ffn` does.
-                let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
-                for (e, dy) in a.iter().chain(&b) {
-                    for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
-                }
-                let mut mix = vec![0f32; curs.len() * nl];
-                for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
-                    for (d, &(_, w)) in ds[t].iter().zip(&sels[t]) {
-                        for j in 0..nl { m[j] += w * d[j]; }
-                    }
-                }
-                let up = matvec_rows(routed_up, &mix.chunks_exact(nl).collect::<Vec<_>>());
-                let (sg, su) = (matvec_rows(gate_sh, &xs), matvec_rows(up_sh, &xs));
-                let a: Vec<f32> = sg.iter().zip(&su).map(|(g, u)| silu(*g) * u).collect();
-                let sh = matvec_rows(down_sh, &a.chunks_exact(gate_sh.rows).collect::<Vec<_>>());
-                split(up.iter().zip(&sh).map(|(a, b)| a + b).collect(), routed_up.rows)
-            }
-        }
+    /// The feed-forward block on each row of `curs`: [t][n_embd].
+    fn ffn(&self, il: usize, curs: &[Vec<f32>]) -> Vec<f32> {
+        let (cfg, plain) = (&self.cfg, Act::SwiGlu(0.0));
+        let xs: Vec<&[f32]> = curs.iter().map(Vec::as_slice).collect();
+        let (moe, down, up) = match &self.layers[il].ffn {
+            FfnBlock::Dense(f) => return f.run(&xs, plain),
+            FfnBlock::Moe { moe, down, up } => (moe, down, up),
+        };
+        let shared = moe.shared.as_ref().expect("Hy4 has a shared expert");
+        let ms = [moe.router, *down, shared.gate, shared.up];
+        // One round trip for a decode step; [matrix][t][rows].
+        let y: Vec<Vec<f32>> = if let [x] = xs[..] {
+            let (y, mut at) = (matvec_many(&ms, x, 0), 0);
+            ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect()
+        } else { ms.iter().map(|m| matvec_rows(m, &xs)).collect() };
+        let tr = |name: &str, v: &[f32]| if xs.len() == 1 { self.tr(name, il as i32, v) };
+        tr("ffn_moe_logits", &y[0]);
+        let picks: Vec<_> = y[0].chunks_exact(cfg.n_expert).map(|l| route_sigmoid(l, &moe.bias, cfg.n_used, cfg.exp_norm, cfg.exp_scale)).collect();
+        let latent: Vec<&[f32]> = y[1].chunks_exact(down.rows).collect();
+        let (mix, _) = moe.experts.run(il, &self.balance, &picks, &latent, Act::SwiGlu(cfg.clamp_exp[il]), None);
+        tr("ffn_moe_out", &mix);
+        let mut out = matvec_rows(up, &mix.chunks_exact(up.cols).collect::<Vec<_>>());
+        tr("ffn_moe_up", &out);
+        let sh = shared.down_of(&y[2], &y[3], plain);
+        tr("ffn_shexp", &sh);
+        for (a, b) in out.iter_mut().zip(&sh) { *a += b; }
+        out
     }
 
     /// Layer-major pass over a chunk of prompt tokens (no logits).
@@ -770,15 +520,15 @@ impl<'a> Hy4Model<'a> {
             t_attn += t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
             let (hs, posts) = self.hc_in_rows(il, &xs, &self.layers[il].hc_ffn, &self.layers[il].ffn_norm);
-            for ((x, post), f) in xs.iter_mut().zip(&posts).zip(self.ffn_batch(il, &hs)) {
-                rms_norm_w(&f, &self.layers[il].post_ffw_norm, self.cfg.eps, &mut cur);
+            for ((x, post), f) in xs.iter_mut().zip(&posts).zip(self.ffn(il, &hs).chunks_exact(n)) {
+                rms_norm_w(f, &self.layers[il].post_ffw_norm, self.cfg.eps, &mut cur);
                 add(x, &cur, post);
             }
             t_ffn += t.elapsed().as_secs_f64();
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            eprintln!("PROF chunk of {} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), cpu share {:.2}",
-                toks.len(), t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.cpu_share.get());
+        if crate::settings::profile() {
+            eprintln!("PROF chunk of {} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), {}",
+                toks.len(), t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.balance);
         }
     }
 
@@ -786,18 +536,12 @@ impl<'a> Hy4Model<'a> {
         self.step_opt(tok, true)
     }
 
-    /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
-    /// `STRATA_DS_CHUNK` tokens (default 1024; 1 or a tensor dump: token by token). A chunk reads each routed expert
-    /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
+    /// Reads `toks`; the logits of the last one.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
-        if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
-            for c in head.chunks(chunk) { self.prefill_chunk(c); crate::term::prefilled(c.len()); }
-        } else {
-            for &t in head { self.step_opt(t, false); }
-        }
-        self.step_opt(last, true)
+        crate::engine::in_chunks(self, toks, 1024, |m, c, last| match c {
+            [t] => m.step_opt(*t, last),
+            _ => { m.prefill_chunk(c); vec![] }
+        })
     }
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
@@ -827,7 +571,7 @@ impl<'a> Hy4Model<'a> {
             let post = self.hc_in(il, &x, &self.layers[il].hc_ffn, &mut cur);
             rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut h);
             self.tr("ffn_norm", il as i32, &h);
-            let f = self.ffn(il, &h);
+            let f = self.ffn(il, std::slice::from_ref(&h));
             rms_norm_w(&f, &self.layers[il].post_ffw_norm, self.cfg.eps, &mut cur);
             self.tr("ffn_out", il as i32, &cur);
             for s in 0..4 {
@@ -849,11 +593,9 @@ impl<'a> Hy4Model<'a> {
             logits = vec![0f32; self.out_w.rows];
             self.out_w.matvec(&h, &mut logits);
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
-            eprintln!("PROF pos {pos}: {:.0} ms (attn {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
+        if crate::settings::profile() {
+            eprintln!("PROF pos {pos}: {:.0} ms (attn {:.0}, ffn {:.0}), {}",
+                t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.balance);
         }
         logits
     }

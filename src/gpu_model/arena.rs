@@ -6,8 +6,7 @@
 //! model, so the expert cache gets about 400 fewer resident experts. A tensor carved from a 64 MiB chunk takes its
 //! own bytes instead of a 2 MiB multiple of them.
 //!
-//! Enabled on the HIP backend only; Vulkan and CUDA keep `Backend::upload`. `STRATA_WEIGHT_ARENA=0` restores one
-//! allocation per tensor on HIP too.
+//! Enabled on the HIP backend only; Vulkan and CUDA keep `Backend::upload`.
 
 use crate::backend::{upload_type, Backend, Buf, GpuTensor};
 use crate::weights::Tensor;
@@ -25,7 +24,6 @@ fn offset_in(chunk: usize, used: usize, len: usize) -> Option<usize> {
 }
 
 /// The dense weights of one device, carved from [`CHUNK`] chunks (the reason is in the module comment).
-/// `STRATA_WEIGHT_ARENA=0` restores one allocation per tensor.
 pub(crate) struct WeightArena {
     on: bool,
     /// Chunks with the bytes used of each; a tensor takes the first with room. A view keeps its chunk alive: `Buf::new`
@@ -35,7 +33,7 @@ pub(crate) struct WeightArena {
 
 impl WeightArena {
     pub(crate) fn new(gpu: &dyn Backend) -> WeightArena {
-        let on = gpu.name() == "hip" && std::env::var("STRATA_WEIGHT_ARENA").map_or(true, |v| v != "0");
+        let on = gpu.name() == "hip";
         WeightArena { on, chunks: RefCell::new(vec![]) }
     }
 

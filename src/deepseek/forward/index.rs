@@ -157,7 +157,6 @@ impl DsModel<'_> {
         for p in &mut picks[..first] { p.ids.clear(); p.blocks.clear(); }
         let key = self.cache[src].index.key();
         let top = cfg.idx_top_k;
-        let host_select = std::env::var_os("STRATA_DS_CPU_TOPK").is_some();
         // Bound the score buffer at 16 MiB per tile regardless of context.
         let tile = ((16 << 20) / size_of::<f32>() / nk).max(1);
         for (it, out) in picks[first..].chunks_mut(tile).enumerate() {
@@ -182,7 +181,7 @@ impl DsModel<'_> {
                     let _guard = (Arc::strong_count(&self.expert_guard) > 1).then(|| self.expert_guard.lock().unwrap());
                     let dev = super::super::mat::dev::get().unwrap();
                     let mut dev = dev.lock().unwrap();
-                    let picked = if host_select || top > (start + 1) / ratio { None } else {
+                    let picked = if top > (start + 1) / ratio { None } else {
                         dev.idx_topk_on(self.card[src], key, ix.sent, &ix.keys, qs, ws, nh, hd, start, ratio, top,
                             width, if prune { keep } else { 0 }, &blocks)
                     };

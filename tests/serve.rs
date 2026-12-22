@@ -1114,7 +1114,7 @@ fn qwen4_fast_cpu_chat_reuse() {
         .args(["serve", "--fast-cpu", "--think", "false", "--cache-ram", "256", "--no-webui"])
         .arg("--addr").arg(addr.to_string()).arg("--model").arg(model)
         .arg("--models-dir").arg(&dir).arg("--api-keys").arg(keys)
-        .env("STRATA_NO_UPDATE_CHECK", "1").env_remove("STRATA_API_KEY").spawn().unwrap();
+        .arg("--no-update-check").spawn().unwrap();
     let mut server = Server(child, dir);
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -1180,7 +1180,7 @@ fn serve_answers_any_host_name() {
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--addr", &addr])
         .arg("--models-dir").arg(&dir)
-        .env_remove("STRATA_API_KEY")
+        
         .stderr(std::process::Stdio::null()).spawn().unwrap();
     let get = |host: &str| -> String {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
@@ -1456,8 +1456,7 @@ fn serve_parallel_smoke() {
         .args(["serve", "--model"]).arg(&model)
         .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
     if minicpm5 {
-        command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"])
-            .env("STRATA_VERIFY_GEMM", "1");
+        command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"]);
     }
     let mut p = command.spawn().unwrap();
     let result = (|| -> Result<_, String> {
@@ -2636,7 +2635,7 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
         let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
             .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
-            .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
+            .env("NO_COLOR", "1").stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
         let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {

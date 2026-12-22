@@ -91,7 +91,6 @@ fn large_copies_round_trip() {
 fn graph_records_once_and_replays() {
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
-        if std::env::var_os("STRATA_NO_GRAPH").is_some() { return; }
         let (x, y) = (g.zeros::<f32>(4).unwrap(), g.zeros::<f32>(4).unwrap());
         g.put(&[1.0f32, 2.0, 3.0, 4.0], &y, 0).unwrap();
         let mut calls = 0;

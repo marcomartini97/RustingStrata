@@ -11,11 +11,8 @@ pub(super) enum Cache {
     Turbo(Vec<[u8; 68]>),
 }
 impl Cache {
-    pub fn new(key: &str) -> anyhow::Result<Self> {
-        let mode = std::env::var(key)
-            .or_else(|_| std::env::var("STRATA_KV"))
-            .unwrap_or_else(|_| "f16".into());
-        Ok(match mode.as_str() {
+    pub fn new(mode: &str) -> anyhow::Result<Self> {
+        Ok(match mode {
             "f16" => Self::Half(vec![]),
             "q8" => Self::Q8(vec![]),
             "turbo4" => Self::Turbo(vec![]),

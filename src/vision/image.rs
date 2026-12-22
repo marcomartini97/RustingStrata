@@ -231,15 +231,15 @@ impl Resolver for PublicResolver {
         let addrs = self.0.resolve(uri, config, timeout)?;
         // The configured proxy is the operator's choice, so its own address is let through.
         let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
-        if is_proxy || std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        if is_proxy || crate::settings::get().private_image_urls || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
         Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
     }
 }
 
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
-/// `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` disables the check for tests and trusted local setups.
+/// `--allow-private-image-urls` disables the check for tests and trusted local setups.
 pub fn check_public_url(url: &str) -> anyhow::Result<()> {
-    if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") { return Ok(()); }
+    if crate::settings::get().private_image_urls { return Ok(()); }
     let host = url_host(url).context("image URL has no host")?;
     use std::net::ToSocketAddrs;
     let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();

@@ -327,7 +327,7 @@ impl Arch for Glm {
     const CALL_TAG: &'static str = "<tool_call>";
     /// Two layers of read-ahead cover the SSD's latency; more would evict the pages the current layer needs.
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
-        engine::place(Place { share: Some("0.9"), prefetch: Some("2"), ..Default::default() });
+        engine::place(Place { share: Some("0.9"), prefetch: Some(2), ..Default::default() });
         forward::GlmModel::new(g)
     }
     /// The template has no switch for the reasoning.

@@ -1,4 +1,4 @@
-//! The tiled controller path (`STRATA_DS_FAST_KERNELS=1`, `nt >= 64`): `ink_ctrl_n` must match the per-token
+//! The tiled controller path (`nt >= 64`): `ink_ctrl_n` must match the per-token
 //! `ink_ctrl` for every token. Separate test binary so the env is isolated.
 mod common;
 use common::{down, up};
@@ -13,7 +13,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn tiled_controllers_match_per_token() {
-    unsafe { std::env::set_var("STRATA_DS_FAST_KERNELS", "1") };
+    rusting_strata::settings::update(|s| s.devices = vec![0, 0]);  // the fast kernels are for more than one card
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         if bk != "cuda" && bk != "hip" { continue; }

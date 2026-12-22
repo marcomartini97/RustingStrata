@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
+use rusting_strata::settings;
 use rusting_strata::{kazet, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
@@ -48,25 +49,11 @@ impl std::str::FromStr for ChunkArg {
 }
 
 fn auto_min_chunk(ctx: usize) -> usize {
-    std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
+    256.min(ctx.max(64))
 }
 
 fn auto_max_chunk() -> usize {
-    std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
-}
-
-#[derive(Args, Clone, Debug, Default)]
-struct ArenaOptions {
-    /// Load weights into anonymous RAM if they fit with 6 GiB to spare (default). Pin for CUDA when possible.
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", overrides_with = "no_arena")]
-    arena: Option<bool>,
-    /// Keep model weights file-backed. A separate n-gram table always stays file-backed.
-    #[arg(long, overrides_with = "arena")]
-    no_arena: bool,
-}
-
-impl ArenaOptions {
-    fn enabled(&self) -> bool { self.arena.unwrap_or(true) && !self.no_arena }
+    16384
 }
 
 #[derive(Args, Clone)]
@@ -86,8 +73,10 @@ struct Engine {
     /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
     #[arg(long)]
     fast_cpu: bool,
-    #[command(flatten)]
-    arena: ArenaOptions,
+    /// Copy the weights into anonymous RAM when they fit with 6 GiB to spare, pinned for CUDA when possible; `off`
+    /// keeps them mapped from the file. A separate n-gram table always stays mapped.
+    #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "on", overrides_with = "arena")]
+    arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
     #[arg(long)]
     pin: bool,
@@ -100,9 +89,6 @@ struct Engine {
     /// Let CUDA compute one expert from pinned host RAM when at least N experts miss VRAM. Requires --arena. Default 0 disables it.
     #[arg(long, default_value_t = 0, value_name = "N", value_parser = parse_host_share)]
     host_share: i32,
-    /// Use the two-pass CPU expert path for decode and prefill.
-    #[arg(long)]
-    no_fused: bool,
     /// GPU context length (KV cache size) in tokens. Kaze-T1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096, overrides_with = "ctx")]
@@ -212,6 +198,35 @@ struct Engine {
     /// Enable verbose developer output.
     #[arg(long)]
     verbose: bool,
+    /// Print how long each part of prefill and decode takes.
+    #[arg(long)]
+    profile: bool,
+    /// Lock the experts the GPU streams into RAM, so memory pressure cannot push them back to disk (Linux).
+    #[arg(long)]
+    mlock: bool,
+    /// VRAM for expert slots, in MB [default: what is free].
+    #[arg(long, value_name = "MB")]
+    expert_mb: Option<usize>,
+    /// Let the GPU read the experts from the mapped model file instead of copying them to slots (integrated GPUs).
+    #[arg(long)]
+    map_experts: bool,
+    /// CUDA kernel set to use instead of the card's own: generic, ada or blackwell.
+    #[arg(long, value_name = "SET", hide_possible_values = true, value_parser = ["generic", "ada", "blackwell"])]
+    cuda_kernels: Option<String>,
+    /// Fewest and most tokens an image may take [default: the projector's].
+    #[arg(long, value_name = "N")]
+    image_min_tokens: Option<usize>,
+    #[arg(long, value_name = "N")]
+    image_max_tokens: Option<usize>,
+    /// Append every layer's output to files in this folder, to compare with a reference.
+    #[arg(long, hide = true, value_name = "DIR")]
+    dump: Option<PathBuf>,
+    /// Print a digest of every layer's output.
+    #[arg(long, hide = true)]
+    trace: bool,
+    /// A measurement `calibrate` started: reads no calibration file and reports a lost GPU by exit status.
+    #[arg(long, hide = true)]
+    calibration_run: bool,
     /// Place experts in layer order and never move them, ignoring and keeping the routing profile, so parity runs
     /// repeat exactly.
     #[arg(long)]
@@ -232,7 +247,7 @@ struct Engine {
     tail_skip: usize,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
-    /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
+    /// it whose name has "PLE" in it. Also the shard of a split model that is in another folder. With
     /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
@@ -280,17 +295,11 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg, overrides_with = "kv")]
     kv: String,
-    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
-    k: Option<String>,
-    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
-    v: Option<String>,
     /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
-    /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
+    /// The VRAM it frees holds expert slots.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     kv_host: Option<String>,
-    /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
+    /// Where to run: cuda, vulkan, hip or cpu [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
     /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
@@ -301,9 +310,12 @@ struct Engine {
     /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
     #[arg(long)]
     split: Option<String>,
-    /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
+    /// Run the first layers on RustingStrata workers at HOST:PORT.
     #[arg(long, value_delimiter = ',')]
     rpc: Vec<String>,
+    /// Secret that `--rpc` and `rpc-worker` share, or `@FILE` to read it from a file.
+    #[arg(long, value_name = "KEY|@FILE")]
+    rpc_key: Option<String>,
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
@@ -345,15 +357,12 @@ fn parse_kv_host(s: &str) -> Result<String, String> {
 mod kv_host_tests {
     use super::parse_kv_host;
     #[test]
-    fn kv_host_switches_back_to_the_environment() {
-        use rusting_strata::host_attn::{on_host, set_kv_host};
-        let before = on_host(0);
-        set_kv_host(Some("all"));
-        assert!(on_host(0));
-        set_kv_host(Some("2"));
-        assert!(!on_host(1) && on_host(2));
-        set_kv_host(None);
-        assert_eq!(on_host(0), before);
+    fn kv_host_picks_layers() {
+        use rusting_strata::{host_attn::on_host, settings::update};
+        for (v, want) in [(Some("all"), [true, true]), (Some("2"), [false, true]), (None, [false, false])] {
+            update(|s| s.kv_host = v.map(String::from));
+            assert_eq!([on_host(1), on_host(2)], want);
+        }
     }
 
     #[test]
@@ -365,51 +374,38 @@ mod kv_host_tests {
     }
 }
 
-fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
+fn kv_types(kv: &str) -> anyhow::Result<(String, String)> {
+    let canon = |s: &str| match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other }.to_string();
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
-    fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
-    let base = match kv {
-        // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
-        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
-    };
-    let (k, v) = match (k, v) {
-        (None, None) => base,
-        (Some(k), None) => (k, base.1),
-        (None, Some(v)) => (base.0, v),
-        (Some(k), Some(v)) => (k, v),
-    };
-    anyhow::ensure!(valid(k) && valid(v), "unsupported KV combination K={k}, V={v}");
-    Ok((k.to_string(), v.to_string()))
+    let (k, v) = kv.split_once('-').unwrap_or((kv, kv));
+    let (k, v) = (canon(k), canon(v));
+    anyhow::ensure!(valid(&k) && valid(&v), "unsupported KV combination K={k}, V={v}");
+    Ok((k, v))
 }
 
-/// Publish the resolved types to both backends. `STRATA_KV_K`/`STRATA_KV_V` are independent; `STRATA_KV` is
-/// kept as a symmetric-only alias for code paths that have not been split yet (serve/Vulkan).
-fn set_kv_env(k: &str, v: &str) {
-    unsafe {
-        std::env::set_var("STRATA_KV_K", k);
-        std::env::set_var("STRATA_KV_V", v);
-        if k == v { std::env::set_var("STRATA_KV", k); }
-        else { std::env::remove_var("STRATA_KV"); }
-        if k == "q8" || v == "q8" { std::env::set_var("STRATA_KV_Q8", "1"); }
-        else { std::env::remove_var("STRATA_KV_Q8"); }
-    }
-}
-
-fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<()> {
-    let (k, v) = effective_kv(kv, k, v)?;
-    set_kv_env(&k, &v);
+/// Publish the K and V cache types a command without engine options uses.
+fn use_kv(kv: &str) -> anyhow::Result<()> {
+    let kv = kv_types(kv)?;
+    settings::update(|s| s.kv = Some(kv));
     Ok(())
 }
+
+/// A secret option: `@FILE` stands for the first line of the file.
+fn secret(v: &str) -> anyhow::Result<String> {
+    let v = match v.strip_prefix('@') {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?.lines().next().unwrap_or("").trim().to_string(),
+        None => v.to_string(),
+    };
+    anyhow::ensure!(!v.is_empty(), "empty key");
+    Ok(v)
+}
+
+/// Whether `calibrate` started this process to measure something.
+fn calibration_run() -> bool { std::env::args_os().any(|a| a == "--calibration-run") }
 
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
-    /// K cache type, as `--k` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
-    k: Option<String>,
-    /// V cache type, as `--v` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
-    v: Option<String>,
     /// Place the KV cache in host RAM for all layers or from block N on.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     kv_host: Option<String>,
@@ -428,8 +424,9 @@ struct CalibSetup {
     /// As `--max-ram` of the other commands, in MB.
     #[arg(long)]
     max_ram: Option<usize>,
-    #[command(flatten)]
-    arena: ArenaOptions,
+    /// As `--arena` of the other commands.
+    #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+    arena: Option<bool>,
     /// As `--pin` of the other commands.
     #[arg(long)]
     pin: bool,
@@ -448,12 +445,10 @@ struct CalibSetup {
 }
 
 impl CalibSetup {
-    /// The flags as `bench` takes them. `--ple` is not here: the measurements inherit `STRATA_PLE`.
+    /// The flags as `bench` takes them. `--ple` is not here: `bench_sample_args` adds it.
     fn args(&self) -> Vec<String> {
         let mut a = vec![];
         let mut val = |flag: &str, v: Option<String>| if let Some(v) = v { a.extend([flag.to_string(), v]); };
-        val("--k", self.k.clone());
-        val("--v", self.v.clone());
         val("--kv-host", self.kv_host.clone());
         val("--threads", self.threads.map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
@@ -462,9 +457,7 @@ impl CalibSetup {
         val("--cpu-frac", self.cpu_frac.map(|n| n.to_string()));
         val("--host-share", self.host_share.map(|n| n.to_string()));
         val("--exl3-dense", self.exl3_dense.clone());
-        if self.arena.arena.is_some() || self.arena.no_arena {
-            a.push(if self.arena.enabled() { "--arena" } else { "--no-arena" }.into());
-        }
+        val("--arena", self.arena.map(|on| if on { "on" } else { "off" }.into()));
         for (flag, on) in [("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
             if on { a.push(flag.to_string()); }
         }
@@ -472,9 +465,21 @@ impl CalibSetup {
     }
 }
 
-/// `serve` options for a server that other people use (docs/HOSTING.md).
+/// `serve` options for a server that other people use.
 #[derive(clap::Args, Clone, Debug)]
 struct Hosting {
+    /// Do not look for a newer release at startup.
+    #[arg(long)]
+    no_update_check: bool,
+    /// Let requests name images on private and loopback addresses.
+    #[arg(long)]
+    allow_private_image_urls: bool,
+    /// Container image the chat page's code runs in.
+    #[arg(long, value_name = "IMAGE")]
+    sandbox_image: Option<String>,
+    /// Give that code network access.
+    #[arg(long)]
+    sandbox_net: bool,
     /// File of customer keys, one `name key` pair a line (`#` comments). These keys reach only the chat APIs and
     /// the model list, and each key's cached conversations are kept apart from the others'. `--api-key` stays
     /// the admin key for every route. A changed file is read again before the next request.
@@ -699,12 +704,12 @@ impl Runner<'_> {
             }
             term::quality(Some((st.hits, st.misses)), None);
             if st.cached { say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps); }
-            // With STRATA_VERBOSE a fully resident run prints a measured 0, not an absent line. `tokens` counts the
+            // With --verbose a fully resident run prints a measured 0, not an absent line. `tokens` counts the
             // token forwards the worker could have been asked about.
             let tokens = sum(&|p| p.tokens);
             let busy: f64 = g.parts().map(|p| p.cpu_time.as_secs_f64()).sum();
             let stalls = sum(&|p| p.resumed.get());
-            // Stalls are a problem the user can act on (see docs/AMD.md), so a run that had some says so.
+            // Stalls are a problem the user can act on, so a run that had some says so.
             if stalls > 0 || term::verbose() { say!("worker busy {:.1} µs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
             let mode = if !st.cached { "no expert cache".to_string() }
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
@@ -728,19 +733,6 @@ fn gpu_draft_kind(g: &GpuModel) -> &'static str {
         serve::DraftModel::Mtp
     };
     serve::draft_kind(model, serve::ngram_enabled(g.ngram.as_ref()))
-}
-
-/// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
-/// process; without restoring them, a model with no calibration runs with the previous model's chunk.
-static CALIB_ENV: std::sync::Mutex<Vec<(&'static str, Option<std::ffi::OsString>)>> = std::sync::Mutex::new(Vec::new());
-
-/// Undo the chunk variables set by the previous `own_calib` call, before a new model applies its own calibration.
-fn restore_calib_env() {
-    let saved = std::mem::take(&mut *CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner()));
-    for (key, old) in saved {
-        // SAFETY: called before a model is loaded, before any thread of that model reads these variables.
-        unsafe { match old { Some(v) => std::env::set_var(key, v), None => std::env::remove_var(key) } }
-    }
 }
 
 fn parse_cpu_frac(value: &str) -> Result<f64, String> {
@@ -770,7 +762,7 @@ fn parse_host_share(value: &str) -> Result<i32, String> {
 
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
-        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
+        let interval = configured_status_interval(self.status_interval, self.pretty);
         Ok((interval, self.pretty, self.graph))
     }
 
@@ -794,8 +786,8 @@ impl Engine {
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let mut g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena.enabled(), pin: self.pin, prefill_cpu: self.prefill_cpu,
-            cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
+            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            cpu_frac: self.cpu_frac, host_share: self.host_share,
             defer_preload,
             nemo_drafts: if self.parallel > 1 { 0 } else { self.mtp.unwrap_or(0).min(3) },
             exl3_dense: self.exl3_native()?,
@@ -883,7 +875,7 @@ impl Engine {
     }
 
     /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
-    /// `--vram-margin` was not given). Called at startup (`ds_env`) and before each `/api/load` (`serve_model`).
+    /// `--vram-margin` was not given). 
     fn vision_gpu(&self) -> anyhow::Result<()> {
         if self.gpu {
             // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
@@ -894,34 +886,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
-    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
-    fn ds_env(&self) -> anyhow::Result<()> {
-        let given = DEVICE_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
-            || std::env::args().any(|a| a == "--device" || a.starts_with("--device="));
-        self.ds_env_with(given)
-    }
-
-    /// As `ds_env`, with whether `--device` was explicitly set for this engine (e.g. from `--preset` or `--router`).
-    fn ds_env_with(&self, device_given: bool) -> anyhow::Result<()> {
+    /// Publish these options for the code below the command line. Before every load, as it also takes back what the
+    /// last model's calibration and engine set. `device_given`: `--device` was named (also by `--preset`, `--router`
+    /// or the page), as DeepSeek otherwise runs on every CUDA device.
+    fn apply(&self, device_given: bool) -> anyhow::Result<()> {
         self.vision_gpu()?;
-        // SAFETY: called at the start of a command or between loads, before any thread reads these variables.
-        if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
-        // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
-        if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
-        if self.device.len() > 1 {
-            let _ = split_arg(self.split.as_deref(), self.device.len())?;
-        }
-        if let Some(s) = &self.split { unsafe { std::env::set_var("STRATA_SPLIT", s) } }
-        if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
-        if let Some(f) = self.cpu_frac { unsafe { std::env::set_var("STRATA_DS_CPU_SHARE", format_cpu_frac(f)) } }
-        // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
-        // mixed layout silently degrades to plain f16.
-        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
-            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-        }
+        let cpu = self.backend.as_deref() == Some("cpu");
+        anyhow::ensure!(!(self.gpu && cpu), "--gpu and --backend cpu contradict each other");
+        if self.device.len() > 1 { split_arg(self.split.as_deref(), self.device.len())?; }
+        if let Some(d) = &self.dump { std::fs::create_dir_all(d).with_context(|| format!("--dump {}", d.display()))?; }
+        let kv = kv_types(&self.kv)?;
+        let rpc_key = self.rpc_key.as_deref().map(secret).transpose()?.unwrap_or_default();
+        settings::update(|s| {
+            s.gpu = cpu.then_some(false);
+            s.backend = self.backend.clone().filter(|_| !cpu);
+            s.devices = if device_given || self.device != [0] { self.device.clone() } else { vec![] };
+            s.split = self.split.clone();
+            s.chunk = self.ds_chunk();
+            s.cpu_frac = self.cpu_frac;
+            s.fixed_experts = self.fixed_experts;
+            s.expert_mb = self.expert_mb;
+            s.map_experts = self.map_experts;
+            s.kv = Some(kv);
+            s.kv_host = self.kv_host.clone();
+            s.llama_numerics = self.llama_numerics;
+            s.mlock = self.mlock;
+            s.verbose |= self.verbose;
+            s.profile = self.profile;
+            s.dump = self.dump.clone();
+            s.trace = self.trace;
+            s.image_min_tokens = self.image_min_tokens;
+            s.image_max_tokens = self.image_max_tokens;
+            s.rpc_key = rpc_key;
+            s.cuda_kernels = self.cuda_kernels.clone();
+            s.place = Default::default();
+        });
         self.own_margin()
     }
+
+    /// `apply` for a command that loads one model.
+    fn apply_args(&self) -> anyhow::Result<()> { self.apply(DEVICE_GIVEN.load(std::sync::atomic::Ordering::Relaxed)) }
 
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
@@ -968,20 +972,17 @@ impl Engine {
         rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
     }
 
-    /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
-    /// Apply the measured chunk through the environment those engines actually read. Context and threads are not
-    /// searched (they are memory choices), so this never touches the global CTX: doing that once made an explicit
-    /// --ctx look implicit to the main engine's runner.
+    /// Take the calibrated chunk and CPU share of a model `Engine::runner` does not load. After `apply`; what the
+    /// command line names wins.
     fn own_calib(&self, model: &Path) {
-        restore_calib_env();
-        if std::env::var_os("STRATA_CALIBRATING").is_some() { return; }
+        if self.calibration_run { return; }
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
         if !rusting_strata::engine::runs(arch.as_str()) { return; }
         // A CPU-only DeepSeek or NemoChonk run has no GPU chunk or CPU/GPU split to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
         if (arch == "deepseek41" || arch == rusting_strata::nemochonk::ARCH)
-            && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
+            && settings::get().gpu == Some(false) { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
@@ -992,22 +993,10 @@ impl Engine {
         let gpu = b.device();
         if !calibration_fits(&v, &gpu) { return; }
         if v["bytes"].as_u64().is_some_and(|n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) { return; }
-        let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
-        if let Some(n) = v["chunk"].as_u64() {
-            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some()) {
-                saved.push((k, std::env::var_os(k)));
-                unsafe { std::env::set_var(k, value); }
-            }
-        }
-        if self.cpu_frac.is_none()
-            && let Some(f) = v["cpu_frac"].as_f64()
-        {
-            for (k, value) in cpu_frac_env_updates(f, |k| std::env::var_os(k).is_some()) {
-                saved.push((k, std::env::var_os(k)));
-                unsafe { std::env::set_var(k, value); }
-            }
-        }
+        settings::update(|s| {
+            if s.chunk.is_none() { s.chunk = v["chunk"].as_u64().map(|n| n as usize).filter(|n| (1..=1 << 20).contains(n)); }
+            if s.cpu_frac.is_none() { s.cpu_frac = v["cpu_frac"].as_f64().filter(|f| (0.0..=1.0).contains(f)); }
+        });
     }
 
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
@@ -1047,9 +1036,7 @@ impl Engine {
         }
         if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
-            // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
-            e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q5, q4, q2 or turbo4")?.into();
-            (e.k, e.v) = (None, None);
+            e.kv = v["kv"].as_str().filter(|k| kv_types(k).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q5, q4, q2 or turbo4")?.into();
         }
         if !v["status_interval"].is_null() {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
@@ -1093,16 +1080,13 @@ impl Engine {
                 self.cache_ram = (room >> 20) as usize;
             }
         }
-        if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
-        rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
-        set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
-        let calibrating = std::env::var_os("STRATA_CALIBRATING").is_some();
+        let calibrating = self.calibration_run;
         let mut v = if calibrating { serde_json::Value::Null } else { read_calibration(model, &path, true) };
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
@@ -1162,8 +1146,7 @@ impl Engine {
         let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
-            // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
-            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+            let kv = match kv_types(&e.kv) {
                 Ok((k, v)) if k == v => k,
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
@@ -1203,7 +1186,6 @@ impl Engine {
             say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
         }
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
-        if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
         let mut types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
@@ -1217,11 +1199,8 @@ impl Engine {
         for b in &bk { b.preflight(&types, false)?; }
         rusting_strata::backend::set_margin_floor(self.margin_given());
         let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
-        if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
-            unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
-        } else {
-            unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
-        }
+        let snapshots = (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1;
+        settings::update(|s| s.draft_snapshots = snapshots);
         let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
@@ -1249,7 +1228,7 @@ impl Engine {
                     if let Some((min, max)) = auto.as_mut() {
                         let next = ((*max / 2) / 256 * 256).max(*min);
                         if next < *max {
-                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
+                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next}: {e:#}");
                             *max = next;
                             retried = true;
                         }
@@ -1268,7 +1247,7 @@ impl Engine {
             }
         };
         match (auto_given, g.pf_chunk_bounds()) {
-            (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
+            (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt"),
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
             _ => {}
         }
@@ -1329,8 +1308,8 @@ impl Engine {
         let ends = rusting_strata::gpu_model::split_ends(&share, m.cfg.n_layer);
         let start = ends[self.rpc.len()];
         anyhow::ensure!(start < m.cfg.n_layer, "this machine gets no layers (see --split)");
-        let (kk, kv) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
+        let (kk, kv) = kv_types(&self.kv)?;
+        let snap = crate::settings::get().draft_snapshots;
         let mut out = vec![];
         for (i, (mut r, _)) in conns.into_iter().enumerate() {
             let range = ends[i]..ends[i + 1];
@@ -1372,7 +1351,7 @@ impl Engine {
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
     /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
-    /// `STRATA_VERBOSE`).
+    /// `--verbose`).
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
@@ -1390,7 +1369,6 @@ impl Engine {
     /// Runs `f` on the model, for `score` and `perplexity`. `ctx`: tokens it must hold at least (0: any).
     fn score(&mut self, g: &Gguf, model: &Path, ctx: usize, f: &mut dyn FnMut(&mut dyn Scored) -> anyhow::Result<()>) -> anyhow::Result<()> {
         if let Some(r) = with_arch!(g.arch_name(), A => {
-            self.ds_env()?;
             self.own_reserve(g);
             let opts = rusting_strata::engine::Opts { ctx, ..self.own_opts(model)? };
             f(&mut OwnScored(<A as rusting_strata::engine::Arch>::load(g, &Tokenizer::from_gguf(g)?, &opts)?))
@@ -1428,15 +1406,13 @@ impl Engine {
     /// The `CalibSetup` flags matching this `Engine`, so web-triggered calibration measures the same run `serve` loads.
     fn calib_setup(&self) -> CalibSetup {
         CalibSetup {
-            k: self.k.clone(),
-            v: self.v.clone(),
             kv_host: self.kv_host.clone(),
-            ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
+            ple: None, // `bench_sample_args` passes on the one in the settings
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
             max_ram: (self.max_ram != 0).then_some(self.max_ram),
-            arena: self.arena.clone(),
+            arena: (!self.arena).then_some(false),
             pin: self.pin,
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
@@ -1518,11 +1494,9 @@ impl Scored for (&mut Runner<'_>, usize) {
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { self.0.step(id) }
 }
 
-fn configured_status_interval(cli: Option<Duration>, env: Option<&str>, pretty: bool) -> anyhow::Result<Duration> {
-    if let Some(interval) = cli { return Ok(interval); }
+fn configured_status_interval(cli: Option<Duration>, pretty: bool) -> Duration {
     // The plain speed lines keep the 2 s step they had before the panel.
-    let default = Duration::from_millis(if pretty { 500 } else { 2000 });
-    env.map(parse_status_interval).transpose().map(|v| v.unwrap_or(default)).map_err(anyhow::Error::msg)
+    cli.unwrap_or(Duration::from_millis(if pretty { 500 } else { 2000 }))
 }
 
 fn parse_status_interval(s: &str) -> Result<Duration, String> {
@@ -1552,10 +1526,9 @@ mod status_interval_tests {
 
     #[test]
     fn defaults_to_500ms_with_the_panel_and_cli_overrides_the_environment() {
-        assert_eq!(configured_status_interval(None, None, true).unwrap(), Duration::from_millis(500));
-        assert_eq!(configured_status_interval(None, None, false).unwrap(), Duration::from_secs(2));
-        assert_eq!(configured_status_interval(None, Some("1s"), false).unwrap(), Duration::from_secs(1));
-        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad"), false).unwrap(), Duration::from_millis(250));
+        assert_eq!(configured_status_interval(None, true), Duration::from_millis(500));
+        assert_eq!(configured_status_interval(None, false), Duration::from_secs(2));
+        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), false), Duration::from_millis(250));
     }
 }
 
@@ -2136,11 +2109,11 @@ fn read_calibration(model: &Path, path: &Path, warn: bool) -> serde_json::Value 
     v
 }
 
-/// The layer shares of `--split` or, without the flag, of `STRATA_SPLIT`, for `n` devices (`None`: not given, or one
+/// The layer shares of `--split` for `n` devices (`None`: not given, or one
 /// device).
 fn split_arg(flag: Option<&str>, n: usize) -> anyhow::Result<Option<Vec<f64>>> {
-    let Some(s) = flag.map(String::from).or_else(|| std::env::var("STRATA_SPLIT").ok()).filter(|s| !s.is_empty() && n > 1) else { return Ok(None) };
-    rusting_strata::gpu_model::split_shares(&s, n).map(Some)
+    let Some(s) = flag.filter(|s| !s.is_empty() && n > 1) else { return Ok(None) };
+    rusting_strata::gpu_model::split_shares(s, n).map(Some)
 }
 
 /// The layers per device that `calibrate` chose, if file `v` has them for these devices: the same GPU indices and
@@ -2158,8 +2131,6 @@ fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
     v["gpu"].as_str().is_none_or(|g| g.is_empty() || gpu.is_empty() || g == gpu)
 }
 
-/// Values a calibrated chunk may write to the environment. An explicit value set by the user must win, so the
-/// caller skips names that are already present.
 /// OpenAI stream deltas for tool calls (issue 122): a call not sent yet goes out with its id and name, then the part
 /// of its arguments past what `sent` holds. Arguments that do not start with what was sent add nothing.
 fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::fmt::Display) -> Vec<serde_json::Value> {
@@ -2175,23 +2146,6 @@ fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::
         }
     }
     v
-}
-
-fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    if !(1..=(1 << 20)).contains(&n) { return vec![]; }
-    ["STRATA_DS_CHUNK"].into_iter()
-        .filter(|k| !present(k))
-        .map(|k| (k, n.to_string()))
-        .collect()
-}
-
-fn cpu_frac_env_updates(f: f64, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    if !f.is_finite() || !(0.0..=1.0).contains(&f) { return vec![]; }
-    let v = format_cpu_frac(f);
-    ["STRATA_DS_CPU_SHARE", "STRATA_CPU_FRAC"].into_iter()
-        .filter(|k| !present(k))
-        .map(|k| (k, v.clone()))
-        .collect()
 }
 
 impl Engine {
@@ -2447,12 +2401,12 @@ enum Cmd {
         /// Open the chat page in the browser (if the address is taken, open it and exit: strata already runs there).
         #[arg(long)]
         open: bool,
-        /// Require `Authorization: Bearer <key>` on every request [default: $STRATA_API_KEY, which keeps the key out
-        /// of the process list].
+        /// Require `Authorization: Bearer <key>` on every request. `@FILE` reads the key from a file, which keeps
+        /// it out of the process list.
         #[arg(long)]
         api_key: Option<String>,
         /// MCP servers whose tools the chat page may call: a JSON file `{"mcpServers": {"name": {"command": ..,
-        /// "args": [..], "env": {..}} | {"url": .., "headers": {..}}}}` [default: $STRATA_MCP, else mcp.json beside the
+        /// "args": [..], "env": {..}} | {"url": .., "headers": {..}}}}` [default: mcp.json beside the
         /// default models folder]. The servers start when the page first asks for them.
         #[arg(long)]
         mcp: Option<PathBuf>,
@@ -2711,7 +2665,7 @@ fn main() {
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
-        if std::env::var_os("STRATA_CALIB_CHILD").is_some() && serve::gpu_dead(&e) {
+        if calibration_run() && serve::gpu_dead(&e) {
             std::process::exit(BENCH_GPU_LOST);
         }
         std::process::exit(1);
@@ -2758,12 +2712,6 @@ static ROUTER: std::sync::OnceLock<RouterFile> = std::sync::OnceLock::new();
 /// Whether `--device` was explicitly set by the command line, `--preset`, or `--router` top-level flags.
 static DEVICE_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a lower-precedence flag `id` is overridden by `higher`: either given directly, or `k`/`v` when `higher`
-/// sets `kv` (which replaces both halves unless `higher` also sets its own `k`/`v`).
-fn shadowed(id: &clap::Id, higher: &[clap::Id]) -> bool {
-    higher.iter().any(|h| h == id) || ((id == "k" || id == "v") && higher.iter().any(|h| h == "kv"))
-}
-
 /// Whether `a` and `b` refer to the same file on disk (tolerating relative paths, `.`/`..`, and symlinks).
 fn same_file(a: &Path, b: &Path) -> bool {
     a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
@@ -2807,7 +2755,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
             anyhow::ensure!(root.get_subcommands().any(|c| find_flag(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
             continue
         };
-        if shadowed(a.get_id(), &given) { continue }
+        if given.contains(a.get_id()) { continue }
         out.extend(preset_flag(&a, &key, &vals).with_context(|| format!("{}:{n}: `{k}` is true or false", path.display()))?);
         set.push(key);
     }
@@ -2839,10 +2787,12 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         anyhow::ensure!(key != "preset", "{}: `preset` cannot go in a --router file: it holds the flags itself", at(*n));
         anyhow::ensure!(!["model", "alias", "router", "ple", "draft-model", "mtp-model", "mmproj", "lora"].contains(&key.as_str()), "{}: `{k}` cannot go above the first [name]: it belongs to one model, and each [name] section is a model and its alias", at(*n));
         let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
+        let many = matches!(a.get_action(), clap::ArgAction::Append);
+        anyhow::ensure!(many || (vals.len() < 2 && !star.iter().any(|s| s.0 == *a.get_id())), "{}: one value for `--{key}`", at(*n));
         star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
     }
     let mut out = args[..2].to_vec();
-    out.extend(star.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
+    out.extend(star.iter().filter(|(id, _)| !given.contains(id)).flat_map(|x| x.1.iter().cloned()));
     out.extend_from_slice(&args[2..]);
     let mut entries = vec![];
     for (line, alias, lines) in &sections {
@@ -2866,8 +2816,8 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let model = model.with_context(|| format!("{}: [{alias}] needs `model = PATH` or a Hugging Face `owner/repo/file.gguf`", at(*line)))?;
         let own_ids: Vec<clap::Id> = own.iter().map(|o| o.0.clone()).collect();
         let mut argv = args[..2].to_vec();
-        argv.extend(star.iter().filter(|(id, _)| !shadowed(id, &given) && !shadowed(id, &own_ids)).flat_map(|x| x.1.iter().cloned()));
-        argv.extend(own.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend(star.iter().filter(|(id, _)| !given.contains(id) && !own_ids.contains(id)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend(own.iter().filter(|(id, _)| !given.contains(id)).flat_map(|x| x.1.iter().cloned()));
         argv.extend_from_slice(&args[2..]);
         let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
         let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
@@ -2975,9 +2925,10 @@ fn setting_source(key: &str, given: bool, calibrated: bool) -> &'static str {
 }
 
 /// The command line, with `--preset` on every command (`expand_preset` has read it).
+/// The last of a repeated option wins, so a launch script's defaults can be overridden.
 fn cli_command() -> clap::Command {
-    <Cli as clap::CommandFactory>::command().mut_subcommands(|c| c.arg(clap::Arg::new("preset").long("preset").value_name("FILE")
-        .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
+    <Cli as clap::CommandFactory>::command().mut_subcommands(|c| c.args_override_self(true).arg(clap::Arg::new("preset").long("preset").value_name("FILE")
+        .help("Read flags from FILE (`name = value` lines, named like the flags); flags given here win")))
 }
 
 fn verbose_requested(m: &clap::ArgMatches) -> bool {
@@ -3000,7 +2951,7 @@ fn start() -> anyhow::Result<()> {
     let m = cli_command().get_matches_from(expand_preset(args)?);
     // Own decoders bypass Engine::runner. Enable diagnostics before the loader and worker threads start.
     if verbose_requested(&m) {
-        unsafe { std::env::set_var("STRATA_VERBOSE", "1") };
+        settings::update(|s| s.verbose = true);
     }
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
@@ -3012,8 +2963,7 @@ fn start() -> anyhow::Result<()> {
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
     if let Some((_, sm)) = m.subcommand()
         && let Some(p) = [Some(sm), sm.subcommand().map(|x| x.1)].into_iter().flatten().find_map(|a| a.try_get_one::<PathBuf>("ple").ok().flatten()) {
-        // SAFETY: no other thread runs yet.
-        unsafe { std::env::set_var("STRATA_PLE", p) };
+        settings::update(|s| s.ple = Some(p.clone()));
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
@@ -3051,15 +3001,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
             engine.gpu = true;
+            engine.apply_args()?;
             let g = engine.open_model(&model)?;
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::engine::runs(a)),
                 "--rpc needs a Qwen-family model");
             let m = engine.load_inference_model(&g, None)?;
             rusting_strata::gpu_model::rpc::refuse(&m)?;
-            if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
-            if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
-            let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            set_kv_env(&k, &v);
+            let (k, v) = kv_types(&engine.kv)?;
             if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
             rusting_strata::backend::set_margin_floor(engine.margin_given());
             let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
@@ -3073,7 +3021,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
             say!("listening on {}", l.local_addr()?);
             if !l.local_addr()?.ip().is_loopback() && rusting_strata::gpu_model::rpc::key().is_empty() {
-                say!("warning: no STRATA_RPC_KEY, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
+                say!("warning: no --rpc-key, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
             }
             let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
                 fixed_experts: engine.fixed_experts, vram_margin: margin };
@@ -3094,6 +3042,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             for (ty, n) in hist { println!("{n:5} {ty}"); }
         }
         Cmd::Score { model, input, mut engine } => {
+            engine.apply_args()?;
             let text = if input == "-" {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s)?;
@@ -3131,9 +3080,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
+            engine.apply_args()?;
             engine.own_calib(&model);
-            let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            engine.ds_env()?;
             let g = engine.open_model(&model)?;
             engine.take_sampling(&g);
             engine.own_reserve(&g);
@@ -3193,6 +3141,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
+            engine.apply_args()?;
             let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
@@ -3228,7 +3177,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
         }
         Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
-            let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            engine.apply_args()?;
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
@@ -3241,7 +3190,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.ctx = engine.ctx.max(needed);
             if rusting_strata::engine::runs(g.arch_name()) {
                 engine.own_calib(&model);
-                engine.ds_env()?;
                 // A --ctx below the test grows to fit it, as on the main engine.
                 if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                 // After the context is final: the reserve is sized from the `--ctx` this run really uses.
@@ -3261,18 +3209,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let m = engine.load_text_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.text_runner(&m, &model)?;
-            // STRATA_BENCH_SETTLE=SECS: let the n-gram table's RAM tier fill first, as a server does while it idles.
-            if let Some(secs) = std::env::var("STRATA_BENCH_SETTLE").ok().and_then(|v| v.parse::<u64>().ok()) && let Some(c) = m.standard().and_then(|m| m.ngram_cache()) {
-                let t = Instant::now();
-                c.settle(Duration::from_secs(secs));
-                say!("n-gram RAM tier: {} MiB after {:.1} s", c.stats().0 >> 20, t.elapsed().as_secs_f64());
-            }
             let mut results = Vec::with_capacity(pp.len());
             for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
-                // STRATA_BENCH_FORCED: decode the prose's continuation instead of the argmax, one token a step, so
-                // runs whose rounding differs still route the same tokens (a model larger than RAM depends on which).
-                let forced = if std::env::var_os("STRATA_BENCH_FORCED").is_some() { Some(prose(&tok, n + tg)?) } else { None };
                 // Match the model-specific benches. Keep first-use work out of the samples.
                 if depth == 0 {
                     r.reset()?;
@@ -3287,10 +3226,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let before = disk_read();
                     let t = Instant::now();
-                    let k = if let Some(f) = &forced {
-                        for &tok in &f[n..] { r.step(tok)?; }
-                        tg
-                    } else if let Runner::KazeT(m) = &mut r {
+                    let k = if let Runner::KazeT(m) = &mut r {
                         // On prose Kaze-T1 Chat often emits an end marker immediately.
                         // Time exactly tg forward steps, including after a marker.
                         let mut logits = l;
@@ -3309,8 +3245,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     say!("decode I/O: {:.1} MiB/token from disk", bytes as f64 / count as f64 / 1048576.0);
                 }
                 if let Some(c) = m.standard().and_then(|m| m.ngram_cache()) {
-                    let (held, ram, map) = c.stats();
-                    say!("n-gram RAM tier: {} MiB, {:.1}% of row reads so far from RAM", held >> 20, 100.0 * ram as f64 / (ram + map).max(1) as f64);
+                    say!("n-gram table: {} MiB in the file cache", c.cached() >> 20);
                 }
                 // R3: the attained expert-read bandwidth (bytes per token x tokens per second), against the ~900 GB/s
                 // of the V100, for the prefetch decision the window records.
@@ -3357,16 +3292,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, cpu_frac_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
-            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
+            let interval = configured_status_interval(status_interval, pretty);
             term::live(false, interval, pretty, graph);
-            set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
+            use_kv(&kv)?;
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
             if split.is_some() { say!("note: --split is ignored by calibrate; measurements use the free-VRAM split"); }
 
             if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, backend,
                                              device, ctx, vram_margin, kv, setup, pp, tg, reps, samples, seed, out, dry_run }) = sub {
-                set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;
+                use_kv(&kv)?;
                 let mut s = CalibSettings::new(model);
                 s.extra = setup.args();
                 s.backend = backend; s.device = device; s.vram_margin = vram_margin; s.kv = kv;
@@ -3423,8 +3358,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             if let Some(r) = with_arch!(g.arch_name(), A => {
-                // SAFETY: no thread runs yet. The check needs no GPU.
-                if std::env::var_os("STRATA_DS_GPU").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU", "0") } }
+                settings::update(|s| s.gpu = Some(false));
                 <A as rusting_strata::engine::Arch>::check(&g)
             }) {
                 println!("check: {} ok, {} tensors", r?, g.tensors.len());
@@ -3489,12 +3423,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
-            let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            let _ = kv_types(&engine.kv)?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
+            engine.apply_args()?;
             engine.own_calib(&model);
-            engine.ds_env()?;
             let g = engine.open_model(&model)?;
             engine.take_sampling(&g);
             engine.own_reserve(&g);
@@ -3618,13 +3552,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
+            settings::update(|s| {
+                s.update_check = host.no_update_check.then_some(false);
+                s.private_image_urls = host.allow_private_image_urls;
+                s.sandbox_image = host.sandbox_image.clone();
+                s.sandbox_net = host.sandbox_net;
+            });
             rusting_strata::update::notice();
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
-            let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            engine.ds_env()?;
-            // What `ds_env` set, so a `--router` load can start from it again.
-            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_SPLIT", "STRATA_FIXED_EXPERTS", "STRATA_DS_CPU_SHARE"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+            engine.apply_args()?;
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
@@ -3637,7 +3574,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for r in entries {
                     let mut e = r.engine.clone();
                     e.parallel = host.parallel;
-                    let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
+                    let _ = kv_types(&e.kv).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     say!("router: {} = {}", r.alias, path.display());
                     routed.push(Routed { alias: r.alias.clone(), path, engine: e, ctx_given: r.ctx_given, device_given: r.device_given, forced: r.forced.clone() });
@@ -3650,8 +3587,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
             }
             let routed = std::sync::Arc::new(routed);
-            let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
-            anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
+            let api_key = api_key.as_deref().map(secret).transpose().context("--api-key")?;
             let no_webui = host.no_webui;
             let mut keys_time = host.api_keys.as_ref().and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
             let users = match &host.api_keys {
@@ -3664,7 +3600,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
             // Beside the default models folder (its parent), whatever --models-dir says.
-            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
+            let mcp = mcp.unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
             // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
             let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
             let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp));
@@ -3803,7 +3739,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // would otherwise need nothing. Behind a reverse proxy or a tunnel on
                     // this computer every peer is loopback, so a proxy's header or a Host that is not a loopback
                     // name is refused too. A proxy that sends neither cannot be told apart from a local browser:
-                    // docs/USAGE.md says to set a key there.
+                    // The README says to set a key there.
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
                             || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
@@ -3960,8 +3896,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
-            // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
-            let ple0 = std::env::var_os("STRATA_PLE");
+            // `--ple`: the table of a model with none of its own and none chosen on the page.
+            let ple0 = settings::get().ple.clone();
+            // Whether `--device` was named, on the command line or by a load from the page.
+            let mut device_given = DEVICE_GIVEN.load(Relaxed);
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
             // `--router`: `--ctx` as given on the command line or above the first section.
@@ -3986,7 +3924,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 let p = &target.path;
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx, old_ds_devices, old_split) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"), std::env::var_os("STRATA_SPLIT"));
+                let (old, old_ctx, old_given) = (engine.clone(), rusting_strata::CTX.load(Relaxed), device_given);
                 let o = s.opts.lock().unwrap().take();
                 // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
                 // a model without a section; this load's options from the page go on top. The page's projector choices stay.
@@ -3996,10 +3934,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let aux = std::mem::take(&mut engine.aux);
                     engine = r.map_or_else(|| s.base.clone(), |r| r.engine.clone());
                     engine.aux = aux;
-                    // SAFETY: between loads, as `set_kv_env_for` below; no model thread runs.
-                    for (k, v) in &env0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
-                    prep = engine.ds_env_with(r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given))
-                        .and_then(|()| set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref()));
+                    device_given = r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given);
                     rusting_strata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
                 }
                 if prep.is_ok() && !o.is_null() {
@@ -4008,34 +3943,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         if o["threads"] == 0 { engine.threads = threads0; }
                         // The models outside the main engine read their limit here (`ctx_limit`).
                         if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
-                        if !o["device"].is_null() {
-                            // SAFETY: between loads, before the next model opens its GPUs.
-                            unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
-                        }
-                        if !o["split"].is_null() {
-                            match &engine.split {
-                                Some(s) => unsafe { std::env::set_var("STRATA_SPLIT", s) },
-                                None => unsafe { std::env::remove_var("STRATA_SPLIT") },
-                            }
-                        }
-                        // `runner` also sets it, and calibrate runs before `runner`.
-                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())
+                        device_given |= !o["device"].is_null();
+                        Ok(())
                     });
                 }
-                // The n-gram table the page chose for this model, else its --ple (a --router section's), else STRATA_PLE. Gguf::open and calibrate's runs read it.
+                prep = prep.and_then(|()| engine.apply(device_given));
+                // The n-gram table the page chose for this model, else its --ple (a --router section's), else the server's. Gguf::open and calibrate's runs read it.
                 let aux = if prep.is_ok() { engine.set_aux(&o, p) } else { Ok(()) };
                 if prep.is_ok() && aux.is_ok() {
-                    // SAFETY: as `set_kv_env_for` above, between loads.
-                    match engine.ple_for(p).map(Path::as_os_str).or(ple0.as_deref()) {
-                        Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
-                        None => unsafe { std::env::remove_var("STRATA_PLE") },
-                    }
+                    let ple = engine.ple_for(p).map(PathBuf::from).or_else(|| ple0.clone());
+                    settings::update(|s| s.ple = ple);
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
-                let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == true && engine.gpu {
+                let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == engine.gpu {
                     (engine.chunk, engine.mtp) = (None, None);
-                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&target)));
                     // A margin the page never set stays unset in the measurements too.
                     vram_margins(&engine.margin_spec(), &engine.device)
@@ -4087,18 +4009,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) => {
                         engine = old;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
-                        // SAFETY: between loads, after the failed load attempt has dropped.
-                        match old_ds_devices {
-                            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
-                            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
-                        }
-                        match old_split {
-                            Some(v) => unsafe { std::env::set_var("STRATA_SPLIT", v) },
-                            None => unsafe { std::env::remove_var("STRATA_SPLIT") },
-                        }
-                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                        let _ = engine.own_margin();
-                        let _ = engine.vision_gpu();
+                        device_given = old_given;
+                        engine.apply(device_given)?;
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
@@ -4178,9 +4090,6 @@ fn bench_own<A: rusting_strata::engine::Arch>(g: &Gguf, model: &Path, pp: &[usiz
     if let Some(&n) = pp.first() { m.prefill(&prose(&tok, n)?, Default::default())?; }
     for &n in pp {
         let ids = prose(&tok, n)?;
-        // STRATA_BENCH_FORCED: decode the prose's continuation instead of the argmax, so configurations whose rounding
-        // differs still route the same tokens (a model larger than RAM depends on which).
-        let forced = if std::env::var_os("STRATA_BENCH_FORCED").is_some() { Some(prose(&tok, n + tg)?) } else { None };
         let (mut p, mut d) = (Vec::new(), Vec::new());
         let (mut traffic, mut count, mut read) = (ExpertTraffic::default(), 0u64, Some(0u64));
         for _ in 0..reps {
@@ -4191,7 +4100,7 @@ fn bench_own<A: rusting_strata::engine::Arch>(g: &Gguf, model: &Path, pp: &[usiz
             mat::take_ds_traffic(); // discard warm-up and prefill
             let before = disk_read();
             let t = Instant::now();
-            let k = if let Some(f) = &forced { for &t in &f[n..] { m.step(t)?; } tg } else { core::greedy(&mut m, &tok, logits, &eos, tg)? };
+            let k = core::greedy(&mut m, &tok, logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
             read = read.zip(before).zip(disk_read()).map(|((acc, start), end)| acc + end.saturating_sub(start));
             traffic += mat::take_ds_traffic();
@@ -4330,7 +4239,7 @@ static CALIB_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// repeated to length made n-gram and MTP drafts hit almost every time, so speculative decode looked faster than in
 /// real chats. `coding` is real code: it repeats punctuation and identifiers, which changes both n-gram acceptance
 /// and the prefill cost.
-const CALIB_PROSE: &str = include_str!("../docs/USAGE.md");
+const CALIB_PROSE: &str = concat!(include_str!("../README.md"), include_str!("../THANKS.md"));
 const CALIB_CODE: &str = include_str!("calibrate.rs");
 
 /// Resolve a task label to a prompt file.
@@ -4430,6 +4339,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
         "--short".into(), short.to_string().into(),
         "--device".into(), s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",").into(),
         "--json-out".into(), json.as_os_str().to_os_string(),
+        "--calibration-run".into(),
     ];
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
@@ -4437,6 +4347,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     if let Some(f) = knobs.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
         args.extend(["--cpu-frac".into(), format_cpu_frac(f).into()]);
     }
+    if let Some(p) = &settings::get().ple { args.extend(["--ple".into(), p.as_os_str().to_os_string()]); }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
@@ -4470,28 +4381,9 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     let json = dir.join(format!("bench-{}-{id}.json", std::process::id()));
     let prompt = calib_prompt(task, &dir)?;
     let exe = std::env::current_exe().context("finding this executable")?;
-    let chunk = knobs.i("chunk");
-
     let build = |reps: usize| {
         let mut c = Command::new(&exe);
-        c.env("STRATA_CALIB_CHILD", "1");
         c.args(bench_sample_args(s, knobs, pps, reps, &json, prompt.as_deref()));
-        // Never let a pre-existing calibration file contaminate a calibration sample (especially `auto` baselines).
-        c.env("STRATA_CALIBRATING", "1");
-        // The architectures outside the main engine read their chunk from the environment at prefill time.
-        if let Some(chunk) = chunk {
-            c.env("STRATA_DS_CHUNK", chunk.to_string());
-        }
-        if let Some(f) = knobs.get("cpu_frac") {
-            if f.is_finite() && (0.0..=1.0).contains(&f) {
-                let v = format_cpu_frac(f);
-                c.env("STRATA_DS_CPU_SHARE", &v);
-                c.env("STRATA_CPU_FRAC", &v);
-            } else {
-                c.env_remove("STRATA_DS_CPU_SHARE");
-                c.env_remove("STRATA_CPU_FRAC");
-            }
-        }
         c
     };
     let run = |reps, seq| -> anyhow::Result<CappedOutput> {
@@ -4592,7 +4484,7 @@ fn model_is_moe(g: &Gguf) -> bool {
 /// Sentinel knob value for `cpu_frac` meaning `auto` (the engine's built-in adaptive or default split).
 const CPU_FRAC_AUTO: f64 = -1.0;
 
-/// Whether `arch` honors a CPU/GPU expert split (`--cpu-frac` / `STRATA_DS_CPU_SHARE`) during GPU prefill.
+/// Whether `arch` honors a CPU/GPU expert split (`--cpu-frac`) during GPU prefill.
 /// Own-arch MoE models with a hybrid expert path always split missed experts; main-engine MoE models only
 /// do so when `--prefill-cpu` is enabled (otherwise every missed prefill expert runs on the GPU).
 fn arch_supports_cpu_frac(arch: &str, is_moe: bool, prefill_cpu: bool) -> bool {
@@ -4674,12 +4566,9 @@ fn own_chunk(arch: &str) -> usize { with_arch!(arch, A => rusting_strata::engine
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
-    if arch == "gemma4" || arch == rusting_strata::muse_glimmer::ARCH { Some(256) }
-    else if arch == "glm5-next" { Some(512) }
-    else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
-    else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
-    else if arch == "deepseek41" || arch == rusting_strata::nemochonk::ARCH { None }
-    else { Some(4096) }
+    if arch == "deepseek41" || arch == rusting_strata::nemochonk::ARCH { return None }  // they size it themselves
+    if rusting_strata::inkling2::is_arch(arch) { return Some(256) }  // its GPU prefill clamps to 256
+    Some(with_arch!(arch, A => <A as rusting_strata::engine::Arch>::CHUNK).unwrap_or(4096))
 }
 
 /// The chunk values to search for `arch`, and one line per value dropped or added with the reason; `None` when the
@@ -6075,11 +5964,11 @@ impl Sched {
     /// (fewer graphs to capture).
     fn run(&mut self, g: &mut GpuModel) {
         // ponytail: fixed row count from which the GEMM forward (`step_batch`) replaces the matvec one; `calibrate`
-        // should measure it per model and machine. STRATA_BATCH_MIN overrides. With experts 16: below it the step of
+        // should measure it per model and machine. With experts 16: below it the step of
         // `STEP_ROWS` rows, whose missed experts the CPU worker runs beside the GPU, was faster (Qwen3.6-35B-A3B, RTX 3060).
         // Dense 4: at 4 rows step_batch took 15.9 ms against step_rows' 17.0 (Qwen3-4B Q4_K_M) and 29.4 against 36.9
         // (BF16), and from 5 rows step_rows needs two forwards.
-        let min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
+        let min = if g.is_moe() { 16 } else { 4 };
         // Resolve pressure before draining the batch so a suspended step can
         // never be included in a forward with its KV absent.
         let mut pending: Vec<_> = self.steps.iter().map(|step| step.0).collect();
@@ -6331,7 +6220,7 @@ impl Serving {
 
 /// Resolve `--mtp-model` / `--draft-model` (`.gguf` file, HF `.safetensors` file, or directory containing either
 /// `model.gguf`/`model-dflash-q8_0.gguf` or `model.safetensors` + `config.json`) and open it as a companion GGUF.
-/// If `.gguf` is missing (or `STRATA_EAGLE3_RECONVERT` / `STRATA_DFLASH_RECONVERT` is set) and `.safetensors` +
+/// If `.gguf` is missing and `.safetensors` +
 /// `config.json` are present, converts natively in Rust.
 fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
     let Some(p) = path else { return Ok(None) };
@@ -6341,8 +6230,6 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
     {
         return Ok(Some(Gguf::open_embedded_gguf(part_path, off, len)?));
     }
-    let reconvert = std::env::var_os("STRATA_DFLASH_RECONVERT").is_some()
-        || std::env::var_os("STRATA_EAGLE3_RECONVERT").is_some();
     let cfg_probe = if p.is_dir() {
         p.join("config.json")
     } else if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
@@ -6351,9 +6238,8 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         PathBuf::new()
     };
     let is_dflash = cfg_probe.exists() && rusting_strata::gguf::is_dflash_config(&cfg_probe);
-    let use_q8 = std::env::var_os("STRATA_DFLASH_Q8").is_some_and(|v| v != "0");
     let gguf_name = if is_dflash {
-        if use_q8 { "model-dflash-q8_0.gguf" } else { "model-dflash-q4_0.gguf" }
+        "model-dflash-q4_0.gguf"
     } else {
         "model.gguf"
     };
@@ -6385,7 +6271,7 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         }
     }
     if let Some((st, cfg)) = st_cfg
-        && (!gguf.exists() || reconvert)
+        && (!gguf.exists())
         && st.exists()
         && cfg.exists()
     {
@@ -6521,12 +6407,9 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
     let (tpl, jinja) = template(&g, &engine)?;
-    // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
-    engine.own_margin()?;
-    engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::engine::runs(arch).then(OwnState::new);
+    let _own = rusting_strata::engine::runs(arch).then_some(OwnState);
     let (aux_g, m);
     let mut workers = Vec::new();
     let mut r = if _own.is_some() {
@@ -6544,7 +6427,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
-    // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
+    // Start deferred page-cache preload now that GPU upload (and warm-up) finished.
     g.start_deferred_preload();
     {
         let mut st = s.stats.lock().unwrap();
@@ -6599,27 +6482,12 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     }
 }
 
-/// What a model outside the main engine leaves in the process: the GPUs of `deepseek::mat` and the `STRATA_*`
-/// defaults its architecture set. Dropping it frees the GPUs and puts the variables back, so the next model (of any
-/// architecture) starts clean.
-struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl OwnState {
-    /// Called before a model of its own forward opens the GPUs (`Engine::own_margin` has set its `--vram-margin`);
-    /// remembers the environment to restore on drop.
-    fn new() -> OwnState {
-        OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
-    }
-}
+/// Frees the GPUs of `deepseek::mat` when a model outside the main engine is dropped.
+struct OwnState;
 
 impl Drop for OwnState {
-    fn drop(&mut self) {
-        // `dev_free` clears the margin too.
-        rusting_strata::deepseek::mat::dev_free();
-        for (k, v) in &self.0 {
-            unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
-        }
-    }
+    // `dev_free` clears the margin too.
+    fn drop(&mut self) { rusting_strata::deepseek::mat::dev_free(); }
 }
 
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
@@ -7766,45 +7634,10 @@ mod preset_tests {
         let e = &r.unwrap().entries;
         assert_eq!((&e[0].engine.device[..], e[0].device_given), (&[0][..], true));
         assert_eq!((&e[1].engine.device[..], e[1].device_given), (&[0][..], false));
-        // `ds_env_with(true)` must overwrite an inherited multi-GPU `STRATA_DS_DEVICES` with "0".
-        let prev = std::env::var_os("STRATA_DS_DEVICES");
-        unsafe { std::env::set_var("STRATA_DS_DEVICES", "0,1") };
-        e[0].engine.ds_env_with(e[0].device_given).unwrap();
-        let got = std::env::var("STRATA_DS_DEVICES").ok();
-        match prev {
-            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
-            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
-        }
-        assert_eq!(got.as_deref(), Some("0"));
-        let _ = std::fs::remove_file(&p);
-    }
-    #[test]
-    fn kv_overrides_lower_layer_k_and_v_in_router_and_preset() {
-        let p = std::env::temp_dir().join(format!("strata-kv-override-{}.toml", std::process::id()));
-        std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n[sym]\nmodel = \"a.gguf\"\nkv = \"f16\"\n[mix]\nmodel = \"b.gguf\"\nkv = \"f16\"\nv = \"q2\"\n[inherit]\nmodel = \"c.gguf\"\n").unwrap();
-        let f = p.to_str().unwrap();
-        let eff = |e: &super::Engine| super::effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
-        let e = &r.unwrap().entries;
-        assert_eq!(eff(&e[0].engine), ("f16".into(), "f16".into()), "section kv must override top-level k/v");
-        assert_eq!(eff(&e[1].engine), ("f16".into(), "q2".into()), "section kv+v must override top-level k/v");
-        assert_eq!(eff(&e[2].engine), ("q8".into(), "q4".into()), "section without kv keeps top-level k/v");
-        // CLI `--kv` wins over both top-level and section `k`/`v`.
-        let (out, r) = super::expand_router(["rustingstrata", "serve", "--router", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
-        let m = super::cli_command().try_get_matches_from(&out).unwrap();
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
-        assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override router top-level k/v");
-        assert_eq!(eff(&r.unwrap().entries[2].engine), ("f16".into(), "f16".into()), "CLI --kv must override router section k/v");
-        // Top-level `kv` still combines with a section overriding only one half (`k`).
-        std::fs::write(&p, "kv = \"q8\"\n[half]\nmodel = \"a.gguf\"\nk = \"f16\"\n").unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
-        assert_eq!(eff(&r.unwrap().entries[0].engine), ("f16".into(), "q8".into()));
-        // Same for `--preset`: CLI `--kv` replaces preset `k`/`v`.
-        std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n").unwrap();
-        let out = super::expand_preset(["rustingstrata", "serve", "--preset", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
-        let m = super::cli_command().try_get_matches_from(&out).unwrap();
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
-        assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override preset k/v");
+        // A section that names `device = 0` runs there, not on every GPU.
+        e[0].engine.apply(e[0].device_given).unwrap();
+        assert_eq!(super::settings::get().devices, [0]);
+        super::settings::update(|s| *s = Default::default());
         let _ = std::fs::remove_file(&p);
     }
     #[test]
@@ -8327,17 +8160,6 @@ mod bench_tests {
         assert_eq!(pe["at_decode_tok_s"], 129.7);
     }
 
-    /// A model outside the main engine leaves no `STRATA_*` default behind for the next model.
-    #[test]
-    fn own_state_restores_the_environment() {
-        // Safety: no other test reads this variable.
-        unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
-        unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
-        drop(st);
-        assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
-    }
-
     #[test]
     fn bench_record_rejects_json_out_dash() {
         let e = Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--json-out", "-"]).err().unwrap();
@@ -8420,24 +8242,6 @@ mod calibrate_cli_tests {
     }
 
     #[test]
-    fn explicit_chunk_environment_variables_are_not_overwritten() {
-        assert_eq!(chunk_env_updates(512, |_| false), [("STRATA_DS_CHUNK", "512".to_string())]);
-        assert!(chunk_env_updates(512, |_| true).is_empty());
-    }
-
-    #[test]
-    fn calibration_chunk_environment_is_restored_for_the_next_model() {
-        const KEY: &str = "STRATA_TEST_CALIB_RESTORE";
-        let original = std::env::var_os(KEY);
-        unsafe { std::env::remove_var(KEY) }
-        CALIB_ENV.lock().unwrap().push((KEY, original.clone()));
-        unsafe { std::env::set_var(KEY, "256") }
-        assert_eq!(std::env::var_os(KEY).as_deref(), Some(std::ffi::OsStr::new("256")));
-        restore_calib_env();
-        assert_eq!(std::env::var_os(KEY), original, "the next model must not inherit this chunk");
-    }
-
-    #[test]
     fn workloads_must_fit_the_context_being_measured() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         s.ctx = 2048; s.pp = vec![128, 4096]; s.tg = 16;
@@ -8471,46 +8275,44 @@ mod calibrate_cli_tests {
     }
 
     #[test]
-    fn arena_is_on_by_default_and_the_last_switch_wins() {
+    fn arena_is_on_by_default_and_the_last_value_wins() {
         for (flags, on) in [
-            (vec![], true), (vec!["--arena"], true), (vec!["--no-arena"], false), (vec!["--arena=false"], false),
-            (vec!["--arena", "--no-arena"], false), (vec!["--no-arena", "--arena"], true),
+            (vec![], true), (vec!["--arena", "on"], true), (vec!["--arena", "off"], false), (vec!["--arena=false"], false),
+            (vec!["--arena", "off", "--arena", "on"], true),
         ] {
             let args = ["rustingstrata", "bench", "--model", "m.gguf"].into_iter().chain(flags.iter().copied());
             let Some(Cmd::Bench { engine, .. }) = Cli::try_parse_from(args).unwrap().cmd else { panic!("wrong command") };
-            assert_eq!(engine.arena.enabled(), on, "{flags:?}");
-            let forwarded = engine.calib_setup().args();
-            if flags.is_empty() { assert!(forwarded.is_empty()); }
-            else { assert_eq!(forwarded, [if on { "--arena" } else { "--no-arena" }]); }
+            assert_eq!(engine.arena, on, "{flags:?}");
+            assert_eq!(engine.calib_setup().args(), if on { vec![] } else { vec!["--arena", "off"] });
         }
     }
 
     #[test]
     fn calibrate_takes_the_setup_flags_of_the_runs_and_hands_them_to_bench() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
-            "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
+            "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--ple", "t.gguf",
+            "--threads", "6", "--cache-ram", "0", "--arena", "off", "--host-share", "4",
         ]).unwrap();
         let Some(Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("wrong command") };
         assert_eq!(kv, "turbo4-3");
         assert_eq!(setup.ple, Some(PathBuf::from("t.gguf")));
         let args = setup.args();
-        assert_eq!(args, ["--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
+        assert_eq!(args, ["--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena", "off"]);
         // `bench` must take every one of them, with the flags calibrate always passes.
         let bench = ["rustingstrata", "bench", "--model", "m.gguf", "--kv", "turbo4-3"].into_iter().chain(args.iter().map(String::as_str));
         assert!(matches!(Cli::try_parse_from(bench).unwrap().cmd, Some(Cmd::Bench { .. })));
-        let spec = Cli::try_parse_from(["rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--v", "q4", "--ple", "t.gguf"]).unwrap();
+        let spec = Cli::try_parse_from(["rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--threads", "4", "--ple", "t.gguf"]).unwrap();
         let Some(Cmd::Calibrate { sub: Some(CalibrateSub::Spec { setup, .. }), .. }) = spec.cmd else { panic!("wrong command") };
-        assert_eq!(setup.args(), ["--v", "q4"]);
+        assert_eq!(setup.args(), ["--threads", "4"]);
     }
 
     #[test]
     fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
-            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3",
+            "--ctx", "32768", "--kv", "turbo4-3", "--kv-host", "3",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
-            "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
+            "--cpu-frac", "0.5", "--host-share", "4", "--arena", "off", "--pin", "--prefill-cpu",
             "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
             "--mtp-model", "head.gguf",
         ]).unwrap();
@@ -8524,9 +8326,9 @@ mod calibrate_cli_tests {
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
         assert_eq!(s.extra, [
-            "--k", "q8", "--v", "f16", "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
+            "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
             "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
-            "--arena", "--pin", "--prefill-cpu",
+            "--arena", "off", "--pin", "--prefill-cpu",
         ]);
 
         // Every forwarded flag must round-trip cleanly through `bench_sample_args` into `Cmd::Bench`.
@@ -8535,8 +8337,6 @@ mod calibrate_cli_tests {
         let Some(Cmd::Bench { engine: bench, .. }) = Cli::try_parse_from(&bench_args).unwrap().cmd else { panic!("wrong command") };
         assert_eq!(bench.ctx, 32768);
         assert_eq!(bench.kv, "turbo4-3");
-        assert_eq!(bench.k.as_deref(), Some("q8"));
-        assert_eq!(bench.v.as_deref(), Some("f16"));
         assert_eq!(bench.kv_host.as_deref(), Some("3"));
         assert_eq!(bench.threads, Some(6));
         assert_eq!(bench.cache_ram, 0);
@@ -8544,20 +8344,20 @@ mod calibrate_cli_tests {
         assert_eq!(bench.max_ram, 8192);
         assert_eq!(bench.cpu_frac, Some(0.5));
         assert_eq!(bench.host_share, 4);
-        assert!(bench.arena.enabled() && bench.pin && bench.prefill_cpu);
+        assert!(!bench.arena && bench.pin && bench.prefill_cpu);
         assert_eq!(bench.backend.as_deref(), Some("vulkan"));
         assert_eq!(bench.device, vec![1, 0]);
-        // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split` (docs/CALIBRATION.md).
+        // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split`.
         assert_eq!(bench.split, None);
         assert_eq!(bench.vram_margin, vec!["256", "512"]);
         assert_eq!(bench.mtp_model, Some(PathBuf::from("head.gguf")));
         assert_eq!(bench.draft_model, None);
 
-        // Web load options clear stale --k/--v when `kv` is changed and update `threads`/`cache_ram`.
+        // Web load options replace `kv` and update `threads`/`cache_ram`.
         let updated = engine.with(&json!({"kv": "q4", "threads": 8, "cache_ram": 4096})).unwrap();
         let s2 = serve_calib_settings(Path::new("m.gguf"), &updated, &[256, 512]);
         assert_eq!(s2.kv, "q4");
-        assert!(!s2.extra.iter().any(|a| a == "--k" || a == "--v" || a == "--cache-ram"));
+        assert!(!s2.extra.iter().any(|a| a == "--cache-ram"));
         assert!(s2.extra.windows(2).any(|w| w == ["--threads", "8"]));
 
         // `--draft-model` maps to `--draft-model` (and takes precedence over `--mtp-model`), while defaults emit no extra flags.
@@ -8855,13 +8655,6 @@ mod calibrate_cli_tests {
         k.set("cpu_frac", 0.25);
         set_calibrated_cpu_frac(&mut v, &k);
         assert_eq!(v["cpu_frac"], 0.25);
-
-        // Env updates: explicit env vars win over calibration.
-        let all = cpu_frac_env_updates(0.5, |_| false);
-        assert_eq!(all, vec![("STRATA_DS_CPU_SHARE", "0.5".into()), ("STRATA_CPU_FRAC", "0.5".into())]);
-        let kept = cpu_frac_env_updates(0.5, |name| name == "STRATA_DS_CPU_SHARE");
-        assert_eq!(kept, vec![("STRATA_CPU_FRAC", "0.5".into())]);
-        assert!(cpu_frac_env_updates(-1.0, |_| false).is_empty());
     }
 
     #[test]
@@ -9044,43 +8837,15 @@ mod calibrate_cli_tests {
 
 #[cfg(test)]
 mod kv_type_tests {
-    use super::effective_kv;
-
-    fn pair(kv: &str, k: Option<&str>, v: Option<&str>) -> (String, String) {
-        effective_kv(kv, k, v).unwrap()
-    }
+    use super::kv_types;
 
     #[test]
-    fn symmetric_flag_and_overrides() {
-        assert_eq!(pair("f16", None, None), ("f16".into(), "f16".into()));
-        assert_eq!(pair("turbo4", None, None), ("turbo4".into(), "turbo4".into()));
-        assert_eq!(pair("4", None, None), ("turbo4".into(), "turbo4".into()));
-        assert_eq!(pair("3", None, None), ("turbo3".into(), "turbo3".into()));
-        assert_eq!(pair("2", None, None), ("turbo2".into(), "turbo2".into()));
-        assert_eq!(pair("4-3", None, None), ("turbo4".into(), "turbo3".into()));
-        assert_eq!(pair("f16", Some("turbo4"), None), ("turbo4".into(), "f16".into()));
-        assert_eq!(pair("f16", None, Some("q8")), ("f16".into(), "q8".into()));
-    }
-
-    #[test]
-    fn turbo_aliases_expand_to_independent_types() {
-        assert_eq!(pair("turbo4-3", None, None), ("turbo4".into(), "turbo3".into()));
-        assert_eq!(pair("turbo4-2", None, None), ("turbo4".into(), "turbo2".into()));
-        assert_eq!(pair("turbo3-2", None, None), ("turbo3".into(), "turbo2".into()));
-    }
-
-    #[test]
-    fn arbitrary_kv_pairs_are_allowed() {
-        assert_eq!(pair("f16", Some("f16"), Some("q4")), ("f16".into(), "q4".into()));
-        assert_eq!(pair("f16", Some("q8"), Some("turbo4")), ("q8".into(), "turbo4".into()));
-        assert_eq!(pair("f16", Some("turbo3"), Some("turbo2")), ("turbo3".into(), "turbo2".into()));
-        assert_eq!(pair("f16", Some("turbo4"), Some("turbo3")), ("turbo4".into(), "turbo3".into()));
-    }
-
-    #[test]
-    fn invalid_types_are_rejected() {
-        assert!(effective_kv("f16", Some("bogus"), None).is_err());
-        assert!(effective_kv("f16", None, Some("turbo9")).is_err());
+    fn one_type_or_a_pair() {
+        for (kv, k, v) in [("f16", "f16", "f16"), ("turbo4", "turbo4", "turbo4"), ("4", "turbo4", "turbo4"), ("2", "turbo2", "turbo2"),
+                           ("4-3", "turbo4", "turbo3"), ("turbo4-3", "turbo4", "turbo3"), ("f16-q8", "f16", "q8"), ("q8-turbo4", "q8", "turbo4")] {
+            assert_eq!(kv_types(kv).unwrap(), (k.into(), v.into()), "{kv}");
+        }
+        for kv in ["bogus", "f16-bogus", "f16-q8-q4", ""] { assert!(kv_types(kv).is_err(), "{kv}"); }
     }
 }
 
@@ -9502,7 +9267,7 @@ mod dockerignore_tests {
     }
 
     #[test]
-    fn dockerignore_keeps_all_embedded_build_files_and_excludes_other_docs() {
+    fn dockerignore_keeps_all_embedded_build_files_and_excludes_the_rest() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let ignore_path = root.join(".dockerignore");
         // Cargo.toml excludes .dockerignore from packaged crates, so skip only when absent.
@@ -9511,7 +9276,7 @@ mod dockerignore_tests {
         };
         let rules = parse_dockerignore(&ignore_text);
         let embedded = extract_embedded_files(root);
-        assert!(embedded.iter().any(|p| p == "docs/USAGE.md"), "expected docs/USAGE.md in embedded files");
+        assert!(embedded.iter().any(|p| p == "README.md"), "expected README.md in embedded files");
         assert!(embedded.iter().any(|p| p == "src/calibrate.rs"), "expected src/calibrate.rs in embedded files");
         assert!(embedded.iter().any(|p| p == "src/web/index.html"), "expected src/web/index.html in embedded files");
 
@@ -9531,14 +9296,11 @@ mod dockerignore_tests {
             }
         }
 
-        // Unrelated docs and build/VCS directories remain excluded from the Docker build context.
-        assert!(is_dockerignored(&rules, "docs/HOSTING.md"));
-        assert!(is_dockerignored(&rules, "docs/BENCHMARKS.md"));
-        assert!(is_dockerignored(&rules, "docs/parity/cross-backend.json"));
+        // Build and VCS directories remain excluded from the Docker build context.
         assert!(is_dockerignored(&rules, "target/release/rustingstrata"));
         assert!(is_dockerignored(&rules, ".git/HEAD"));
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
-        assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
+        assert!(is_dockerignored(&rules, "examples/gguf_dump.rs"));
     }
 }
 

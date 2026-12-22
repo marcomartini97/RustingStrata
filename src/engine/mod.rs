@@ -3,6 +3,7 @@
 //! its text looks) and gets sampling, grammars, tools, images, prefix reuse, drafts and `--parallel` from this module.
 //! Everything with a default body is optional: override it only where the architecture needs or gains something.
 pub mod dflash;
+pub mod moe;
 mod prompt;
 mod reply;
 mod run;
@@ -213,32 +214,36 @@ macro_rules! model_basics {
 }
 pub use crate::model_basics as basics;
 
-/// Prompt tokens a forward reads at once: the user's choice, else `default`.
+/// Prompt tokens a forward reads at once: the user's choice, else `default`, or 1 while layer outputs are recorded.
 pub fn chunk(default: usize) -> usize {
-    std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(default)
+    crate::settings::get().chunk.filter(|&n| n > 0).unwrap_or(if crate::settings::recording() { 1 } else { default })
+}
+
+/// The logits after `ids`: `feed(m, chunk, last)` reads them in chunks of `chunk(default)`, the last token on its own with
+/// `last` set, which asks for its logits. A chunk reads each routed expert once, so where RAM does not hold the
+/// experts a larger one means less disk traffic a token.
+pub fn in_chunks<M>(m: &mut M, ids: &[u32], default: usize, mut feed: impl FnMut(&mut M, &[u32], bool) -> Vec<f32>) -> Vec<f32> {
+    let Some(end) = ids.len().checked_sub(1) else { return vec![] };
+    for c in ids[..end].chunks(chunk(default)) { feed(m, c, false); crate::term::prefilled(c.len()); }
+    feed(m, &ids[end..], true)
 }
 
 /// How an architecture wants `deepseek::mat` to use the GPUs.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
     /// Share of the free VRAM for weights and experts, one for each card or one for all.
     pub share: Option<&'static str>,
     /// Experts stay where they were first put.
     pub fixed: bool,
     /// Layers whose expert pages are read ahead from the file.
-    pub prefetch: Option<&'static str>,
+    pub prefetch: Option<usize>,
     /// The weights that are not experts stay on the first card.
     pub plain_first: bool,
 }
 
 pub fn use_gpu() { place(Place::default()) }
 
-/// Sets what the user did not.
+/// How this architecture uses the GPU, unless the user keeps it off the GPU.
 pub fn place(p: Place) {
-    let set = |k: &str, v: Option<&str>| if let Some(v) = v && std::env::var_os(k).is_none() { unsafe { std::env::set_var(k, v) } };
-    set("STRATA_DS_GPU", Some("1"));
-    set("STRATA_DS_GPU_FRACTION", p.share);
-    set("STRATA_DS_NOEVICT", p.fixed.then_some("1"));
-    set("STRATA_GLM_PREFETCH", p.prefetch);
-    set("STRATA_DS_PLAIN_FIRST", p.plain_first.then_some("1"));
+    crate::settings::update(|s| { s.gpu.get_or_insert(true); s.place = p; });
 }

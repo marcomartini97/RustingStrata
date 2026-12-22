@@ -12,7 +12,7 @@ fn first_token_after_france_prompt_is_paris() {
     assert_eq!(tok.decode(&[top]).unwrap(), " Paris", "llama.cpp greedy picks ' Paris'");
 }
 
-/// The CPU path (STRATA_DS_GPU unset) runs the same kernels either way, so the logits agree closely.
+/// The CPU path runs the same kernels either way, so the logits agree closely.
 #[test]
 fn chunked_prefill_matches_token_by_token() {
     let Ok(p) = std::env::var("STRATA_HY4_MODEL") else { eprintln!("STRATA_HY4_MODEL unset, skipping"); return };

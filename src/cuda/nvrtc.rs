@@ -22,9 +22,9 @@ struct Nvrtc {
     _lib: Library,
 }
 
-/// Library names and paths to try, in order. `STRATA_NVRTC` (a path or a name) replaces the whole list.
+/// Library names and paths to try, in order.
 pub fn candidates() -> Vec<PathBuf> {
-    names(cfg!(windows), std::env::var_os("STRATA_NVRTC").map(Into::into), toolkit_roots())
+    names(cfg!(windows), toolkit_roots())
 }
 
 /// Toolkit folders to look in after the bare names: `CUDA_PATH` (set by the Windows installer), and on Linux also
@@ -49,8 +49,7 @@ fn toolkit_roots() -> Vec<PathBuf> {
     v
 }
 
-fn names(windows: bool, forced: Option<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    if let Some(p) = forced { return vec![p]; }
+fn names(windows: bool, roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = cudarc::get_lib_name_candidates("nvrtc").into_iter().map(Into::into).collect();
     if windows {
         // Every CUDA 12.x names its NVRTC `nvrtc64_120_0.dll`; cudarc's list has only the build's own major (13).
@@ -119,20 +118,15 @@ pub fn missing() -> anyhow::Error {
         .map(|p| p.display().to_string()).collect();
     anyhow::anyhow!(
         "the CUDA NVRTC library is not installed or not on the library path (tried: {}); install the CUDA toolkit or its \
-         NVRTC package (12.x for sm_70: 13.x dropped Volta support), or set STRATA_NVRTC to the library file",
+         NVRTC package (12.x for sm_70: 13.x dropped Volta support), or point CUDA_PATH at the toolkit",
         tried.join(", "))
 }
-
-/// `STRATA_NVRTC_OPTS`: extra NVRTC options, space-separated (diagnostics: `--generate-line-info` makes
-/// compute-sanitizer name the source line, `-G` turns the optimizer off). Part of the cubin cache key.
-pub fn extra_opts() -> String { std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default() }
 
 /// Compile `src` to a cubin for `arch`.
 pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {
     let n = lib().ok_or_else(missing)?;
     let src = CString::new(src)?;
-    let mut opts = vec![CString::new(format!("--gpu-architecture={arch}"))?, CString::new("-std=c++17")?];
-    for o in extra_opts().split_whitespace() { opts.push(CString::new(o)?); }
+    let opts = vec![CString::new(format!("--gpu-architecture={arch}"))?, CString::new("-std=c++17")?];
     let ptrs: Vec<*const c_char> = opts.iter().map(|o| o.as_ptr()).collect();
     let ok = |r: c_int, what: &str| if r == 0 { Ok(()) } else { Err(anyhow::anyhow!("{what} failed: NVRTC error {r}")) };
     unsafe {
@@ -166,15 +160,14 @@ mod tests {
     /// Issue 35: the CUDA 12.x Windows DLL, by bare name and under CUDA_PATH, must be on the list.
     #[test]
     fn windows_names_cover_cuda12_and_cuda_path() {
-        let v = names(true, None, vec![PathBuf::from("C:/cuda")]);
+        let v = names(true, vec![PathBuf::from("C:/cuda")]);
         for want in ["nvrtc64_120_0.dll", "nvrtc64_130_0.dll", "C:/cuda/bin/nvrtc64_120_0.dll", "C:/cuda/bin/x64/nvrtc64_130_0.dll"] {
             assert!(v.contains(&PathBuf::from(want)), "{want} missing from {v:?}");
         }
-        let linux = names(false, None, vec![PathBuf::from("/home/u/cuda-13.0")]);
+        let linux = names(false, vec![PathBuf::from("/home/u/cuda-13.0")]);
         assert!(!linux.iter().any(|p| p.to_string_lossy().contains("120_0")));
         for want in ["libnvrtc.so.13", "libnvrtc.alt.so", "/home/u/cuda-13.0/lib64/libnvrtc.alt.so.13"] {
             assert!(linux.contains(&PathBuf::from(want)), "{want} missing");
         }
-        assert_eq!(names(true, Some(PathBuf::from("x.dll")), vec![]), [PathBuf::from("x.dll")]);
     }
 }

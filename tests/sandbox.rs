@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 #[test]
 fn runs_a_real_container() {
     if status()["available"] != true { eprintln!("skip: docker does not answer: {}", status()["error"]); return; }
-    // SAFETY: the only test of this file.
-    unsafe { std::env::set_var("STRATA_SANDBOX_IMAGE", "alpine:3.21") };
+    rusting_strata::settings::update(|s| s.sandbox_image = Some("alpine:3.21".into()));
     if status()["ready"] != true { setup().unwrap(); }
     let root = std::env::temp_dir().join(format!("strata-sandbox-run-{}", std::process::id()));
     let chat = "test0chat1";

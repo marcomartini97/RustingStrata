@@ -1,4 +1,4 @@
-//! Decode attention on the CPU for KV caches in host RAM (`STRATA_KV_HOST`). The GPU copies the queries and
+//! Decode attention on the CPU for KV caches in host RAM (`--kv-host`). The GPU copies the queries and
 //! positions into mapped pinned memory, a stream host function runs this over the cache rows (the CPU reads RAM
 //! far faster than the GPU does over PCIe), and `attn_merge` turns the one split per head into the output.
 use rayon::prelude::*;
@@ -64,11 +64,11 @@ fn fexp(x: f32) -> f32 {
     f32::from_bits(((fi as i32 + 127) << 23) as u32) * p
 }
 
-/// Opt-in fast AVX2+FMA+F16C path for Q8 host KV (`STRATA_HA_Q8_FAST=1`): uses 8-lane FMA, tiled V
+/// Opt-in fast AVX2+FMA+F16C path for Q8 host KV: uses 8-lane FMA, tiled V
 /// accumulation, and a `-88` softmax zero-cutoff (skipping DRAM V reads for zero weights), so outputs
-/// can differ in the last bits from `chunk_generic`. Off by default so `STRATA_KV_HOST` stays bit-exact.
+/// can differ in the last bits from `chunk_generic`. Off by default so `--kv-host` stays bit-exact.
 fn q8_fast_enabled() -> bool {
-    std::env::var_os("STRATA_HA_Q8_FAST").is_some_and(|v| v != "0")
+    false
 }
 
 fn fast_q8_supported(a: &HostAttn) -> bool {
@@ -322,7 +322,7 @@ static PROF: std::sync::Mutex<(u32, f64, usize, f64)> = std::sync::Mutex::new((0
 pub fn run(a: &HostAttn) {
     let t0 = std::time::Instant::now();
     run_inner(a, pool(), q8_fast_enabled());
-    if std::env::var_os("STRATA_HA_PROF").is_some() {
+    if crate::settings::profile() {
         let mut p = PROF.lock().unwrap();
         p.0 += 1; p.1 += t0.elapsed().as_secs_f64(); p.2 += a.nt;
         if p.0 % 320 == 0 {
@@ -333,13 +333,12 @@ pub fn run(a: &HostAttn) {
     }
 }
 
-/// Its own pool on every logical core (`STRATA_HA_THREADS` overrides): the global one has one thread a physical
+/// Its own pool on every logical core: the global one has one thread a physical
 /// core for the memory-bound GPU expert work, while this int8/f32 math gains from SMT (2.8 to 2.2 ms a layer at 52K).
 fn pool() -> &'static rayon::ThreadPool {
     static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     P.get_or_init(|| {
-        let n = std::env::var("STRATA_HA_THREADS").ok().and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let n = std::thread::available_parallelism().map_or(8, |n| n.get());
         rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("host-attn-{i}")).build().unwrap()
     })
 }
@@ -425,21 +424,9 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
     run(unsafe { &*(user as *const HostAttn) });
 }
 
-// The server drains requests before switching models. Keep the current override
-// separate from the process environment so an omitted flag restores the default.
-static KV_HOST: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
-
-pub fn set_kv_host(value: Option<&str>) {
-    *KV_HOST.lock().unwrap() = match value {
-        Some("all") => Some(0),
-        other => other.and_then(|v| v.parse().ok()),
-    };
-}
-
-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
+/// Whether block `il`'s KV cache lives in host RAM (`--kv-host N`: blocks N and up, `all`: every one).
 pub fn on_host(il: usize) -> bool {
-    if let Some(first) = *KV_HOST.lock().unwrap() { return il >= first; }
-    match std::env::var("STRATA_KV_HOST").ok().as_deref() {
+    match crate::settings::get().kv_host.as_deref() {
         None | Some("") => false,
         Some("all") => true,
         Some(v) => v.parse::<usize>().is_ok_and(|n| il >= n),
@@ -742,8 +729,7 @@ mod avx2 {
             // loop, the eight-position loop plus its tail, or the resize above.
             sc.set_len(rows * n);
 
-            // Fast softmax cutoff at -88.0 (< 6e-39 -> 0.0) so V accumulation skips cold DRAM rows
-            // (opt-in via STRATA_HA_Q8_FAST; default chunk_generic uses fexp's -87.0 clamp).
+            // Fast softmax cutoff at -88.0 (< 6e-39 -> 0.0) so V accumulation skips cold DRAM rows.
             let mut dense = true;
             let mut m = vec![f32::NEG_INFINITY; rows];
             let mut l = vec![0f32; rows];

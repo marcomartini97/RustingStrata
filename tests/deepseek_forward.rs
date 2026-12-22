@@ -1,5 +1,6 @@
 //! Gated by STRATA_DS_MODEL (path to shard 1 of DeepSeek-V4.1-Flash, 1017 or 1214). Skips when unset. About 30 s on
-//! 12 cores; STRATA_DS_GPU=1 runs it on the GPU path.
+//! 12 cores; STRATA_TEST_GPU=cuda runs it on the GPU path.
+mod common;
 use rusting_strata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
 
 #[test]
@@ -9,6 +10,7 @@ fn first_token_after_france_prompt_is_paris() {
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is").unwrap();
     assert_eq!(ids, [671, 6102, 294, 8760, 344]);
+    common::test_gpu();
     let mut m = DsModel::new(&g).unwrap();
     let mut logits = vec![];
     for &t in &ids { logits = m.step(t); }

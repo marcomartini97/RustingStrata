@@ -1,4 +1,4 @@
-//! Optional resident copies of the hot Qwen4, LFM3, and Nanbeige projections in the eight-row CPU layout.
+//! Resident copies (`--fast-cpu` on AVX2) of the hot Qwen4, LFM3, and Nanbeige projections in the eight-row CPU layout.
 //! The file mapping stays intact. The OS can reclaim the original pages as they go cold.
 use super::{avx2, GgmlType, Q5_X8_BLOCK, Q6_X8_BLOCK, Q8K, Q8_X8_BLOCK, Tensor, X8_BLOCK};
 use crate::weights::Weights;
@@ -14,12 +14,10 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub(crate) fn load(w: &Weights, layers: usize) -> Self {
-        let mb = std::env::var("STRATA_CPU_PACK_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let mut cache = Self::default();
-        if mb == 0 || super::prefer_shared_int() || avx2::has_avx512_vl()
-            || std::env::var_os("STRATA_SCALAR").is_some() || std::env::var_os("STRATA_AVX512").is_some()
-            || std::env::var("STRATA_Q4K_X8").as_deref() == Ok("0") { return cache; }
-        let budget = mb.saturating_mul(1 << 20);
+        if super::prefer_shared_int() || avx2::has_avx512_vl() { return cache; }
+        // A quarter of the free memory: the copies save time, not space.
+        let budget = crate::memory::available_ram().unwrap_or(0) as usize / 4;
         let start = std::time::Instant::now();
         let mut add = |t: Tensor| {
             let key = (t.data.as_ptr() as usize, t.rows, t.cols);

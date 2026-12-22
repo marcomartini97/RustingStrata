@@ -146,7 +146,7 @@ impl<'a> Gemma4Model<'a> {
             layers,
             cache: (0..n).map(|_| Cache::default()).collect(),
             toks: vec![],
-            trace: std::env::var("STRATA_G4_TRACE").is_ok(),
+            trace: crate::settings::get().trace,
             cfg,
         })
     }
@@ -156,19 +156,7 @@ impl<'a> Gemma4Model<'a> {
         self.toks.clear();
     }
 
-    fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_G4_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
-    }
+    fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
     /// Attention of the `nt` tokens at positions `p0..` (the cache holds `p0` earlier rows). `h`: a normed row a
     /// token. Returns the output projection, a row a token. One token: the matvecs of decode; more: one pass of
@@ -505,9 +493,7 @@ impl<'a> Gemma4Model<'a> {
     /// in chunks of `engine::chunk` (default 256; 1: one token at a time, which the traces use).
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
         let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
-        let chunk: usize = crate::engine::chunk(256);
-        let chunk = if self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
-        for c in head.chunks(chunk) {
+        for c in head.chunks(crate::engine::chunk(256)) {
             if c.len() == 1 {
                 match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };
                 continue;

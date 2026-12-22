@@ -1,5 +1,5 @@
 //! `rustingstrata update`: replaces the running binary with the newest GitHub release, and the one-line notice
-//! `serve` prints at start when a newer release is out. `STRATA_NO_UPDATE_CHECK=1` turns the notice off.
+//! `serve` prints at start when a newer release is out. `--no-update-check` turns the notice off.
 
 use anyhow::{Context, bail, ensure};
 use std::io::{Read, Write};
@@ -59,7 +59,7 @@ fn out_line(tag: &str) -> String {
 /// Prints one line if a newer release is out. It runs on its own thread and gives up after 5 s, so a machine
 /// without internet starts as before.
 pub fn notice() {
-    if std::env::var("STRATA_NO_UPDATE_CHECK").is_ok_and(|v| v == "1") || ASSET.is_none() { return; }
+    if crate::settings::get().update_check == Some(false) || ASSET.is_none() { return; }
     std::thread::spawn(|| {
         if let Ok((tag, Some(_))) = latest(Duration::from_secs(5)) && newer(&tag, env!("CARGO_PKG_VERSION")) {
             crate::say!("{}", out_line(&tag));

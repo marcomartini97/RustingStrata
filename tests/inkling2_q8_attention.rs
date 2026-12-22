@@ -1,5 +1,4 @@
-//! Deterministic raw Q8 Inkling attention cases for the U/P00/P10/P01/P11 comparison.
-//! Select Q8 flags before process startup and set Q8_ATTENTION_DUMP to an output file.
+//! Inkling 2 attention on a Q8 cache (and the other formats) against a CPU reference that decodes the cache itself.
 mod common;
 use common::{down, up};
 use rusting_strata::{backend::Backend, cuda::Gpu};
@@ -157,70 +156,6 @@ fn read_guarded(gpu: &dyn Backend, buf: &rusting_strata::backend::Buf, case: &st
     data.to_vec()
 }
 
-fn record(file: &mut std::fs::File, name: &str, values: &[f32]) {
-    writeln!(file, "{name} {}", values.len()).unwrap();
-    for value in values { writeln!(file, "{:08x}", value.to_bits()).unwrap(); }
-}
-
-// Only compare with tolerance when this arm actually selects a changed Q8 kernel.
-fn changed_dispatch(name: &str, arm: &str) -> bool {
-    if name.starts_with("decode_") {
-        (arm == "P01" || arm == "P11" || arm == "DEFAULT") && name.contains("_hd128_")
-    } else if name.starts_with("prefill_") {
-        (arm == "P10" || arm == "P11" || arm == "DEFAULT") && name.contains("_hd128_")
-            && name.contains("_win0_") && (1..=4).any(|g| name.contains(&format!("_gqa{g}_")))
-    } else { false }
-}
-
-fn compare_dump(reference: &str, actual: &str, arm: &str) {
-    let mut expected = reference.lines();
-    let mut got = actual.lines();
-    loop {
-        let header = expected.next();
-        let actual_header = got.next();
-        assert_eq!(header, actual_header, "{arm}: case header mismatch");
-        let Some(header) = header else { break };
-        let (name, count) = header.rsplit_once(' ').expect("case header includes value count");
-        let count: usize = count.parse().expect("case count is an integer");
-        assert!(count > 0, "{name}: no values compared");
-        let tolerant = changed_dispatch(name, arm);
-        for index in 0..count {
-            let a = expected.next().expect("reference dump is complete");
-            let b = got.next().expect("candidate dump is complete");
-            let av = f32::from_bits(u32::from_str_radix(a, 16).expect("reference hex"));
-            let bv = f32::from_bits(u32::from_str_radix(b, 16).expect("candidate hex"));
-            assert!(av.is_finite() && bv.is_finite(), "{arm}: case {name}, value {index}: non-finite");
-            if tolerant {
-                assert!((av - bv).abs() <= 1e-5 + 1e-5 * av.abs().max(bv.abs()),
-                    "{arm}: case {name}, value {index}: {av} vs {bv}");
-            } else {
-                assert_eq!(a, b, "{arm}: case {name}, value {index}");
-            }
-        }
-    }
-}
-
-#[test]
-fn dump_comparator_rejects_bit_changes_and_missing_values() {
-    let baseline = "case 2\n3f800000\n40000000\n";
-    compare_dump(baseline, baseline, "self-check");
-    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "case 2\n3f800001\n40000000\n", "self-check")).is_err());
-    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "case 2\n3f800000\n", "self-check")).is_err());
-    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "other 2\n3f800000\n40000000\n", "self-check")).is_err());
-    let q8 = "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n00000000\n3f800000\n";
-    compare_dump(q8, "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n358637bd\n3f800001\n", "P01");
-    assert!(std::panic::catch_unwind(|| compare_dump(q8, "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n3dcccccd\n3f800000\n", "P01")).is_err());
-    assert!(std::panic::catch_unwind(|| compare_dump(q8, "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n7f800000\n3f800000\n", "P01")).is_err());
-    assert!(std::panic::catch_unwind(|| assert_oracle("sensitivity", &[1.0], &[1.1])).is_err());
-    let fallback = "fallback_kq8_vf16_prefill 1\n3f800000\n";
-    assert!(std::panic::catch_unwind(|| compare_dump(fallback, "fallback_kq8_vf16_prefill 1\n3f800001\n", "P11")).is_err());
-    assert!(!changed_dispatch("prefill_seed1_pos0_nt1_gqa8_hd128_win0_newtrue", "P10"));
-    let prefill = "prefill_seed1_pos0_nt1_gqa1_hd128_win0_newtrue 1\n3f800000\n";
-    let rounded = "prefill_seed1_pos0_nt1_gqa1_hd128_win0_newtrue 1\n3f800001\n";
-    compare_dump(prefill, rounded, "P10");
-    assert!(std::panic::catch_unwind(|| compare_dump(q8, "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n00000000\n3f800001\n", "P10")).is_err());
-}
-
 // Probe the driver/device independently of Gpu::new: missing NVRTC and kernel failures
 // after a device is present must remain test failures, not be classified as no CUDA.
 fn cuda_skip_reason() -> Option<&'static str> {
@@ -254,58 +189,13 @@ fn report_cuda_skip(reason: &str) {
     }
 }
 
-fn run_parity_subprocesses() {
-    let dir = std::env::temp_dir().join(format!("inkling-q8-parity-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir(&dir).unwrap();
-    eprintln!("Q8 parity artifacts: {}", dir.display());
-    let exe = std::env::current_exe().unwrap();
-    let mut reference = String::new();
-    let mut enabled = String::new();
-    for (arm, shared, decode) in [("P00", Some("0"), Some("0")), ("P10", Some("1"), Some("0")), ("P01", Some("0"), Some("1")), ("P11", Some("1"), Some("1")), ("DEFAULT", None, None)] {
-        let path = dir.join(format!("{arm}.txt"));
-        let mut command = std::process::Command::new(&exe);
-        command.args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
-            .env("Q8_ATTENTION_DUMP", &path)
-            .env("STRATA_DS_FAST_KERNELS", "0")
-            .env("STRATA_DS_ATTN_OLD", "0")
-            .env("STRATA_DS_ATTN_KP4", "0")
-            .env_remove("GITHUB_STEP_SUMMARY");
-        if let Some(value) = shared { command.env("STRATA_DS_ATTN_Q8_SHARED", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_SHARED"); }
-        if let Some(value) = decode { command.env("STRATA_DS_ATTN_Q8_HD128", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_HD128"); }
-        let output = command.output().expect("run isolated Q8 CUDA case process");
-        assert!(output.status.success(), "{arm} failed; artifacts at {}\n{}\n{}", dir.display(),
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("executed 73 attention cases"), "{arm}: required cases were not executed; artifacts at {}", dir.display());
-        eprintln!("{arm}: executed 73 attention cases");
-        let dump = std::fs::read_to_string(&path).expect("child writes dump");
-        assert!(!dump.is_empty(), "{arm}: empty dump");
-        if arm == "P00" { reference = dump; } else {
-            compare_dump(&reference, &dump, arm);
-            if arm == "P11" { enabled = dump; } else if arm == "DEFAULT" { assert!(enabled == dump, "DEFAULT differs from explicit P11"); }
-        }
-    }
-    std::fs::remove_dir_all(&dir).expect("remove successful parity artifacts");
-}
-
 #[test]
 fn q8_attention_cases() {
     if let Some(reason) = cuda_skip_reason() { report_cuda_skip(reason); return; }
-    if std::env::var_os("Q8_ATTENTION_DUMP").is_none() {
-        run_parity_subprocesses();
-        return;
-    }
-    unsafe {
-        std::env::set_var("STRATA_KV_K", "q8");
-        std::env::set_var("STRATA_KV_V", "q8");
-    }
+    common::set_kv("q8", "q8");
     let gpu = Gpu::new(0).expect("CUDA backend initialization must succeed after device probe");
     assert_eq!(gpu.kv_mode, 1);
     let gpu = &gpu as &dyn Backend;
-    let path = std::env::var_os("Q8_ATTENTION_DUMP").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("inkling-q8-attention-{}.txt", std::process::id())));
-    let mut file = std::fs::File::create(path).unwrap();
     let mut count = 0;
     for seed in [1, 2, 3] {
         for (rows, nh, nr, pointer, pos, hd) in [
@@ -336,8 +226,15 @@ fn q8_attention_cases() {
                     rows, pos, nh, nkv, hd, nr, ext).unwrap();
             }
             let name = format!("decode_seed{seed}_rows{rows}_gqa{nh}_hd{hd}_nr{nr}_ptr{pointer}_pos{pos}");
-            record(&mut file, &format!("{name}_split"), &read_guarded(gpu, &score, &name));
-            record(&mut file, &format!("{name}_out"), &read_guarded(gpu, &out, &name));
+            read_guarded(gpu, &score, &name);
+            let got = read_guarded(gpu, &out, &name);
+            // The reference has no ring: a position past the rows has wrapped.
+            if pos < rows {
+                let k = cpu_cache(&packed_q8(rows, nkv, hd, seed + 4), "q8", rows * nkv, hd);
+                let v = cpu_cache(&packed_q8(rows, nkv, hd, seed + 5), "q8", rows * nkv, hd);
+                assert_oracle(&name, &cpu_attention(&values(nh * hd, seed), &values(nh * nr, seed + 1), &values(nh, seed + 2),
+                    &values(nh * hd, seed + 3), &k, &v, &values(ext * nr, seed + 6), rows, 1, nh, nkv, hd, nr, ext, pos), &got);
+            }
             count += 1;
         }
         for (pos, nt, nh, separate, hd, win) in [
@@ -361,7 +258,18 @@ fn q8_attention_cases() {
                 if separate { new_k.addr() } else { 0 }, if separate { new_v.addr() } else { 0 }, bias.addr(),
                 out.addr() + (GUARD * 4) as u64, pos, nt, nh, nkv, hd, nr, ext, if separate { pos.max(1) } else { pos + nt }, win).unwrap();
             let name = format!("prefill_seed{seed}_pos{pos}_nt{nt}_gqa{nh}_hd{hd}_win{win}_new{separate}");
-            record(&mut file, &name, &read_guarded(gpu, &out, &name));
+            let got = read_guarded(gpu, &out, &name);
+            if win == 0 {
+                let cache = |old: usize, new: usize| {
+                    if !separate { return cpu_cache(&packed_q8(pos + nt, nkv, hd, seed + old), "q8", (pos + nt) * nkv, hd); }
+                    let mut c = cpu_cache(&packed_q8(pos.max(1), nkv, hd, seed + old), "q8", pos.max(1) * nkv, hd);
+                    c.truncate(pos * nkv * hd);
+                    c.extend(cpu_cache(&packed_q8(nt, nkv, hd, seed + new), "q8", nt * nkv, hd));
+                    c
+                };
+                assert_oracle(&name, &cpu_attention(&values(nt * nh * hd, seed), &values(nt * nh * nr, seed + 1), &values(nt * nh, seed + 2),
+                    &values(nt * nh * hd, seed + 3), &cache(4, 6), &cache(5, 7), &values(ext * nr, seed + 8), pos + nt, nt, nh, nkv, hd, nr, ext, pos), &got);
+            }
             count += 1;
         }
     }
@@ -371,10 +279,7 @@ fn q8_attention_cases() {
         ("turbo4", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2"),
         ("q8", "f16"), ("f16", "q8"), ("q4", "q8"),
     ] {
-        unsafe {
-            std::env::set_var("STRATA_KV_K", k_mode);
-            std::env::set_var("STRATA_KV_V", v_mode);
-        }
+        common::set_kv(k_mode, v_mode);
         let fallback = Gpu::new(0).expect("required fallback CUDA backend must initialize");
         let gpu = &fallback as &dyn Backend;
         let (rows, nt, nh, nkv, hd, nr, ext) = (65, 17, 2, 1, 128, 28, 8);
@@ -402,16 +307,14 @@ fn q8_attention_cases() {
         let v_cpu=cpu_cache(&down::<u16>(gpu, &vc), v_mode, rows, hd);
         let prefill=read_guarded(gpu, &out, &name);
         assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,nt,nh,nkv,hd,nr,ext,rows-nt), &prefill);
-        record(&mut file, &format!("{name}_prefill"), &prefill);
         let score = guarded(gpu, nh * rows.div_ceil(64) * (hd + 2));
         let decode = guarded(gpu, nh * hd);
         gpu.ink_attn(q.addr(), r.addr(), sink.addr(), gate.addr(), kc.addr(), vc.addr(), bias.addr(),
             score.addr() + (GUARD * 4) as u64, decode.addr() + (GUARD * 4) as u64,
             rows, rows - 1, nh, nkv, hd, nr, ext).unwrap();
-        record(&mut file, &format!("{name}_split"), &read_guarded(gpu, &score, &name));
+        read_guarded(gpu, &score, &name);
         let decoded=read_guarded(gpu, &decode, &name);
         assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,1,nh,nkv,hd,nr,ext,rows-1), &decoded);
-        record(&mut file, &format!("{name}_decode"), &decoded);
         count += 1;
     }
     assert_eq!(count, 72, "all existing planned cases must execute");
@@ -436,7 +339,6 @@ fn q8_attention_cases() {
         rows, nt, nh, nkv, hd, nr, ext, rows - nt);
     let actual = read_guarded(gpu, &prefill, "nkv2 prefill");
     assert_oracle("nkv2 prefill", &expected, &actual);
-    record(&mut file, "prefill_nkv2_pos48_nt17_gqa2_hd128_win0", &actual);
     let score = guarded(gpu, nh * rows.div_ceil(64) * (hd + 2));
     let decode = guarded(gpu, nh * hd);
     gpu.ink_attn(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(), bias.addr(),
@@ -446,8 +348,7 @@ fn q8_attention_cases() {
         rows, 1, nh, nkv, hd, nr, ext, rows - 1);
     let actual_decode = read_guarded(gpu, &decode, "nkv2 decode");
     assert_oracle("nkv2 decode", &expected_decode, &actual_decode);
-    record(&mut file, "decode_nkv2_rows65_gqa2_hd128_nr28_ptrfalse_pos64_split", &read_guarded(gpu, &score, "nkv2 split"));
-    record(&mut file, "decode_nkv2_rows65_gqa2_hd128_nr28_ptrfalse_pos64_out", &actual_decode);
+    read_guarded(gpu, &score, "nkv2 split");
     let mut swapped_k = k_cpu.clone();
     let mut swapped_v = v_cpu.clone();
     for row in 0..rows {

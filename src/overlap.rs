@@ -14,7 +14,7 @@ pub(crate) fn enabled() -> bool {
 
 pub(crate) fn nemo_enabled() -> bool {
     match MODE.load(Relaxed) {
-        DEFAULT => std::env::var("STRATA_NEMO_OVERLAP").as_deref() != Ok("0"),
+        DEFAULT => true,
         value => value != 0,
     }
 }

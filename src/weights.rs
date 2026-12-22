@@ -508,10 +508,10 @@ fn madvise(p: usize, n: usize, advice: i32) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) -> bool { false }
 
-/// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
+/// `--mlock` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
 /// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
 pub fn mlock_experts_asked() -> bool {
-    std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0")
+    crate::settings::get().mlock
 }
 pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
 
@@ -592,30 +592,23 @@ pub fn mapped_bytes() -> u64 {
     MAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
-/// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
-/// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
-/// `STRATA_PRELOAD=0`/`1` overrides.
+/// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is a
+/// no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read once: a
+/// 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
 pub fn fits_ram() -> bool {
     #[cfg(test)]
     if NO_FIT.get() { return false; }
-    match std::env::var("STRATA_PRELOAD").ok().as_deref() {
-        Some("0") => false,
-        Some(_) => true,
-        None => ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t),
-    }
+    ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t)
 }
 
 /// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
 /// `/proc/self/mountinfo`. `preload` asks for the whole file at once: a server on the network then gets every read
 /// together, and they take the link from all other programs (issue #94). So such a file is read when its pages are
-/// touched. `STRATA_PRELOAD=1` reads it ahead all the same.
+/// touched.
 pub fn net_fs(path: &std::path::Path) -> bool {
-    if std::env::var_os("STRATA_PRELOAD").is_some() { return false; }
     is_net_fs(path)
 }
 
-/// Pure network-filesystem check from `/proc/self/mountinfo`, ignoring `STRATA_PRELOAD`.
 pub fn is_net_fs(path: &std::path::Path) -> bool {
     let (Ok(p), Ok(mounts)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return false };
     net_fs_in(&p, &mounts)
@@ -677,8 +670,7 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
-/// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+/// (issue #132). Used on ZFS when the model does not fit in RAM (when it fits, the preload keeps the table in the page cache).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
@@ -687,13 +679,13 @@ impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
-        let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
-        };
-        if !on { return None; }
+        let on = !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs"));
+        if on { Self::open_direct(path, at, row) } else { None }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn open_direct(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -702,7 +694,7 @@ impl DirectRows {
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
                 Ok(f) => {
-                    crate::say!("reading rows of {} with O_DIRECT (STRATA_DIRECT_ROWS=0 maps them)", path.display());
+                    crate::say!("reading rows of {} with O_DIRECT", path.display());
                     return Some(DirectRows { f, at, row });
                 }
                 Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),
@@ -766,12 +758,9 @@ fn direct_rows_read_what_the_file_holds() {
     let path = std::env::temp_dir().join(format!("strata-direct-{}", std::process::id()));
     let bytes: Vec<u8> = (0..19_017u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(&path, &bytes).unwrap();
-    // SAFETY: tests that read this variable run in no other thread of this binary.
-    unsafe { std::env::set_var("STRATA_DIRECT_ROWS", "1") };
     // A table at an odd offset with rows that cross pages; the last row ends 4 bytes before EOF.
     let (at, row) = (13u64, 1000usize);
-    let d = DirectRows::open(&path, at, row);
-    unsafe { std::env::remove_var("STRATA_DIRECT_ROWS") };
+    let d = DirectRows::open_direct(&path, at, row);
     // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
     if let Some(d) = d {
         let mut buf = Vec::new();
@@ -825,18 +814,11 @@ impl Drop for PreloadPermit {
     }
 }
 
-/// Worker thread count for file-backed page-cache preloading on Linux.
-/// Bounded to 4 by default so synchronous `read_at` saturates NVMe / compressed-FS reads without
-/// flooding all `blk_mq` tags and starving foreground startup reads (`token_embd`, GPU upload).
-/// `STRATA_PRELOAD_THREADS=<n>` overrides (clamped to `1..=avail`).
+/// Worker thread count for file-backed page-cache preloading on Linux. Bounded to 4 by default so synchronous `read_at`
+/// saturates NVMe / compressed-FS reads without flooding all `blk_mq` tags and starving foreground startup reads
+/// (`token_embd`, GPU upload).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> usize {
-    let avail = avail.max(1);
-    if let Some(n) = env_override.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
-        return n.min(avail);
-    }
-    avail.min(4)
-}
+pub(crate) fn preload_threads_for(avail: usize) -> usize { avail.clamp(1, 4) }
 
 /// Initial CPU affinity mask and parallelism captured before `--pin` calls `pin_host()` on the main thread.
 /// Without this, `start_deferred_preload()` running after `pin_host()` would see `available_parallelism() == 1`
@@ -877,8 +859,7 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = std::sync::Arc::clone(&cancel);
     let &(affinity_mask, avail) = initial_preload_affinity();
-    let env_k = std::env::var("STRATA_PRELOAD_THREADS").ok();
-    let k = preload_threads_for(avail, env_k.as_deref());
+    let k = preload_threads_for(avail);
     let spawn = std::thread::Builder::new().name("strata-preload".into()).spawn(move || {
         use std::os::unix::fs::FileExt;
         let _permit = permit;
@@ -989,7 +970,7 @@ fn warm_mapping(b: &[u8]) {
             let _permit = permit;
             // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
             // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
-            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
+            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way.
             let next = std::sync::atomic::AtomicUsize::new(0);
             let k = std::thread::available_parallelism().map_or(1, |k| k.get());
             std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
@@ -1006,14 +987,8 @@ mod preload_tests {
     use super::*;
 
     #[test]
-    fn preload_threads_clamps_default_and_override() {
-        assert_eq!(preload_threads_for(16, None), 4);
-        assert_eq!(preload_threads_for(2, None), 2);
-        assert_eq!(preload_threads_for(1, None), 1);
-        assert_eq!(preload_threads_for(16, Some("2")), 2);
-        assert_eq!(preload_threads_for(4, Some("16")), 4);
-        assert_eq!(preload_threads_for(8, Some("0")), 4);
-        assert_eq!(preload_threads_for(8, Some("bad")), 4);
+    fn preload_threads_clamps() {
+        assert_eq!([16, 2, 1].map(preload_threads_for), [4, 2, 1]);
     }
 
     #[cfg(target_os = "linux")]
@@ -1304,15 +1279,15 @@ fn in_anon(b: &[u8]) -> bool {
 
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
 /// missed VRAM for page cache. Expert files exceed the page cache, so pages read once at load would otherwise outlive
-/// the experts a prompt reads from it. `STRATA_COLD_KEEP` only marks them reclaimable (MADV_COLD) instead. Nothing is
-/// dropped when the model fits in RAM (`fits_ram`), nor from a shard the arena holds (`anon`): a split model larger
-/// than RAM can still have some shards there, and dropping those pages zeroed the experts a later miss read back.
+/// the experts a prompt reads from it. Nothing is dropped when the model fits in RAM (`fits_ram`), nor from a shard the
+/// arena holds (`anon`): a split model larger than RAM can still have some shards there, and dropping those pages
+/// zeroed the experts a later miss read back.
 pub fn cold(b: &[u8]) { cold_with(b, fits_ram()) }
 
 fn cold_with(b: &[u8], fits: bool) {
     if fits || in_anon(b) { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
-    if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
+    if e > a { madvise(a, e - a, 4); }
 }
 
 /// `cold` for heap bytes (a load-time repack, not a mapped file): MADV_DONTNEED would zero-fill their pages, and the
@@ -1345,9 +1320,9 @@ pub fn random_access_always(b: &[u8]) {
 }
 
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
-/// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
+/// larger than RAM keeps room there for the experts it still reads from the host.
 pub fn drop_cached(b: &[u8]) {
-    if fits_ram() || in_anon(b) || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
+    if fits_ram() || in_anon(b) { return cold(b); }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, 21); }
 }

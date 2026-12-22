@@ -61,7 +61,7 @@ pub struct Model<'a> {
     rope_inv_freq: Vec<f64>,
     /// Host copies of the routed experts the fused CPU kernels read, when the model exceeds RAM (`host_cache`).
     host: std::sync::OnceLock<Option<crate::host_cache::HostCache>>,
-    /// RAM tier of a file-backed PLE n-gram table (`ngram_cache`).
+    /// File cache of a file-backed PLE n-gram table (`ngram_cache`).
     ngram: std::sync::OnceLock<Option<crate::ngram_cache::NgramCache>>,
 }
 
@@ -90,7 +90,7 @@ impl Model<'_> {
     pub(crate) fn host_cache(&self) -> Option<&crate::host_cache::HostCache> {
         self.host.get_or_init(|| {
             let (c, n) = (&self.cfg, self.cfg.n_expert);
-            if n == 0 || self.w.g.moe.no_fused { return None; }
+            if n == 0 { return None; }
             let lens = (0..=c.n_layer).filter(|&il| c.is_moe_layer(il) && cpu_moe::fused_experts_supported(self, il))
                 .flat_map(|il| ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].map(|s| self.w.layer(il, s).map_or(0, |t| t.data.len() / n)))
                 .filter(|&len| len > 0).flat_map(|len| std::iter::repeat_n(len, n)).collect::<Vec<_>>();
@@ -98,7 +98,7 @@ impl Model<'_> {
         }).as_ref()
     }
 
-    /// The RAM tier of the PLE n-gram table (`ngram_cache::NgramCache`), made on first use: when the model has a
+    /// The file cache of the PLE n-gram table (`ngram_cache::NgramCache`), made on first use: when the model has a
     /// file-backed table. Its LUT is saved beside the expert profiles.
     pub fn ngram_cache(&self) -> Option<&crate::ngram_cache::NgramCache> {
         self.ngram.get_or_init(|| {
@@ -107,7 +107,7 @@ impl Model<'_> {
             let t = self.w.get(name).ok()?;
             let (path, at) = [Some(self.w.g), self.w.aux_g].into_iter().flatten()
                 .find_map(|g| g.tensors.get(name).map(|i| g.file_of(i)).filter(|(p, at)| {
-                    // The mapped bytes must be this file's: a table read into memory (`--arena`) needs no tier.
+                    // The mapped bytes must be this file's: a table read into memory (`--arena`) needs none.
                     std::fs::metadata(p).is_ok_and(|m| m.len() >= at + t.data.len() as u64)
                 }))?;
             if self.w.g.anon_spans().iter().any(|&(a, n)| { let b = t.data.as_ptr() as usize; b < a + n && a < b + t.data.len() }) { return None; }
@@ -261,7 +261,7 @@ impl<'a> Model<'a> {
     /// Maximum CPU batch size in tokens. Zero denotes the step-only path.
     pub fn cpu_prefill_chunk(&self) -> usize {
         if !self.batched_prefill() { return 0; }
-        std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32)
+        32
     }
 
     /// Actual allocation for persistent CPU projection tiles, after the memory limit.
@@ -556,10 +556,8 @@ impl<'a> Model<'a> {
             }
         }
         // PTQ1_0 rows are copied to the 2-bit PTQ1_0R layout, whose AVX2 tiles decode Ternary Bonsai 27B at 1.7 tok/s
-        // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM; STRATA_PTQ1_REPACK=0 keeps
-        // the file's layout.
-        if fast_matvec && cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()
-            && std::env::var("STRATA_PTQ1_REPACK").as_deref() != Ok("0") {
+        // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM.
+        if fast_matvec && cfg!(target_feature = "avx2") {
             let t0 = std::time::Instant::now();
             let n = w.repack_ptq1_0();
             if n > 0 { crate::say!("ptq1_0: repacked {} MB for the CPU kernels in {:.1} s", n >> 20, t0.elapsed().as_secs_f32()); }
@@ -730,12 +728,7 @@ impl<'a> Model<'a> {
             let t = w.get("per_layer_token_embd.weight")?;
             // The table is left out of `fits_ram` and is not preloaded, so it is read row by row from the drive even
             // when the rest fits: without MADV_RANDOM each 4 KB row fault read a read-ahead window around it.
-            // STRATA_PLE_RANDOM=0 keeps the old rule (only when the model does not fit).
-            if std::env::var("STRATA_PLE_RANDOM").map_or(true, |v| v != "0") && std::env::var_os("STRATA_PRELOAD_PLE").is_none() {
-                crate::weights::random_access_always(t.data);
-            } else {
-                crate::weights::random_access(t.data);
-            }
+            crate::weights::random_access_always(t.data);
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
@@ -1188,10 +1181,8 @@ impl<'a> Model<'a> {
         if self.ple.as_ref().is_some_and(|p| p.direct.is_none()) && rows.len() > 1 {
             let t = self.w.get("per_layer_token_embd.weight").unwrap();
             let rb = t.row_bytes();
-            let tier = self.ngram_cache().map(|c| c.rows());
             for &r in rows {
-                if let Some(b) = t.data.get(r as usize * rb..(r as usize + 1) * rb)
-                    && !tier.as_ref().is_some_and(|c| c.has(b.as_ptr() as usize)) { crate::weights::will_need(b.as_ptr() as usize, rb); }
+                if let Some(b) = t.data.get(r as usize * rb..(r as usize + 1) * rb) { crate::weights::will_need(b.as_ptr() as usize, rb); }
             }
         }
         let mut emb = vec![0f32; self.cfg.n_embd];
@@ -1219,12 +1210,8 @@ impl<'a> Model<'a> {
         if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
-        let tier = self.ngram_cache().map(|c| c.rows());
         let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
-            .filter_map(|r| {
-                let a = base + r as usize * rb;
-                (!tier.as_ref().is_some_and(|c| c.has(a))).then_some([a & !4095, (a + rb - 1) & !4095])
-            }).flatten().collect();
+            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
@@ -1245,16 +1232,12 @@ impl<'a> Model<'a> {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // Rows in the RAM tier first (`ngram_cache`), the rest from the drive.
-        let tier = self.ngram_cache().map(|c| c.rows());
+        let cache = self.ngram_cache();
         let rb = table.row_bytes();
         let mut buf = Vec::new();
         for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
             let at = table.data.as_ptr() as usize + *r as usize * rb;
-            if let Some(b) = tier.as_ref().filter(|_| (*r as usize + 1) * rb <= table.data.len()).and_then(|c| c.get(at, rb)) {
-                table.row_of(b, e);
-                continue;
-            }
+            if let Some(c) = cache { c.note(at); }
             match direct.map(|f| f.read(*r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
                 Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }

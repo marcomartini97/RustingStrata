@@ -1581,12 +1581,12 @@ macro_rules! say {
     ($($t:tt)*) => { $crate::term::say(&format!($($t)*)) };
 }
 
-/// `STRATA_VERBOSE` is set: the run also prints the lines for developers and bug reports ([`detail!`](crate::detail)).
+/// `--verbose` is set: the run also prints the lines for developers and bug reports ([`detail!`](crate::detail)).
 pub fn verbose() -> bool {
-    std::env::var_os("STRATA_VERBOSE").is_some()
+    crate::settings::get().verbose
 }
 
-/// A [`say!`](crate::say) line that only a developer reads: printed with `STRATA_VERBOSE=1`.
+/// A [`say!`](crate::say) line that only a developer reads: printed with `--verbose`.
 #[macro_export]
 macro_rules! detail {
     ($($t:tt)*) => { if $crate::term::verbose() { $crate::say!($($t)*) } };

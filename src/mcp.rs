@@ -41,10 +41,10 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<(String, Spec)>> {
     Ok(out)
 }
 
-/// Seconds to wait for one answer [default 120; `STRATA_MCP_TIMEOUT`]. The first start of an `npx`/`uvx` server
-/// downloads its package, so the default is long.
+/// Seconds to wait for one answer. The first start of an `npx`/`uvx` server
+/// downloads its package, so it is long.
 fn timeout() -> Duration {
-    Duration::from_secs(std::env::var("STRATA_MCP_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(120))
+    crate::settings::get().testing.mcp_timeout.unwrap_or(Duration::from_secs(120))
 }
 
 enum Conn {

@@ -22,7 +22,7 @@ pub(super) struct Dense {
 
 impl Dense {
     pub(super) fn prepare(g: &Gpu) -> Option<Self> {
-        if !g.fns.contains_key("expand_half_q5_k") || std::env::var("STRATA_CUBLAS").is_ok_and(|v| v == "0") {
+        if !g.fns.contains_key("expand_half_q5_k") {
             return None;
         }
         let init = || -> anyhow::Result<Self> {
@@ -142,9 +142,6 @@ impl Dense {
                 )
             }
             .with_context(|| format!("cuBLAS {count} x {rows} x {cols}"))?;
-            if *SYNC_EACH {
-                g.stream.synchronize()?;
-            }
         }
         Ok(())
     }

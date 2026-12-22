@@ -23,9 +23,9 @@ pub enum VideoSource {
     Bytes(Arc<[u8]>),
 }
 
-/// The largest video a request may carry, in bytes. `STRATA_VIDEO_MAX_BYTES` changes it.
+/// The largest video a request may carry, in bytes.
 pub fn max_video_bytes() -> u64 {
-    std::env::var("STRATA_VIDEO_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(128 << 20)
+    128 << 20
 }
 
 /// What a video costs in the prompt, known from its probe alone: each group's stamp and token grid.

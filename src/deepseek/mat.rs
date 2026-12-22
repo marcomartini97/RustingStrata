@@ -70,16 +70,15 @@ pub fn device_ids() -> Vec<usize> {
     dev::get().map(|d| d.lock().unwrap().parts.iter().map(|p| p.device).collect()).unwrap_or_default()
 }
 
-/// Optional GPU offload of the non-expert matvecs (STRATA_DS_GPU=1). Weights stay resident in VRAM; the activation is
+/// Optional GPU offload of the non-expert matvecs (--gpu). Weights stay resident in VRAM; the activation is
 /// copied up and the result down per call, so everything else in the forward stays the CPU reference code.
-/// STRATA_DS_BACKEND (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and STRATA_DS_DEVICES (such as 0,1) pick the GPUs; with several,
+/// --backend (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and --device (such as 0,1) pick the GPUs; with several,
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
     mod dispatch;
     pub(crate) use dispatch::run_cards;
     mod experts;
     mod packed;
-    mod prefill_chain { include!("prefill_chain.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -133,8 +132,8 @@ pub(crate) mod dev {
     }
     /// Whether `be` takes its buffers from shared chunks. Only HIP: it rounds every allocation up to 2 MiB, while
     /// Vulkan does not, and there the whole chunks the budget counts only cost slots (4550 against 4970 on NemoChonk
-    /// Q4_K_M). `STRATA_DS_ARENA=0` gives each buffer its own allocation on HIP too.
-    fn arena_on(be: &dyn Backend) -> bool { be.name() == "hip" && std::env::var("STRATA_DS_ARENA").map_or(true, |v| v != "0") }
+    /// Q4_K_M).
+    fn arena_on(be: &dyn Backend) -> bool { be.name() == "hip" }
     #[test]
     fn chunks_shrink_to_the_budget_left() {
         let mib = 1 << 20;
@@ -309,8 +308,6 @@ pub(crate) mod dev {
         MARGIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     }
-    /// The share of `free` bytes of VRAM that `STRATA_DS_GPU_FRACTION` gives to the weights: one value, or
-    /// `small,large` with `small` for a card that has less than 8 GB free.
     fn gpu_fraction(v: &str, free: usize) -> f64 {
         let f: Vec<f64> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
         match f[..] { [small, large] => if free < 8 << 30 { small } else { large }, [v] => v, _ => 0.8 }
@@ -451,101 +448,6 @@ pub(crate) mod dev {
         }
     }
 
-    pub(in crate::deepseek) struct Snapshot {
-        slots: Vec<(u32, usize, u64, f32)>,
-        now: u64,
-        lookups: u64,
-    }
-
-    // A split can change the fused vs per-matrix decode path when an expert
-    // moves to another card. Replay only a stable, fully allocated LRU pool.
-    pub(in crate::deepseek) fn snapshot(min_bytes: usize) -> Result<Option<Snapshot>, ()> {
-        let d = get().ok_or(())?.lock().unwrap();
-        if d.parts.len() < 2 { return Ok(None); }
-        if d.parts.iter().any(|p| p.budget.saturating_sub(p.bytes) >= min_bytes)
-            || !d.pinned.is_empty() || std::env::var_os("STRATA_DS_LFU").is_some()
-            || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return Err(()); }
-        Ok(Some(Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups }))
-    }
-
-    // Route the same IDs in the order of ungrouped prefill, using the real
-    // eviction policy. Finish physical restoration before the first decode kernel.
-    pub(in crate::deepseek) fn restore_order(saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) {
-        let start = std::time::Instant::now();
-        let mut d = get().unwrap().lock().unwrap();
-        if !replay_order(&mut d, saved, layers, ne, order) { return; }
-        let changed = d.pending.len();
-        let bytes = materialize(&mut d, layers, ne);
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            eprintln!("DS_LRU replayed {} batches pending {} restored {} bytes {} ms {:.1}",
-                order.len(), d.pending.len(), changed - d.pending.len(), bytes, start.elapsed().as_secs_f64() * 1e3);
-        }
-    }
-
-    fn replay_order(d: &mut Dev, saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) -> bool {
-        // A KV allocation may have released slots. Never reinstate a freed buffer.
-        if !d.exs.iter().map(|s| s.0).eq(saved.slots.iter().map(|s| s.0)) {
-            eprintln!("DS_LRU pool changed");
-            return false;
-        }
-        let physical = std::mem::replace(&mut d.exs, saved.slots);
-        d.ex = d.exs.iter().enumerate().map(|(i, s)| (s.1, i)).collect();
-        d.now = saved.now;
-        d.lookups = saved.lookups;
-        for (tensors, ids) in layers.iter().cycle().zip(order) {
-            let before = d.now;
-            let mut victims = Victims::default();
-            for &e in ids {
-                for stack in tensors {
-                    let m = stack.expert_host(e, ne);
-                    d.expert_before(m.data, m.ty, m.rows, m.cols, m.scale, true, before, Some(&mut victims), true);
-                }
-            }
-        }
-        let Dev { exs, pending, .. } = &mut *d;
-        for (actual, logical) in physical.iter().zip(exs.iter()) {
-            if actual.1 != logical.1 { pending.insert(logical.0); }
-        }
-        true
-    }
-
-    // Only the final occupants need copies. Walk mapped stacks in storage order,
-    // without dereferencing raw cache keys or touching the replayed LRU clocks.
-    // The normal prefetch helper would re-enter the device lock here.
-    fn materialize(d: &mut Dev, layers: &[[Mat; 3]], ne: usize) -> usize {
-        if d.pending.is_empty() { return 0; }
-        let mut jobs = Vec::with_capacity(d.pending.len());
-        for stack in layers.iter().flatten() {
-            for e in 0..ne {
-                let m = stack.expert_host(e, ne);
-                if let Some(&slot) = d.ex.get(&(m.data.as_ptr() as usize)) {
-                    let id = d.exs[slot].0;
-                    if d.pending.contains(&id) { jobs.push((id, m)); }
-                }
-            }
-        }
-        jobs.sort_unstable_by_key(|(_, m)| m.data.as_ptr() as usize);
-        let prefetch = !crate::weights::preloaded() && std::env::var_os("STRATA_DS_NOPREFETCH").is_none();
-        let mut bytes = 0;
-        let mut rest = jobs.as_slice();
-        while !rest.is_empty() {
-            let mut size = 0;
-            let mut count = 0;
-            for (_, m) in rest {
-                if count > 0 && size + m.data.len() > SLOT { break; }
-                if prefetch { crate::weights::will_need(m.data.as_ptr() as usize, m.data.len()); }
-                count += 1;
-                size += m.data.len();
-            }
-            for &(id, m) in &rest[..count] {
-                // A failed copy stays pending, never a hit on stale bytes.
-                if d.refill(id, m.data, m.scale) { bytes += m.data.len(); }
-            }
-            rest = &rest[count..];
-        }
-        bytes
-    }
-
     /// One lock for the whole layer. The indices are consumed after all lookups finish,
     /// so the usual 96-lookup eviction delay alone cannot protect a large prefill batch.
     #[allow(dead_code)]
@@ -637,7 +539,7 @@ pub(crate) mod dev {
     /// Experts of three matrices fill the budget first come, first served; ones used more then take the slots of
     /// ones that are not, whole, and the slots hold their bytes.
     #[test]
-    #[ignore = "run alone with STRATA_DS_GPU=1"]
+    #[ignore = "run alone with a GPU"]
     fn missed_experts_take_the_slots_of_unused_ones() {
         let (rows, cols, n) = (64usize, 256usize, 60usize);
         let bytes: Vec<u8> = (0..3 * n * rows * cols * 4).map(|i| (i * 31 + i / 977) as u8 & 0x3f).collect();
@@ -678,8 +580,7 @@ pub(crate) mod dev {
         assert_eq!(coldest(slots.into_iter(), Some(0), 10.0, |_| true), Some((2, 0, 2.0)));
         assert_eq!(coldest(slots.into_iter(), Some(3), 10.0, |_| true), None);
     }
-    fn plain_first_enabled_from(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
-    fn plain_first_enabled() -> bool { plain_first_enabled_from(std::env::var("STRATA_DS_PLAIN_FIRST").ok().as_deref()) }
+    fn plain_first_enabled() -> bool { crate::settings::get().place.plain_first }
     #[test]
     fn gpu_fraction_takes_one_value_or_a_pair() {
         let gb = |n: usize| n << 30;
@@ -692,12 +593,6 @@ pub(crate) mod dev {
         assert!(plain_first_fits(0, 100, budget, 100 + STATE_RESERVE));
         assert!(!plain_first_fits(0, 100, budget, 100 + STATE_RESERVE - 1)); // free VRAM too low
         assert!(!plain_first_fits(budget, 100, budget, 1 << 40));            // budget full
-    }
-    #[test]
-    fn plain_first_env_zero_is_off() {
-        assert!(!plain_first_enabled_from(None));
-        assert!(!plain_first_enabled_from(Some("0")));
-        assert!(plain_first_enabled_from(Some("1")));
     }
     /// `--vram-margin` caps each part's weight budget at `free - margin`; without one the fraction's budget stands
     /// (the other model families keep theirs). An architecture's reserve comes off first, so the buffers allocated
@@ -776,128 +671,6 @@ pub(crate) mod dev {
         d.exs.push((0, k, 1, 1.0));
         assert_eq!(d.expert_grouped((0x1000, 64), &data, GgmlType::F32, 0, 0, 1.0, false), Some(0));
         assert!(d.group.is_none());
-    }
-    #[test]
-    fn split_replay_restores_payloads_and_decode_uploads() {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-        const NE: usize = 64;
-        let data: Vec<_> = (0u32..(6 * NE) as u32).flat_map(u32::to_le_bytes).collect();
-        let stack = |i: usize| Mat { data: &data[i*NE*4..(i+1)*NE*4], ty: GgmlType::F32, rows: NE,
-            cols: 1, cpu: false, gpu: None, scale: (i + 1) as f32, expert_stride: 0, nvfp4_scale_off: None };
-        let layers = [[stack(0), stack(1), stack(2)], [stack(3), stack(4), stack(5)]];
-        let order: Vec<Vec<usize>> = [0, 0, 17, 13, 29, 28, 6, 21].map(|start| (start..start+32).collect()).into();
-        let grouped = [0, 2, 4, 6, 1, 3, 5, 7];
-        // A full two-card pool. Each copy records the source bytes at the
-        // destination address, independently of the cache's lookup table.
-        let make = || {
-            let mut d = Dev { now: 512, lookups: 512, ..Dev::default() };
-            let mem = Arc::new(Mutex::new(vec![vec![]; 192]));
-            let fail = Arc::new(AtomicBool::new(false));
-            for device in 0..2 {
-                let bytes = mem.clone();
-                let reject = fail.clone();
-                let be = crate::expert_cache::tests::copy_stub(move |src, addr| {
-                    anyhow::ensure!(!reject.load(Ordering::Relaxed), "injected failure");
-                    bytes.lock().unwrap()[addr as usize] = src.to_vec();
-                    Ok(())
-                });
-                let mut ts = vec![];
-                for i in 0..96 {
-                    let pos = d.exs.len();
-                    let id = (device as u32) << SHIFT | i;
-                    ts.push(GpuTensor::new(GgmlType::F32, 1, 1, Buf::new(pos as u64, 4, ())));
-                    d.ex.insert(pos, pos);
-                    d.exs.push((id, pos, pos as u64, 1.0));
-                }
-                let empty = || Buf::new(0, 0, ());
-                d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
-            }
-            (d, mem, fail)
-        };
-        let prefill = |d: &mut Dev, schedule: &[usize]| {
-            let saved = Snapshot { slots: d.exs.clone(), now: d.now, lookups: d.lookups };
-            for &step in schedule {
-                let mut victims = Victims::default();
-                let before = d.now;
-                for &e in &order[step] {
-                    for stack in layers[step % 2] {
-                        let m = stack.expert_host(e, NE);
-                        d.expert_before(m.data, m.ty, 1, 1, m.scale, true, before, Some(&mut victims), false).unwrap();
-                    }
-                }
-            }
-            saved
-        };
-        let (mut main, expected, _) = make();
-        prefill(&mut main, &[0, 1, 2, 3, 4, 5, 6, 7]);
-        let (mut fixed, actual, fail) = make();
-        let saved = prefill(&mut fixed, &grouped);
-        let card = |d: &Dev, k: usize| d.ex.get(&k).map(|&p| gpu_of(d.exs[p].0));
-        let moved = main.ex.keys().filter(|&&k| fixed.ex.contains_key(&k) && card(&main, k) != card(&fixed, k)).count();
-        assert!(moved > 0, "grouped order must change placement");
-        // The arithmetic path depends on whether six experts can run on
-        // one card. Compare identical requests resident in both schedules.
-        let dispatch = |d: &Dev| {
-            let mut paths = Vec::new();
-            for stacks in layers {
-                for start in 0..=NE-6 {
-                    let ids: Option<Vec<_>> = (start..start+6).flat_map(|e| stacks.map(|m| m.expert_host(e, NE)))
-                        .map(|m| d.ex.get(&(m.data.as_ptr() as usize)).map(|&p| d.exs[p].0)).collect();
-                    paths.push(ids.map(|ids| batch_card(true, ids.into_iter().map(Some)).is_some()));
-                }
-            }
-            paths
-        };
-        let baseline = dispatch(&main);
-        let changed = baseline.iter().zip(dispatch(&fixed))
-            .filter(|(a, b)| a.is_some() && b.is_some() && **a != *b).count();
-        assert!(changed > 0, "grouping alone must change fusion eligibility in this fixture");
-        assert!(replay_order(&mut fixed, saved, &layers, NE, &order));
-        assert_eq!(dispatch(&fixed), baseline);
-        assert_eq!(main.exs, fixed.exs);
-        assert_eq!(main.ex, fixed.ex);
-        let pending = fixed.pending.len();
-        assert!(pending > 0);
-        fail.store(true, Ordering::Relaxed);
-        assert_eq!(materialize(&mut fixed, &layers, NE), 0);
-        assert_eq!(fixed.pending.len(), pending);
-        fail.store(false, Ordering::Relaxed);
-        assert_eq!(materialize(&mut fixed, &layers, NE), pending * 4);
-        assert!(fixed.pending.is_empty());
-        assert_eq!(materialize(&mut fixed, &layers, NE), 0);
-        assert_eq!(*actual.lock().unwrap(), *expected.lock().unwrap());
-        for &(id, ..) in &main.exs { assert_eq!(fixed.tensor(id).scale, main.tensor(id).scale); }
-
-        let (mut lazy, _, _) = make();
-        let saved = prefill(&mut lazy, &grouped);
-        assert!(replay_order(&mut lazy, saved, &layers, NE, &order));
-        let decode = |d: &mut Dev| {
-            for p in &mut d.parts { p.fills = 0; p.hits = 0; }
-            let mut steps = vec![];
-            for t in 0..128 {
-                let mut ids = vec![];
-                for (il, stacks) in layers.iter().enumerate() {
-                    for e in [6 + (t % 24) + il * 15, (17 * t + il) % NE] {
-                        for stack in stacks {
-                            let m = stack.expert_host(e, NE);
-                            ids.push(d.expert(m.data, m.ty, 1, 1, m.scale, true).unwrap());
-                        }
-                    }
-                }
-                steps.push((ids, d.parts.iter().map(|p| (p.hits, p.fills)).collect::<Vec<_>>()));
-            }
-            steps
-        };
-        let reference = decode(&mut main);
-        assert_eq!(decode(&mut fixed), reference);
-        assert_eq!(main.exs, fixed.exs);
-        assert_eq!(*actual.lock().unwrap(), *expected.lock().unwrap());
-        let old = decode(&mut lazy);
-        let uploads = |d: &Dev| d.parts.iter().map(|p| p.fills).sum::<u64>();
-        assert_eq!(old.iter().map(|s| &s.0).collect::<Vec<_>>(), reference.iter().map(|s| &s.0).collect::<Vec<_>>());
-        assert!(uploads(&lazy) > uploads(&main));
-        eprintln!("split stub moved {moved} changed_dispatch {changed} pending {pending} decode uploads main {} lazy {} fixed {}", uploads(&main), uploads(&lazy), uploads(&fixed));
     }
 
     #[test]
@@ -985,16 +758,13 @@ pub(crate) mod dev {
 
     fn open(layer_bytes: Option<&[usize]>) -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
-        if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
-        let kind = std::env::var("STRATA_DS_BACKEND").ok();
-        let ids: Vec<usize> = std::env::var("STRATA_DS_DEVICES").ok()
-            .map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).filter(|v: &Vec<usize>| !v.is_empty()).unwrap_or(vec![0]);
-        // `STRATA_DS_GPU_EXPERTS` is the absolute weight budget in GB (plain weights and expert cache). Unset:
-        // `STRATA_DS_GPU_FRACTION` of free VRAM (80% by default, 90% for GLM), which keeps the old defaults on a
+        let set = crate::settings::get();
+        if set.gpu != Some(true) { return None; }
+        let kind = set.backend.clone();
+        let ids: Vec<usize> = if set.devices.is_empty() { vec![0] } else { set.devices.clone() };
+        // The weight budget (plain weights and expert cache) is the architecture's share of free VRAM (80% by default, 90% for GLM), which keeps the old defaults on a
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
-        let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS").ok().and_then(|v| v.parse().ok());
-        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").ok();
         let mut bes = vec![];
         for &d in &ids {
             match crate::backend::open(kind.as_deref(), d) {
@@ -1003,17 +773,13 @@ pub(crate) mod dev {
             }
         }
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
-        let total: usize = free.iter().sum();
         let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
             if crate::backend::margin_floor() { be.set_vram_margin(margin_of(i)); }
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
-            let budget = match gb {
-                Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
-                None => weight_budget(f, layer_bytes.is_some(), fracs.as_deref()),
-            };
+            let budget = set.testing.weight_budget.unwrap_or_else(|| weight_budget(f, layer_bytes.is_some(), set.place.share));
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
             // The architecture's reserve (K/V, state, prompt scratch) stays free on top of it.
             let budget = capped_budget(budget, f, margin_of(i), reserve());
@@ -1021,15 +787,12 @@ pub(crate) mod dev {
             crate::say!("GPU {device}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
                 f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, reserve() as f64 / 1048576.0);
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
-            // `STRATA_DS_ROOM_GB` sets that room by hand (DeepSeek keeps a layer's plain weights on one GPU, so this
-            // splits the layers between the cards).
-            let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
-                .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
+            let room = set.testing.room.unwrap_or(f.saturating_sub(budget + (768 << 20)));
             Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
-        if let Some(mut layers) = layer_bytes.filter(|_| std::env::var_os("STRATA_DS_ROOM_GB").is_none()) {
+        if let Some(mut layers) = layer_bytes.filter(|_| set.testing.room.is_none()) {
             let mut total = parts.iter().map(|p| p.budget).sum();
             for p in &mut parts {
                 p.room = layer_room(&mut layers, p.budget, total);
@@ -1058,7 +821,7 @@ pub(crate) mod dev {
         else { be.gemm_dense(m, n, src, xs, dst, ys, 0) }
     }
     #[test]
-    #[ignore = "run alone with STRATA_DS_GPU=1 STRATA_KV_K=f16 STRATA_KV_V=q8"]
+    #[ignore = "run alone with a GPU"]
     fn fp16_attention_rejects_compressed_values() {
         let dev = get().expect("GPU required").lock().unwrap();
         let be = &dev.parts[0].be;
@@ -1071,7 +834,7 @@ pub(crate) mod dev {
     }
 
     #[test]
-    #[ignore = "run alone with STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan"]
+    #[ignore = "run alone with a Vulkan GPU"]
     fn unsupported_indexer_skips_device_cache() {
         let mut dev = get().expect("GPU required").lock().unwrap();
         assert!(!dev.parts[0].be.has_indexer());
@@ -1362,16 +1125,15 @@ pub(crate) mod dev {
             p.budget = p.budget.saturating_sub(freed);
             freed
         }
-        /// VRAM copy of one routed expert: uploaded on first use while under a GPU's STRATA_DS_GPU_EXPERTS share (GB), then the
-        /// least recently used slot of the same shape is overwritten. Slots touched in the last 96 lookups are kept (the
-        /// matrices of one layer's experts are in flight together). No slot to take: STAGED (copied up per use).
-        /// `evict` false: a miss with no free room returns None, so the caller can run that expert on the CPU.
-        /// Whether the expert that starts at `data` has a VRAM slot (no lookup is counted).
+        /// Slots touched in the last 96 lookups are kept (the matrices of one layer's experts are in flight together).
+        /// No slot to take: STAGED (copied up per use). `evict` false: a miss with no free room returns None, so the
+        /// caller can run that expert on the CPU. Whether the expert that starts at `data` has a VRAM slot (no lookup
+        /// is counted).
         pub fn resident(&self, data: &[u8]) -> bool {
             self.ex.get(&(data.as_ptr() as usize)).is_some_and(|&p| !self.pending.contains(&self.exs[p].0))
         }
         pub(super) fn plan_deepseek(&mut self, groups: &[(usize, usize, Option<usize>)]) {
-            if self.parts.len() < 2 || !self.aff.is_empty() || std::env::var_os("STRATA_DS_NO_AFFINITY").is_some() { return; }
+            if self.parts.len() < 2 || !self.aff.is_empty() { return; }
             let free: Vec<_> = self.parts.iter().map(|p| p.budget.saturating_sub(p.bytes)).collect();
             let local: Vec<_> = groups.iter().map(|g| g.2).collect();
             self.aff_bytes = vec![0; free.len()];
@@ -1382,11 +1144,10 @@ pub(crate) mod dev {
         }
 
         /// The GPU that holds the experts of the stacked tensor at `base` (`len` bytes): picked on first sight as the
-        /// GPU with the smallest share of its expert budget already promised. None with one GPU or
-        /// STRATA_DS_NO_AFFINITY set (the old per-expert choice).
+        /// GPU with the smallest share of its expert budget already promised.
         fn affinity(&mut self, base: usize, len: usize) -> Option<usize> {
             let n = self.parts.len();
-            if n < 2 || std::env::var_os("STRATA_DS_NO_AFFINITY").is_some() { return None; }
+            if n < 2 { return None; }
             if let Some(&d) = self.aff.get(&base) { return Some(d); }
             if self.aff_bytes.len() != n { self.aff_bytes = vec![0; n]; }
             let d = least_promised(&self.aff_bytes, &self.parts.iter().map(|p| p.budget).collect::<Vec<_>>())?;
@@ -1441,22 +1202,20 @@ pub(crate) mod dev {
                 self.exs.push((i, k, now, 1.0));
                 return Some(i);
             }
-            if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
-            let lfu = std::env::var_os("STRATA_DS_LFU").is_some();
+            if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || crate::settings::get().place.fixed { return None; }
             let Some(cutoff) = now.checked_sub(96).map(|n| n.min(before)) else { return Some(STAGED) };
             let matches = |id, key| {
                 let t = self.tensor(id);
                 t.ty == ty && t.rows == rows && t.cols == cols && !self.pinned.contains(&key)
             };
-            let victim = if let Some(index) = victims.filter(|_| !lfu) {
+            let victim = if let Some(index) = victims {
                 index.oldest((ty as u32, rows, cols), &self.exs, cutoff, matches)
             } else {
                 self.exs.iter().enumerate().filter(|(_, e)| e.2 <= cutoff && matches(e.0, e.1))
-                    .min_by(|(_, a), (_, b)| if lfu { a.3.total_cmp(&b.3).then(a.2.cmp(&b.2)) } else { a.2.cmp(&b.2) })
+                    .min_by(|(_, a), (_, b)| a.2.cmp(&b.2))
                     .map(|(p, _)| p)
             };
             let Some(p) = victim else { return Some(STAGED) };
-            if lfu && self.exs[p].3 > 4.0 { return Some(STAGED); }
             let (i, old, _, _) = self.exs[p];
             if !replay && !self.refill(i, data, scale) { return Some(STAGED); }
             self.ex.remove(&old);
@@ -1858,35 +1617,16 @@ pub(crate) mod dev {
             p.be.put(x, xd, 0).ok()?;
             // One copy for the two tile lists, input row indices, weights and inverse map.
             let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
-            // Decode has just one activation per selected expert. Put both ID lists in
-            // the tile space so the two GEMVs share the same metadata upload.
-            let vectors = if nt == 1 && pairs.iter().all(|ps| ps.len() == 1)
-                && matches!(p.be.name(), "cuda" | "vulkan")
-                && std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") {
-                expert_offsets(&ptrs[..n]).zip(expert_offsets(&ptrs[n..]))
-            } else { None };
-            if let Some((up, down)) = &vectors {
-                meta.extend_from_slice(bytes_of(&up.2));
-                meta.extend_from_slice(bytes_of(&down.2));
-                meta.resize(4 * ints, 0);
-            } else {
-                meta.extend_from_slice(bytes_of(&tiles));
-            }
+            meta.extend_from_slice(bytes_of(&tiles));
             meta.extend_from_slice(bytes_of(&xrow));
             meta.extend_from_slice(bytes_of(&wts));
             meta.extend_from_slice(bytes_of(&inv));
             p.be.htod(&meta, &p.y, 0).ok()?;
             let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
-            if let Some((up, dn)) = vectors {
-                p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0).ok()?;
-                p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-                p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
-            } else {
-                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
-                p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-                p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
-            }
+            p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
+            p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+            p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             let t2 = std::time::Instant::now();
             trip();
@@ -2225,11 +1965,6 @@ pub(crate) mod dev {
         /// `mla_attn` on GPU `d`, its key rows kept there.
         pub fn mla_attn_on(&mut self, d: usize, keys: KeyRows<'_>, q: &[f32], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
             self.mla_with_rows(d, keys, q, sel, cnt, nh, hd, vd, |be, b, at, n| be.get(b, at, n).ok())
-        }
-        pub(in crate::deepseek) fn mla_with<R>(&mut self, d: usize, key: usize, new: usize, q: &[f32],
-            kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize,
-            read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
-            self.mla_with_rows(d, KeyRows::append(key, new, kc), q, sel, cnt, nh, hd, vd, read)
         }
         fn mla_with_rows<R>(&mut self, d: usize, keys: KeyRows<'_>, q: &[f32],
             sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize,
@@ -2594,7 +2329,7 @@ pub fn matvec_many(ms: &[Mat], x: &[f32], xs: usize) -> Vec<f32> {
         if let Some(y) = matvec_many_cpu(ms, &slices) { return y; }
     }
     let mut y = vec![0f32; ms.iter().map(|m| m.rows).sum()];
-    if xs == 0 && ms.len() > 1 && std::env::var_os("STRATA_CPU_REF").is_none() {
+    if xs == 0 && ms.len() > 1 && !crate::settings::get().testing.exact {
         let mut int_ms: Vec<(usize, usize, Mat, usize, fn(&[u8], &[crate::cpu_moe::Q8K]) -> f32)> = Vec::new();
         let mut other: Vec<(usize, Mat)> = Vec::new();
         let (mut off, mut int_total) = (0, 0);
@@ -2652,7 +2387,7 @@ pub fn matvec_many_cpu(ms: &[Mat], xs: &[&[f32]]) -> Option<Vec<f32>> {
 }
 
 fn matvec_int_jobs(ms: &[Mat], xs: &[&[f32]], shared: bool) -> Option<Vec<f32>> {
-    if ms.is_empty() || std::env::var_os("STRATA_CPU_REF").is_some() { return None; }
+    if ms.is_empty() || crate::settings::get().testing.exact { return None; }
     if ms.iter().all(|m| m.ty == GgmlType::EXL3 && m.gpu.is_none()) {
         // Zero-copy EXL3 batch path: group identical expert matrices so prefill unpacks each tile once across tokens!
         let total: usize = ms.iter().map(|m| m.rows).sum();
@@ -2740,7 +2475,7 @@ fn matvec_int_jobs(ms: &[Mat], xs: &[&[f32]], shared: bool) -> Option<Vec<f32>> 
 /// The batched path of `matvec_many`, or None when the matrices cannot share one GPU batch (or batching is off).
 pub fn matvec_many_opt(ms: &[Mat], x: &[f32], xs: usize) -> Option<Vec<f32>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("STRATA_DS_BATCH").ok().as_deref() != Some("0")) { return None; }
+    if !*ON.get_or_init(|| true) { return None; }
     dev::get().and_then(|d| d.lock().unwrap().batch_mats(ms, x, xs))
 }
 
@@ -2868,7 +2603,7 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
     y
 }
 /// Expert cache lookups since the last PROF print: [hit, miss].
-/// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
+/// GPU readbacks (each one waits for the queue): the round trips --profile reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
@@ -2876,11 +2611,10 @@ pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::A
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// The experts of a layer that ran on the CPU for want of a VRAM slot, each with all its matrices: the most used one
 /// takes the slots of an expert used less (`Dev::admit`), so the ones in VRAM follow the routing. Call it with the
-/// layer's results read back. `STRATA_DS_LUT=0` and `--fixed-experts` keep the experts where they are.
+/// layer's results read back.
 pub fn follow_routing(missed: &[Vec<Mat>]) {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if missed.is_empty() || *OFF.get_or_init(|| std::env::var("STRATA_DS_LUT").as_deref() == Ok("0")
-        || std::env::var_os("STRATA_FIXED_EXPERTS").is_some()) { return; }
+    if missed.is_empty() || *OFF.get_or_init(|| crate::settings::get().fixed_experts) { return; }
     let Some(d) = dev::get() else { return };
     let cands: Vec<Vec<_>> = missed.iter().map(|e| e.iter().map(|m| (m.data, m.ty, m.rows, m.cols, m.scale)).collect()).collect();
     d.lock().unwrap().admit(&cands);
@@ -3039,7 +2773,7 @@ pub struct Mat<'a> {
     pub cols: usize,
     /// Routed-expert tensor: llama.cpp runs these on the CPU (Q8_K activations); the rest runs on CUDA (Q8_1 blocks of 32).
     pub cpu: bool,
-    /// Index of the VRAM copy (STRATA_DS_GPU).
+    /// Index of the VRAM copy (--gpu).
     pub gpu: Option<u32>,
     /// Multiplier of every value: the scalar F32 `<stem>.scale` of the file, else 1. A per-expert `.scale` (one value
     /// per expert) is not read here: the forward that owns the experts applies it (`inkling2::forward`).
@@ -3120,6 +2854,13 @@ impl<'a> Mat<'a> {
         let rows = self.rows / n;
         let sz = rows * self.ty.row_bytes(self.cols as u64);
         Mat { data: &self.data[i * sz..(i + 1) * sz], rows, gpu: self.gpu.map(|b| b + i as u32), ..*self }
+    }
+
+    /// A tensor read from the mapped file only, row by row or on the CPU: never uploaded.
+    pub fn host(g: &'a Gguf, name: &str) -> anyhow::Result<Self> {
+        let t = g.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let rows = t.dims[1..].iter().product::<u64>() as usize;
+        Ok(Mat { data: g.bytes(t), ty: GgmlType::from_u32(t.ty)?, rows, cols: t.dims[0] as usize, cpu: false, gpu: None, scale: 1.0, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
     }
 
     /// Slice of a [cols, rows, n_expert] tensor for expert e.
@@ -3223,12 +2964,10 @@ impl<'a> Mat<'a> {
         }
     }
 
-    /// y = W x
-    /// The integer dot of the CPU path, when this matrix uses it. Integer Q8_K dots are several times faster than
-    /// dequantising each row, and match llama.cpp's CPU path. `STRATA_CPU_REF=1` keeps the f32 reference for
-    /// debugging and exact old numerics.
+    /// y = W x. The integer dot of the CPU path, when this matrix uses it. Integer Q8_K dots are several times faster
+    /// than dequantising each row, and match llama.cpp's CPU path.
     fn int_dot(&self) -> Option<fn(&[u8], &[crate::cpu_moe::Q8K]) -> f32> {
-        if (self.cpu || self.rows >= 512) && std::env::var_os("STRATA_CPU_REF").is_none() && self.cols % self.ty.block_elems() == 0 {
+        if (self.cpu || self.rows >= 512) && self.cols % self.ty.block_elems() == 0 && !crate::settings::get().testing.exact {
             crate::cpu_moe::int_dot(self.ty)
         } else {
             None

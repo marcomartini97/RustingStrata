@@ -924,8 +924,7 @@ pub(crate) fn decode_experts(
 ) -> Option<Vec<f32>> {
     let lat = x.len();
     if lat == 0 || ff == 0 || lat % 256 != 0 || ff % 256 != 0
-        || !avx2::has_avx512_tq() || std::env::var_os("STRATA_SCALAR").is_some()
-        || std::env::var_os("STRATA_CPU_REF").is_some()
+        || !avx2::has_avx512_tq()
     {
         return None;
     }
@@ -964,7 +963,6 @@ pub(crate) fn rows(data: &[u8], rows: usize, cols: usize, scale: f32, xs: &[&[f3
         || cols % 256 != 0
         || xs.is_empty()
         || !avx2::has_avx512_tq()
-        || std::env::var_os("STRATA_SCALAR").is_some()
         || xs.iter().any(|x| x.len() != cols)
     {
         return None;
@@ -1013,7 +1011,6 @@ pub(crate) fn decode_many(
 ) -> Option<Vec<f32>> {
     if jobs.is_empty()
         || !avx2::has_avx512_tq()
-        || std::env::var_os("STRATA_SCALAR").is_some()
         || jobs.iter().any(|&(_, _, _, cols, _, _)| cols == 0 || cols % 256 != 0)
     {
         return None;
@@ -1322,7 +1319,7 @@ mod tests {
 
     #[test]
     fn packed_experts_match_original_including_tail_tiles() {
-        if !avx2::has_avx512_tq() || std::env::var_os("STRATA_SCALAR").is_some() {
+        if !avx2::has_avx512_tq() {
             return;
         }
         let reference = super::super::affine_dot1::<false>(crate::quant::GgmlType::MXFP4).unwrap();
@@ -1380,8 +1377,7 @@ mod tests {
 
 #[test]
 fn decode_experts_matches_separate_projections() {
-    if !avx2::has_avx512_tq() || std::env::var_os("STRATA_SCALAR").is_some()
-        || std::env::var_os("STRATA_CPU_REF").is_some() {
+    if !avx2::has_avx512_tq() {
         return;
     }
     let (lat, ff) = (768, 4096);

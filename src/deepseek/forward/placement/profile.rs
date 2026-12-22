@@ -18,7 +18,6 @@ pub(super) struct Profile {
 
 fn state_dir() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).filter(|s| !s.is_empty()).map(PathBuf::from);
-    if let Some(dir) = env("STRATA_DS_LUT_DIR") { return Some(dir); }
     let root = env("XDG_STATE_HOME").or_else(|| env("LOCALAPPDATA"))
         .or_else(|| env("HOME").map(|p| p.join(".local/state")))?;
     Some(root.join("rusting_strata"))

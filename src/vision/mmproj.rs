@@ -137,13 +137,12 @@ impl ClipConfig {
             ProjectorKind::MuseGlimmer => (1, 1024),
             _ => (8, 4096),
         };
-        // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.
-        let env_tok = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0);
-        let image_min_pixels = match env_tok("STRATA_IMAGE_MIN_TOKENS") {
+        // --image-min-tokens / --image-max-tokens set the image token budget, over the file's own limits.
+        let image_min_pixels = match crate::settings::get().image_min_tokens {
             Some(t) => t * patch_area,
             None => opt_u("clip.vision.image_min_pixels").unwrap_or(min_tok * patch_area),
         };
-        let image_max_pixels = match env_tok("STRATA_IMAGE_MAX_TOKENS") {
+        let image_max_pixels = match crate::settings::get().image_max_tokens {
             Some(t) => (t * patch_area).max(image_min_pixels),
             None => opt_u("clip.vision.image_max_pixels").unwrap_or(max_tok * patch_area),
         };

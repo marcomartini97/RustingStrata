@@ -153,7 +153,7 @@ impl Drop for Blas {
 
 impl Blas {
     pub fn open() -> anyhow::Result<Blas> {
-        let want = candidates(std::env::var_os("STRATA_HIPBLAS_LIB").map(Into::into),
+        let want = candidates(None,
                               &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"], "hipblas");
         let mut tried = Vec::new();
         for path in &want {
@@ -247,7 +247,6 @@ pub struct Hip {
     pub init: unsafe extern "C" fn(c_int) -> c_int,
     pub device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
     pub set_device: unsafe extern "C" fn(c_int) -> c_int,
-    pub set_device_flags: unsafe extern "C" fn(std::ffi::c_uint) -> c_int,
     pub device_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
     pub device_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
     pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
@@ -294,7 +293,7 @@ impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
     pub fn open() -> anyhow::Result<Arc<Hip>> {
         if let Some(h) = HIP.get() { return Ok(h.clone()) }
-        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES, "amdhip64");
+        let want = candidates(None, HIP_NAMES, "amdhip64");
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { load(path) } {
@@ -318,7 +317,6 @@ impl Hip {
             init: g!("hipInit"),
             device_count: g!("hipGetDeviceCount"),
             set_device: g!("hipSetDevice"),
-            set_device_flags: g!("hipSetDeviceFlags"),
             device_name: g!("hipDeviceGetName"),
             device_attribute: g!("hipDeviceGetAttribute"),
             mem_get_info: g!("hipMemGetInfo"),
@@ -372,9 +370,8 @@ impl Hip {
     /// ROCm 7 dropped the `hipDeviceAttributeArch`/`GcnArchName` attributes, so the property struct is the only
     /// source; it is version-specific, hence the field-length and shape check before the value is trusted.
     pub fn arch(&self, device: c_int) -> anyhow::Result<String> {
-        if let Ok(a) = std::env::var("STRATA_HIP_ARCH") { return Ok(a) }
         if let Some(a) = self.prop_arch(device) { return Ok(a) }
-        bail!("cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)")
+        bail!("cannot read the device's gfx architecture")
     }
 
     /// The device property struct is version-specific (`hipDeviceProp_t` and `hipDeviceProp_tR0600` differ, and ROCm 7
@@ -432,7 +429,7 @@ impl Rtc {
     pub fn get() -> Result<&'static Rtc, &'static str> { RTC.get_or_init(Self::open).as_ref().map_err(|e| e.as_str()) }
 
     fn open() -> Result<Rtc, String> {
-        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES, "hiprtc");
+        let want = candidates(None, HIPRTC_NAMES, "hiprtc");
         let mut tried = Vec::new();
         for path in &want {
             let lib = match unsafe { load(path) } {

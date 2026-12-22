@@ -36,9 +36,9 @@ impl Arch for DeepSeek {
     /// Without `--device` it runs on every CUDA device: a second card adds VRAM for the expert cache.
     fn load<'a>(g: &'a Gguf, _: &Tokenizer, o: &Opts) -> anyhow::Result<DsModel<'a>> {
         engine::use_gpu();
-        let cuda = std::env::var("STRATA_DS_BACKEND").map_or(true, |b| b == "cuda");
-        if cuda && std::env::var_os("STRATA_DS_DEVICES").is_none()
-            && let Some(v) = default_devices(crate::cuda::device_uuids().len()) { unsafe { std::env::set_var("STRATA_DS_DEVICES", v) } }
+        let cuda = crate::settings::get().backend.as_deref().is_none_or(|b| b == "cuda");
+        if cuda && crate::settings::get().devices.is_empty()
+            && let Some(v) = default_devices(crate::cuda::device_uuids().len()) { crate::settings::update(|s| s.devices = v) }
         let mut m = DsModel::for_inference(g)?;
         m.chunk = o.chunk;
         Ok(m)
@@ -57,15 +57,13 @@ impl Arch for DeepSeek {
     fn takes_images(m: &DsModel) -> bool { m.supports_images() }
 }
 
-/// STRATA_DS_DEVICES for `n` CUDA devices: all of them, or None (the default device 0) for fewer than two.
-fn default_devices(n: usize) -> Option<String> {
-    (n > 1).then(|| (0..n).map(|d| d.to_string()).collect::<Vec<_>>().join(","))
-}
+/// --device for `n` CUDA devices: all of them, or None (the default device 0) for fewer than two.
+fn default_devices(n: usize) -> Option<Vec<usize>> { (n > 1).then(|| (0..n).collect()) }
 
 #[test]
 fn every_cuda_device_by_default() {
     assert_eq!(default_devices(0), None);
     assert_eq!(default_devices(1), None);
-    assert_eq!(default_devices(2).as_deref(), Some("0,1"));
-    assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
+    assert_eq!(default_devices(2), Some(vec![0, 1]));
+    assert_eq!(default_devices(4), Some(vec![0, 1, 2, 3]));
 }

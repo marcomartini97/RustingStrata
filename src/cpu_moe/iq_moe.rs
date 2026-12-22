@@ -1346,8 +1346,6 @@ pub(crate) fn decode_experts_any(
             || ff == 0
             || lat % 256 != 0
             || ff % 256 != 0
-            || std::env::var_os("STRATA_SCALAR").is_some()
-            || std::env::var_os("STRATA_CPU_REF").is_some()
         {
             return None;
         }

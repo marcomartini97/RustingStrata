@@ -216,10 +216,10 @@ fn run(g: &Gguf) -> Vec<Vec<f32>> {
 
 /// The logits after PROMPT[..8] and after PROMPT[8..], each fed by `prefill` (layer-major chunks of 3 tokens).
 fn chunked(g: &Gguf) -> Vec<Vec<f32>> {
-    set("STRATA_DS_CHUNK", Some("3"));
+    set(|s| s.chunk = Some(3));
     let mut m = DsModel::new(g).unwrap();
     let r = vec![m.prefill(&PROMPT[..8]), m.prefill(&PROMPT[8..])];
-    set("STRATA_DS_CHUNK", None);
+    set(|s| s.chunk = None);
     r
 }
 
@@ -233,56 +233,16 @@ fn rel_l2(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     (d / b.iter().flatten().map(|q| q * q).sum::<f32>()).sqrt()
 }
 
-fn set(k: &str, v: Option<&str>) {
-    // SAFETY: both tests hold the same mutex while reading or setting these variables.
-    unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
-}
+/// Every test here holds the GPU lock while it changes or reads these.
+fn set(f: impl FnOnce(&mut rusting_strata::settings::Settings)) { rusting_strata::settings::update(f) }
+/// GB, as the budgets below are computed.
+fn gb(s: &str) -> Option<usize> { Some((s.parse::<f64>().unwrap() * 1e9) as usize) }
 
 /// The bytes of the plain weights and of one routed expert matrix: a budget for a few resident experts.
 fn sizes(g: &Gguf) -> (usize, usize) {
     let plain = g.tensors.iter().filter(|(n, _)| !n.contains("_exps")).map(|(_, t)| g.bytes(t).len()).sum();
     let ex = g.tensors.iter().find(|(n, _)| n.contains("_exps")).map(|(_, t)| g.bytes(t).len() / N_EXPERT).unwrap();
     (plain, ex)
-}
-
-#[test]
-fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
-    use common::EnvVar;
-    use rusting_strata::deepseek::forward::IMAGE;
-    let lock = common::gpu_lock();
-    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
-    let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "3");
-    mat::dev_free();
-    let path = std::env::temp_dir().join(format!("strata_ds_group_{}.gguf", std::process::id()));
-    for q8 in [false, true] {
-        build(&path, q8, Layout::Small);
-        let g = Gguf::open(&path).unwrap();
-        let run = |group: &str, host: &str| {
-            let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
-            let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", group);
-            let mut m = DsModel::new(&g).unwrap();
-            assert!(mat::dev_info().is_none());
-            // Four full chunks, a short tail and the final logit step. Continue at a nonzero
-            // position with an image-only chunk, then check the cache on the next decode.
-            let mut result = m.prefill(&PROMPT[..15]);
-            let ids = [IMAGE, IMAGE, IMAGE, 9, IMAGE, 5, 2, IMAGE];
-            let rows: Vec<_> = (1..=5).map(|i| vec![0.03 * i as f32; N_EMBD]).collect();
-            result.extend(m.prefill_images(&ids, &rows).unwrap());
-            result.extend(m.step(PROMPT[15]));
-            assert_eq!(result.len(), 3 * N_VOCAB);
-            assert!(result.iter().all(|v| v.is_finite()));
-            result.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-        };
-        let single = run("1", "0");
-        for group in ["1", "2", "4", "8"] {
-            assert_eq!(run(group, "1"), single, "host q8={q8}, group={group}");
-        }
-        for group in ["2", "4", "8"] {
-            assert_eq!(run(group, "0"), single, "q8={q8}, group={group}");
-        }
-    }
-    mat::dev_free();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -295,9 +255,9 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         build(&path, q8, Layout::Small);
         let g = Gguf::open(&path).unwrap();
         mat::dev_free();
-        set("STRATA_DS_GPU", None);
+        set(|s| s.gpu = None);
         // Reference: exact f32 dequantisation (no Q8_K activation rounding on the CPU int path).
-        set("STRATA_CPU_REF", Some("1"));
+        set(|s| s.testing.exact = true);
         let t = std::time::Instant::now();
         let cpu = run(&g);
         eprintln!("q8={q8} CPU reference: {:.1} ms for {} tokens", t.elapsed().as_secs_f64() * 1e3, PROMPT.len());
@@ -318,23 +278,23 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         let mut m = DsModel::new(&g).unwrap();
         assert!(m.prefill_images(&ids, &features[..4]).is_err());
         assert!(m.toks.is_empty());
-        set("STRATA_DS_CHUNK", Some("1"));
+        set(|s| s.chunk = Some(1));
         let one = m.prefill_images(&ids, &features).unwrap();
         m.reset();
-        set("STRATA_DS_CHUNK", Some("3"));
+        set(|s| s.chunk = Some(3));
         let three = m.prefill_images(&ids, &features).unwrap();
         assert!(three.iter().all(|v| v.is_finite()));
         assert!(worst(&[one], std::slice::from_ref(&three)) < 1e-4);
-        set("STRATA_DS_CHUNK", None);
+        set(|s| s.chunk = None);
         let image_ref = [three, m.step(7)];
         drop(m);
-        set("STRATA_CPU_REF", None);
+        set(|s| s.testing.exact = false);
 
         if std::env::var("STRATA_TEST_BACKENDS").as_deref() == Ok("cpu") { continue; }
         let (plain, ex) = sizes(&g);
         let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum();
         let room = format!("{}", (l0 + 4096) as f64 / 1e9);
-        if !q8 { parallel_http(&path, &room); }
+        if !q8 { parallel_http(&path); }
         // F32 everywhere: only the summation order differs, so the logits match to 1e-3. Q8_0 experts: the reference
         // is exact f32; the GPU quantises the activation to its own blocks and CPU-computed misses to Q8_K, so the
         // bound is the relative L2 error (measured 5e-3 all resident, 1.9e-2 when the CPU computes misses with Q8_K).
@@ -344,9 +304,9 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         // (expert budget in bytes beyond the plain weights, label): every expert resident, a few (LRU + staging), none.
         for (extra, label) in [(Some(64 * ex), "all resident"), (Some(5 * ex), "five resident"), (None, "no budget")] {
             mat::dev_free();
-            set("STRATA_DS_GPU", Some("1"));
-            let gb = extra.map_or(0.0, |e| (plain + e) as f64 / 1e9);
-            set("STRATA_DS_GPU_EXPERTS", Some(&format!("{gb}")));
+            set(|s| s.gpu = Some(true));
+            let budget = extra.map_or(0.0, |e| (plain + e) as f64 / 1e9);
+            set(|s| s.testing.weight_budget = gb(&format!("{budget}")));
             let m = DsModel::new(&g).unwrap();
             let Some((_, _, uploaded)) = mat::dev_info() else { eprintln!("SKIP: no GPU"); drop(m); break };
             let matrices: usize = g.tensors.iter().filter(|(name, t)| t.dims.len() == 2 && !name.ends_with("token_embd.weight"))
@@ -355,7 +315,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             drop(m);
             // Attention on the CPU (f32 keys, the bound above) and on the GPU (`mla_attn`, f16 keys).
             for cpu_attn in [true, false] {
-                set("STRATA_DS_CPU_ATTN", cpu_attn.then_some("1"));
+                set(|s| s.testing.cpu_attn = cpu_attn);
                 let (label, tol) = (format!("{label}, {} attention", if cpu_attn { "CPU" } else { "GPU" }), if cpu_attn { tol } else { tol_f16 });
                 let t = std::time::Instant::now();
                 let gpu = run(&g);
@@ -365,11 +325,11 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
                 let w = if q8 { r } else { w };
                 assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
                 // Image routing, a chunk boundary inside the image, then decode from its KV state.
-                set("STRATA_DS_CHUNK", Some("3"));
+                set(|s| s.chunk = Some(3));
                 let mut model = DsModel::new(&g).unwrap();
                 let backend = mat::dev_info().expect("GPU disappeared").0;
                 let image = [model.prefill_images(&ids, &features).unwrap(), model.step(7)];
-                set("STRATA_DS_CHUNK", None);
+                set(|s| s.chunk = None);
                 assert!(image.iter().flatten().all(|v| v.is_finite()));
                 let error = if q8 { rel_l2(&image, &image_ref) } else { worst(&image, &image_ref) };
                 eprintln!("{backend} q8={q8} {label} image and decode error {error:.2e}");
@@ -381,14 +341,14 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
                 let w = if q8 { r } else { w };
                 assert!(w < tol, "q8={q8} {label}: GPU chunked prefill differs from CPU by {w} (tolerance {tol})");
             }
-            set("STRATA_DS_CPU_ATTN", None);
+            set(|s| s.testing.cpu_attn = false);
         }
         // Two GPUs (device 0 listed twice), the room of the first one only layer 0's plain weights: layer 1 and its
         // key rows go to the second, and each layer's attention runs on its own GPU.
         mat::dev_free();
-        set("STRATA_DS_DEVICES", Some("0,0"));
-        set("STRATA_DS_ROOM_GB", Some(&room));
-        set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + 64 * ex) as f64 / 1e9)));
+        set(|s| s.devices = vec![0, 0]);
+        set(|s| s.testing.room = gb(&room));
+        set(|s| s.testing.weight_budget = gb(&format!("{}", (plain + 64 * ex) as f64 / 1e9)));
         let m = DsModel::new(&g).unwrap();
         if mat::dev_info().is_some() {
             assert_eq!(m.attn_cards(), [0, 1], "q8={q8}: the layers' attention is not split over the two GPUs");
@@ -406,15 +366,15 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         }
         // Layer 0 is slightly bigger than half the plain weights. The default split rounds to a layer.
         mat::dev_free();
-        set("STRATA_DS_ROOM_GB", None);
-        set("STRATA_DS_GPU_EXPERTS", None);
+        set(|s| s.testing.room = None);
+        set(|s| s.testing.weight_budget = None);
         let m = DsModel::new(&g).unwrap();
         if mat::dev_info().is_some() { assert_eq!(m.attn_cards(), [0, 1]); }
         drop(m);
-        set("STRATA_DS_DEVICES", None);
+        set(|s| s.devices = vec![]);
         mat::dev_free();
-        set("STRATA_DS_GPU", None);
-        set("STRATA_DS_GPU_EXPERTS", None);
+        set(|s| s.gpu = None);
+        set(|s| s.testing.weight_budget = None);
     }
     sparse_attention(&dir.join("sparse.gguf"));
     compressed_scores();
@@ -423,7 +383,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn parallel_http(model: &std::path::Path, room: &str) {
+fn parallel_http(model: &std::path::Path) {
     use std::{io::Read, net::{TcpListener, TcpStream}, process::{Child, Command}, time::{Duration, Instant}};
     use serde_json::{Value, json};
     struct Server(Child);
@@ -434,8 +394,7 @@ fn parallel_http(model: &std::path::Path, room: &str) {
     let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--gpu", "--parallel", "2", "--threads", "4", "--no-webui", "--addr"])
         .arg(addr.to_string()).arg("--model").arg(model).arg("--models-dir").arg(model.parent().unwrap())
-        .env("STRATA_DS_LUT_PROFILE", "0").env("STRATA_NO_UPDATE_CHECK", "1").env("STRATA_WARMUP", "0").env_remove("STRATA_API_KEY")
-        .env("STRATA_DS_GPU", "1").env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_ROOM_GB", room).spawn().unwrap());
+        .args(["--no-update-check", "--device", "0,0"]).env("XDG_STATE_HOME", model.parent().unwrap()).spawn().unwrap());
     // Compiling CUDA from a cold NVRTC cache can take more than a minute.
     let deadline = Instant::now() + Duration::from_secs(240);
     while TcpStream::connect(addr).is_err() {
@@ -556,12 +515,12 @@ fn sparse_attention(path: &std::path::Path) {
     m.chunk = None;
     drop((m, dense, unfiltered));
     mat::dev_free();
-    set("STRATA_DS_GPU", Some("1"));
-    set("STRATA_DS_DEVICES", Some("0,0"));
+    set(|s| s.gpu = Some(true));
+    set(|s| s.devices = vec![0, 0]);
     // Place the source and a reader on different devices.
     let bytes = g.tensors.iter().filter(|(n, t)| (n.starts_with("blk.0.") || n.starts_with("blk.1.")) &&
         !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum::<usize>();
-    set("STRATA_DS_ROOM_GB", Some(&format!("{}", (bytes + 4096) as f64 / 1e9)));
+    set(|s| s.testing.room = gb(&format!("{}", (bytes + 4096) as f64 / 1e9)));
     let mut m = DsModel::new(&g).unwrap();
     if mat::dev_info().is_some() {
         assert_eq!(m.attn_cards(), [0, 0, 1, 1, 1]);
@@ -584,7 +543,7 @@ fn sparse_attention(path: &std::path::Path) {
     }
     drop(m);
     mat::dev_free();
-    for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_ROOM_GB"] { set(k, None); }
+    set(|s| *s = Default::default());
 }
 
 /// Mark the end of a 9-token prompt, go on past it (raw keys leave the window, a CSA pair is half pooled), then
@@ -653,8 +612,7 @@ fn turbo_cache(path: &std::path::Path) {
     let step = |model: &mut DsModel| PROMPT.iter().map(|&t| model.step(t)).collect::<Vec<_>>();
     mat::dev_free();
     let plain = step(&mut model());
-    set("STRATA_KV_K", Some("turbo4"));
-    set("STRATA_KV_V", Some("turbo4"));
+    common::set_kv("turbo4", "turbo4");
     let mut cpu = model();
     assert_eq!((cpu.kv_format(), cpu.kv_row_bytes()), ("turbo4", 66));
     let packed = step(&mut cpu);
@@ -668,8 +626,8 @@ fn turbo_cache(path: &std::path::Path) {
     for (name, gpu) in common::backends() {
         if matches!(name, "cuda" | "hip") { turbo_gather(&*gpu); }
     }
-    set("STRATA_DS_GPU", Some("1"));
-    set("STRATA_DS_DEVICES", Some("0,0"));
+    set(|s| s.gpu = Some(true));
+    set(|s| s.devices = vec![0, 0]);
     let mut m = model();
     if mat::dev_info().is_some() {
         assert_eq!((m.kv_format(), m.kv_row_bytes()), ("turbo4", 66));
@@ -689,7 +647,7 @@ fn turbo_cache(path: &std::path::Path) {
     }
     drop(m);
     mat::dev_free();
-    for k in ["STRATA_KV_K", "STRATA_KV_V", "STRATA_DS_GPU", "STRATA_DS_DEVICES"] { set(k, None); }
+    set(|s| *s = Default::default());
 }
 
 /// Compare all coordinates of a reordered tile against the independent
@@ -907,7 +865,7 @@ fn many_experts(path: &std::path::Path) {
         seed >> 26
     }).collect::<Vec<_>>();
     mat::dev_free();
-    set("STRATA_DS_GPU", Some("1"));
+    set(|s| s.gpu = Some(true));
     let plain = sizes(&g).0;
     let mut expected = Vec::new();
     let mut decode = Vec::new();
@@ -928,9 +886,9 @@ fn many_experts(path: &std::path::Path) {
         (16, "0,0", "0.5", true), (16, "0", "0.5", false),
     ] {
         rusting_strata::overlap::configure(Some(overlap));
-        set("STRATA_DS_DEVICES", Some(devices));
-        set("STRATA_DS_CPU_SHARE", Some(share));
-        set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
+        set(|s| s.devices = devices.split(',').map(|d| d.parse().unwrap()).collect());
+        set(|s| s.cpu_frac = Some(share.parse().unwrap()));
+        set(|s| s.testing.weight_budget = gb(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
         let mut m = DsModel::new(&g).unwrap();
         if mat::dev_info().is_none() { break; }
         let ceiling = mat::gpu_bytes() + mat::budget_left();
@@ -951,14 +909,14 @@ fn many_experts(path: &std::path::Path) {
         let mut slot = m.new_slot();
         mat::take_ds_traffic();
         let mut rows = Vec::new();
-        set("STRATA_DS_FORCE_TOPK", Some(routes.to_str().unwrap()));
+        set(|s| s.testing.routes = Some(routes.clone()));
         for &token in &input[..35] {
             rows.push(slot.step(token));
             let (_, matrices, bytes) = mat::dev_info().unwrap();
             assert!(bytes <= ceiling, "expert cache exceeded its budget");
             assert_eq!(matrices % 3, 0, "partially resident expert");
         }
-        set("STRATA_DS_FORCE_TOPK", None);
+        set(|s| s.testing.routes = None);
         let traffic = mat::take_ds_traffic();
         assert!(traffic.hits > 0);
         if count == 16 { assert!(traffic.swaps > 0, "the stale expert set was never replaced"); }
@@ -977,19 +935,20 @@ fn many_experts(path: &std::path::Path) {
         // A short request must publish its profile before the worker is
         // dropped. Reopen with a different GPU budget and fresh handles.
         let state = path.with_extension("state");
-        set("STRATA_DS_LUT_DIR", Some(state.to_str().unwrap()));
-        set("STRATA_DS_DEVICES", Some("0"));
-        set("STRATA_DS_CPU_SHARE", Some("0"));
+        // SAFETY: every test here that loads a model holds the GPU lock.
+        unsafe { std::env::set_var("XDG_STATE_HOME", &state) };
+        set(|s| s.devices = vec![0]);
+        set(|s| s.cpu_frac = Some(0.0));
         let budget = |count: usize| format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9);
-        set("STRATA_DS_GPU_EXPERTS", Some(&budget(16)));
+        set(|s| s.testing.weight_budget = gb(&budget(16)));
         let mut m = DsModel::for_inference(&g).unwrap();
         m.prefill(&input[..24]);
         m.step(input[24]);
         m.save_lookup();
-        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(state.join("rusting_strata")).unwrap().count(), 1);
         drop(m);
         mat::dev_free();
-        set("STRATA_DS_GPU_EXPERTS", Some(&budget(8)));
+        set(|s| s.testing.weight_budget = gb(&budget(8)));
         let mut m = DsModel::for_inference(&g).unwrap();
         let (_, matrices, bytes) = mat::dev_info().unwrap();
         assert!(matrices > 0 && matrices % 3 == 0);
@@ -1001,130 +960,8 @@ fn many_experts(path: &std::path::Path) {
         assert!(mat::take_ds_traffic().hits > 0, "restored slots should be used by the first prompt");
         drop(m);
         mat::dev_free();
-        set("STRATA_DS_LUT_DIR", None);
     }
     std::fs::remove_dir_all(routes).unwrap();
-    for k in ["STRATA_DS_GPU", "STRATA_DS_DEVICES", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_CPU_SHARE"] { set(k, None); }
+    set(|s| *s = Default::default());
 }
 
-#[test]
-fn grouped_prefill_chain_cpu_fallback_is_bitwise_at_both_key_strides() {
-    use common::EnvVar;
-    let lock = common::gpu_lock();
-    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
-    let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "512");
-    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "4");
-    mat::dev_free();
-    let path = std::env::temp_dir().join(format!("strata_stride_{}.gguf", std::process::id()));
-    build(&path, false, Layout::Small);
-    let g = Gguf::open(&path).unwrap();
-    // Sink + 128 raw + one compressed row per pair gives 385 then 641.
-    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
-    let run = |flag: &str| {
-        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", flag);
-        let mut m = DsModel::new(&g).unwrap();
-        assert!(mat::dev_info().is_none());
-        m.cfg.window = 128;
-        let mut logits = m.prefill(&ids);
-        logits.extend(m.step(PROMPT[0]));
-        assert_eq!(logits.len(), 2 * N_VOCAB);
-        assert!(logits.iter().all(|v| v.is_finite()));
-        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-    };
-    assert_eq!(run("0"), run("1"));
-    drop(g);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn grouped_prefill_step_shapes() {
-    // Use the real forward on a small CPU model. Isolate the process-wide device
-    // and environment, and compare by token position, not by execution order.
-    if std::env::var_os("DS_SHAPE_CHILD").is_some() {
-        let path = std::env::temp_dir().join(format!("strata_steps_{}.gguf", std::process::id()));
-        build(&path, false, Layout::Small);
-        let g = Gguf::open(&path).unwrap();
-        let mut m = DsModel::new(&g).unwrap();
-        assert!(mat::dev_info().is_none());
-        let ids: Vec<_> = PROMPT.iter().copied().cycle().take(4097).collect();
-        let logits = m.prefill(&ids);
-        assert_eq!(logits.len(), N_VOCAB);
-        assert!(logits.iter().all(|v| v.is_finite()));
-        std::fs::remove_file(path).unwrap();
-        return;
-    }
-    let run = |group: &str| {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "grouped_prefill_step_shapes", "--nocapture"])
-            .env("DS_SHAPE_CHILD", "1").env("STRATA_DS_GPU", "0")
-            .env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PREFILL_GROUP", group)
-            .env("STRATA_DS_SHAPES", "1").env("STRATA_DS_PROF", "1")
-            .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_FORCE_TOPK").env_remove("STRATA_DS_TRACE")
-            .output().unwrap();
-        let log = String::from_utf8(out.stderr).unwrap();
-        eprintln!("GROUP {group}\n{log}");
-        assert!(out.status.success());
-        let mut shapes: Vec<_> = log.lines().filter(|s| s.starts_with("DS_SHAPE ")).map(str::to_owned).collect();
-        shapes.sort();
-        assert!(shapes.iter().any(|s| s.contains(" head 1 ")));
-        assert!(shapes.iter().any(|s| s.contains(" compressor 512 ")));
-        assert_eq!(shapes.iter().filter(|s| s.contains(" attention 512 ")).count(), 16);
-        assert_eq!(log.matches(&format!("\n{} tok at ", 512 * group.parse::<usize>().unwrap())).count(), 8 / group.parse::<usize>().unwrap());
-        shapes
-    };
-    let baseline = run("1");
-    let four = run("4");
-    let eight = run("8");
-    assert_eq!(baseline, four);
-    assert_eq!(baseline, eight);
-}
-
-/// Two handles on one CUDA card. Require real 512-row launches so a fallback cannot pass by comparing
-/// the baseline with itself. Run with cargo test --release --test deepseek_synthetic cuda_full_chunks -- --ignored
-#[test]
-#[ignore = "requires CUDA and compiles two variants of the kernels"]
-fn cuda_full_chunks() {
-    let lock = common::gpu_lock();
-    if std::env::var_os("DS_CUDA_CHUNK_CHILD").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cuda_full_chunks", "--ignored", "--nocapture"])
-            .env("DS_CUDA_CHUNK_CHILD", "1").env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", "cuda")
-            .env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PROF", "1")
-            .env("STRATA_DS_CPU_SHARE", "0").env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT")
-            .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_TRACE").output().unwrap();
-        let log = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{log}");
-        for (prefix, count) in [("DS_HOST_PREFILL ", 4), ("DS_PREFILL_CHAIN ", 4)] {
-            let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(" 512 1")).count();
-            assert_eq!(hits, count, "{log}");
-        }
-        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 12, "{log}");
-        return;
-    }
-    use common::EnvVar;
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ds_cuda_{}.gguf", std::process::id()));
-    build(&path, false, Layout::Wide);
-    let g = Gguf::open(&path).unwrap();
-    let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2)
-        .map(|(_, t)| g.bytes(t).len()).sum();
-    let _room = EnvVar::set(&lock, "STRATA_DS_ROOM_GB", &format!("{}", (l0 + 4096) as f64 / 1e9));
-    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "1");
-    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
-    let run = |host, chain| {
-        let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
-        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", chain);
-        let mut m = DsModel::new(&g).unwrap();
-        assert_eq!(m.attn_cards(), [0, 1]);
-        let mut logits = m.prefill(&ids);
-        logits.extend(m.step(17));
-        drop(m);
-        mat::dev_free();
-        assert!(logits.iter().all(|v| v.is_finite()));
-        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-    };
-    let baseline = run("0", "0");
-    assert_eq!(run("1", "0"), baseline);
-    assert_eq!(run("0", "1"), baseline);
-    drop(g);
-    std::fs::remove_file(path).unwrap();
-}
