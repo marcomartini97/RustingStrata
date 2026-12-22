@@ -875,7 +875,7 @@ impl Gguf {
         if read { crate::weights::warn_compressed_fs(path); }
         if use_arena {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
-            crate::weights::anon(&mmap.0);
+            crate::weights::anon(&mmap.0, Some(f));
         }
         Ok(Gguf {
             moe,
@@ -1461,7 +1461,7 @@ pub(crate) fn arena_fits_total(total_len: usize) -> bool {
 pub(crate) fn read_anon_path(path: &Path, len: usize) -> anyhow::Result<memmap2::MmapMut> {
     let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let anon = read_anon(&f, len, path)?;
-    crate::weights::anon(&anon);
+    crate::weights::anon(&anon, Some(f));
     Ok(anon)
 }
 
@@ -1568,7 +1568,7 @@ fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
     })
 }
 
-fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;

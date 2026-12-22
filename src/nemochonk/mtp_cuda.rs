@@ -326,6 +326,7 @@ impl Verify {
             "invalid EXL3 window"
         );
         // Each expert is copied once and decoded once for all tokens that use it.
+        vram::in_ram(m, routes.iter().map(|r| r.1), cfg.n_expert)?;
         let mut by_exp: Vec<Option<usize>> = vec![None; cfg.n_expert];
         let mut jobs: Vec<experts::Job> = Vec::new();
         let mut copies: Vec<(usize, &[u8])> = Vec::new();
@@ -357,7 +358,7 @@ impl Verify {
             be.htod(slice, &self.weights, off)?;
         }
         let latent = io.addr() + (4 * n * cfg.n_expert) as u64;
-        experts::run(gpu, &mut self.meta, self.work.addr(), latent, out.addr(), n, &mut jobs, self.max_pairs)
+        experts::run(gpu, &mut self.meta, self.work.addr(), latent, out.addr(), n, &mut jobs, self.max_pairs, true)
     }
 }
 

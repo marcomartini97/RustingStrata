@@ -186,7 +186,7 @@ scores each query against the growing history.
 
 ### Turbo4 KV
 
-Run `./run-nemochonk.sh` for Turbo4 on CUDA or `NEMO_KV=f16 ./run-nemochonk.sh` for FP16. To benchmark Turbo4, replace `--kv f16` with
+Run `./run-nemochonk.sh` for Turbo4 on CUDA or `./run-nemochonk.sh --kv f16` for FP16. To benchmark Turbo4, replace `--kv f16` with
 `--kv turbo4` in the benchmark above. CUDA prefill reads packed keys and
 values directly for batches of at least 32 tokens. Smaller batches and
 decode use host attention. Each 256-value row uses 136 bytes including
@@ -295,8 +295,8 @@ Before, the experts in VRAM were the first ones that prompts used often, the sam
 changed. Now the most used ones across all layers are kept there and swapped as the text changes (see
 [MODELS.md](MODELS.md)).
 
-`Fixed-Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf` with the options of `run-nemochonk.sh`, fast
-profile. Decode: three prompts of about 30 tokens, 250 tokens each, two interleaved runs per version, the new one with
+`Fixed-Concise-NemoChonk-Nano-95B-A7B-Derisked-GSQ-RCO-IQ3_XXS.gguf` with the options of `run-nemochonk.sh`.
+Decode: three prompts of about 30 tokens, 250 tokens each, two interleaved runs per version, the new one with
 a saved profile. GPU share: experts used that were in VRAM, sampled every 32nd token.
 
 | | Before | Now |
@@ -311,7 +311,7 @@ read at 859-867 tok/s without running out of VRAM.
 
 ### The same for the EXL3 pack
 
-`nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt`, options of `run-nemochonk.sh`, fast profile, 200 tokens per reply. Decode is
+`nemochonk-nano-gsq-rco-exl3-2.18bpw.basalt`, options of `run-nemochonk.sh`, 200 tokens per reply. Decode is
 the range over a 4,440-token prompt and three of about 30 tokens; prefill is for the long one. Two runs per row, one for
 the MTP rows and for `q8_0` before, two batches for the parallel row. "Now" starts with a saved profile.
 
@@ -330,3 +330,18 @@ About 2,200 of the 14,336 experts fit with `native` projections (57-61% of the e
 Q8_0 projections shorten it. Capping the experts per token at 3 to 5 gained 2% with `native` and nothing with `q8_0`.
 
 EXL3 experts on the GPU are within 1e-6 of the exact product for a decoded token (int16 CPU kernels: 2e-4).
+
+## Experts in VRAM without a copy in RAM
+
+Binary defaults with `--pin --kv turbo4 --ctx 200000`, 200 tokens per reply, a 4,440-token prompt and three short ones; decode is
+for the short ones. "Both" is `STRATA_NEMO_KEEP_RAM=1`, measured with 128 MiB less VRAM kept free. "VRAM only" includes the
+tokens the server spends on comparing the CPU with the GPU after a start.
+
+| | RAM of the process, both | VRAM only | Decode, both (tok/s) | VRAM only |
+|---|---:|---:|---:|---:|
+| IQ3_XXS GGUF | 39.6 GB | 37.6 GB | 53.1-56.5 | 50.9-55.3 |
+| EXL3 pack | 32.1 GB | 28.6 GB | 47.1-47.7 | 46.1-48.2 |
+
+EXL3 experts are now also copied to the GPU for prompts: the long prompt of the pack is read at 1,088-1,105 tok/s (795-802
+before), one of 114,220 tokens at 818. With `--cpu-frac 0` everything runs on the GPU, which on this card with PCIe 3.0 is slower: decode 18-21 tok/s for
+the GGUF and 24-26 for the pack. Left to itself the server stays with the CPU here.

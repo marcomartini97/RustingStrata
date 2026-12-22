@@ -281,7 +281,7 @@ impl HostCache {
             #[cfg(target_os = "linux")]
             let _ = base.advise(memmap2::Advice::HugePage);
             // `weights::cold` and `drop_cached` must not free these pages.
-            crate::weights::anon(&base);
+            crate::weights::anon(&base, None);
             pools.push(Pool { base, slot, count });
         }
         if pools.is_empty() { return None; }

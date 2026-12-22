@@ -258,6 +258,9 @@ impl HostSignal {
 
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
+/// See `Backend::read_later`. It may run on another thread.
+pub type LateRead = Box<dyn FnOnce(usize, &mut [u8]) -> bool + Send>;
+
 pub trait Backend: Send {
     /// Optional access for separately compiled CUDA model extensions.
     fn cuda_gpu(&self) -> Option<&crate::cuda::Gpu> { None }
@@ -293,6 +296,9 @@ pub trait Backend: Send {
     /// Queue the read of `dst` instead of waiting for it, on the queue `beside` uses when there is one: the caller
     /// syncs before it reads `dst`. Backends without a second queue copy in place, as `dtoh` does.
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> { self.dtoh(src, off, dst) }
+    /// Queue the read of `src` after the work already queued, without waiting for it. The returned function waits and
+    /// copies the bytes from an offset on; false when the read failed. None when the backend cannot.
+    fn read_later(&self, _src: &Buf) -> anyhow::Result<Option<LateRead>> { Ok(None) }
     /// Queue a read of immutable prefill activations beside routing, when supported.
     fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
         Ok(None)

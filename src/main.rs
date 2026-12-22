@@ -105,7 +105,7 @@ struct Engine {
     no_fused: bool,
     /// GPU context length (KV cache size) in tokens. Kaze-T1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 4096, overrides_with = "ctx")]
     ctx: usize,
     /// Prefill chunk in tokens (GPU; 0 = token by token; `dynamic` = the prompt's own buffer in the expert arena)
     /// [default: calibrated, else dynamic].
@@ -278,7 +278,7 @@ struct Engine {
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
     /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
     /// cache types independently.
-    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
+    #[arg(long, default_value = "f16", value_parser = parse_kv_arg, overrides_with = "kv")]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -2379,7 +2379,7 @@ enum Cmd {
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
     /// server can start without `--model`.
     Serve {
-        #[arg(long)]
+        #[arg(long, overrides_with = "model")]
         model: Option<PathBuf>,
         /// Folder of .gguf models the chat page offers [default: $XDG_DATA_HOME/rusting_strata/models,
         /// %LOCALAPPDATA%\rusting_strata\models on Windows, else ~/.local/share/rusting_strata/models].
@@ -9554,7 +9554,7 @@ mod calibrate_cli_tests {
     fn own_chunk_follows_each_forward_default_and_its_variable() {
         let unset = |_: &str| None;
         assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop", "nemochonk"]
-            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 1024]);
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 2048]);
         // The variable each architecture reads, and only that one.
         let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
                                 |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),

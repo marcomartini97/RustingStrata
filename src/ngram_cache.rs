@@ -154,7 +154,7 @@ impl NgramCache {
         let page = std::env::var("STRATA_NGRAM_TIER").as_deref() != Ok("anon");
         let count = if page { 1 } else { chunks.min(mib("STRATA_NGRAM_CACHE_MIB").map_or(chunks, |b| (b as usize / CHUNK).max(1))) };
         let slots = memmap2::MmapOptions::new().len(count * CHUNK).map_anon().ok()?;
-        crate::weights::anon(&slots);
+        crate::weights::anon(&slots, None);
         let file = File::open(path).ok()?;
         let mut score = vec![0f32; chunks];
         let restored = lut.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() == 4 * chunks);

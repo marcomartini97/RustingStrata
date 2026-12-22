@@ -1,7 +1,10 @@
 //! The routed experts in VRAM. Every free MiB beyond what a request needs holds experts, the most used ones by the
 //! routing table (`HostLookup`) that also ranks the RAM tier and is saved between runs. Every few tokens the least used
 //! experts make way for more used ones, and when K/V or scratch needs the room whole blocks of slots are given back.
-use super::{GpuExpTable, HostLookup, Layer, gpu_expert_ty};
+//!
+//! An expert is in VRAM or in RAM, not in both: its RAM is freed once it is in a slot, and it is copied back before it
+//! leaves the slot. `in_ram` reads it from the file again for a CPU path that needs it meanwhile.
+use super::{GpuExpTable, HostLookup, Layer, Moe, gpu_expert_ty};
 use crate::{deepseek::mat::dev::{self, SlotMat, SlotShape}, host_cache::HostCache, quant::GgmlType};
 use anyhow::Result;
 use std::sync::{Arc, Mutex, Weak};
@@ -11,20 +14,26 @@ const BLOCK: usize = 16;
 /// Experts replaced at one re-ranking, every 8 decoded tokens, and after a prompt chunk.
 const SWAPS: usize = 32;
 const PROMPT_SWAPS: usize = 192;
+/// Experts loaded into empty slots at one re-ranking. Nothing leaves for them, and a large card has thousands.
+const FILLS: usize = 256;
 /// How much more used than the expert in a slot another one has to be to replace it.
-const MARGIN: f32 = 1.2;
+/// A swap also copies the old expert back to RAM: at 1.2 there were twice as many, for 2% more hits and 3% less speed.
+const MARGIN: f32 = 1.6;
 /// VRAM kept free for what a request allocates between two checks: scratch, slot states and the sparse indices, which
 /// grow by about 100 MB in one chunk at 110k tokens.
-const RESERVE: usize = 448 << 20;
+const RESERVE: usize = 576 << 20;
 /// Kept free while an image is encoded: the vision encoder allocates its own buffers.
 const IMAGE_ROOM: usize = 1536 << 20;
 
 /// An expert: its layer and its number.
 type Id = (usize, usize);
 
+#[derive(Clone, Copy)]
 struct Slot {
     ids: [u32; 2],
     owner: Option<Id>,
+    /// Address and bytes of the owner's matrices in RAM that were freed.
+    freed: [Option<(usize, usize)>; 2],
 }
 
 /// Experts with the same types and shapes, so any of them fits any slot. A GGUF has one shape per layer, an EXL3 pack
@@ -57,17 +66,20 @@ pub(super) struct Vram {
     reserve: usize,
     /// Images being encoded: no growth meanwhile.
     held: usize,
+    /// Free the RAM of the experts in VRAM. Not with drafts, whose verifier reads experts from RAM, nor with
+    /// `STRATA_NEMO_KEEP_RAM=1`.
+    free_ram: bool,
     pub(super) swaps: usize,
 }
 
-/// The experts of `class` outside VRAM that were used, most used first.
-fn wanted(class: &Class, tables: &[Option<Arc<Mutex<GpuExpTable>>>], lut: &HostLookup, limit: usize) -> Vec<(f32, Id)> {
+/// The experts of `class` outside VRAM that were used, or all with `unused`, most used first.
+fn wanted(class: &Class, tables: &[Option<Arc<Mutex<GpuExpTable>>>], lut: &HostLookup, limit: usize, unused: bool) -> Vec<(f32, Id)> {
     let mut v = Vec::new();
     for (il, experts) in &class.experts {
         let il = *il;
         let t = tables[il].as_ref().unwrap().lock().unwrap();
         v.extend(experts.iter().map(|&e| e as usize).filter(|&e| t.exps[e].is_none())
-            .map(|e| (lut.score(il, e), (il, e))).filter(|x| x.0 > 0.0));
+            .map(|e| (lut.score(il, e), (il, e))).filter(|x| unused || x.0 > 0.0));
     }
     let order = |a: &(f32, Id), b: &(f32, Id)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
     if v.len() > limit { v.select_nth_unstable_by(limit, order); v.truncate(limit); }
@@ -76,7 +88,7 @@ fn wanted(class: &Class, tables: &[Option<Arc<Mutex<GpuExpTable>>>], lut: &HostL
 }
 
 impl Vram {
-    pub(super) fn new(layers: &[Layer], cards: &[usize], n_expert: usize, per_layer: Option<usize>, exl3: bool) -> Option<Self> {
+    pub(super) fn new(layers: &[Layer], cards: &[usize], n_expert: usize, per_layer: Option<usize>, exl3: bool, free_ram: bool) -> Option<Self> {
         let mut by_card: Vec<Card> = Vec::new();
         let mut tables = vec![None; layers.len()];
         for (il, l) in layers.iter().enumerate() {
@@ -123,6 +135,7 @@ impl Vram {
             cards: by_card, tables, n_expert,
             reserve: mib("STRATA_NEMO_VRAM_RESERVE_MIB").unwrap_or(RESERVE) + dev::max_margin(),
             held: 0, swaps: 0,
+            free_ram: free_ram && std::env::var("STRATA_NEMO_KEEP_RAM").as_deref() != Ok("1"),
         })
     }
 
@@ -138,17 +151,31 @@ impl Vram {
         self.cards.iter().filter(|c| c.card == card).flat_map(|c| &c.classes).map(|c| c.slots() * c.slot_bytes()).sum()
     }
 
-    fn clear(&self, id: Id) {
+    /// The expert leaves its slot: first back to RAM, then out of the table.
+    fn clear(&mut self, dev: &dev::Dev, (ci, k, b, s): (usize, usize, usize, usize)) -> Result<()> {
+        let slot = &mut self.cards[ci].classes[k].blocks[b][s];
+        let Some(id) = slot.owner else { return Ok(()) };
+        for (freed, slot) in slot.freed.iter_mut().zip(slot.ids) {
+            if let Some((p, n)) = *freed {
+                // SAFETY: a matrix of the model this cache belongs to, which stays mapped while it is served.
+                let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n) };
+                crate::weights::put_back_from(bytes, || dev.read_slot(slot).ok());
+            }
+            *freed = None;
+        }
+        slot.owner = None;
         let mut t = self.tables[id.0].as_ref().unwrap().lock().unwrap();
         if t.exps[id.1].take().is_some() { t.loaded -= 1; }
+        Ok(())
     }
 
     /// Put `new` in a slot. Its table entry appears only after a complete copy.
     #[allow(clippy::too_many_arguments)]
     fn fill(&mut self, dev: &dev::Dev, layers: &[Layer], host: Option<&HostCache>, (ci, k, b, s): (usize, usize, usize, usize), new: Id) -> Result<()> {
-        let (ids, old) = { let x = &mut self.cards[ci].classes[k].blocks[b][s]; (x.ids, x.owner.take()) };
-        if let Some(old) = old { self.clear(old); }
+        self.clear(dev, (ci, k, b, s))?;
+        let ids = self.cards[ci].classes[k].blocks[b][s].ids;
         let m = layers[new.0].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+        in_ram(m, [new.1], self.n_expert)?;
         let data = [m.up, m.down].map(|w| w.expert_host(new.1, self.n_expert).data);
         // Down's trellis arrives with the up projection of an EXL3 expert.
         let from = [0, self.cards[ci].classes[k].shape.mats[1].exl3.map_or(0, |e| e.suh_off)];
@@ -168,6 +195,13 @@ impl Vram {
         let mut t = self.tables[new.0].as_ref().unwrap().lock().unwrap();
         t.exps[new.1] = Some((ids[0], ids[1]));
         t.loaded += 1;
+        // With a host cache the file is mapped and read past the page cache.
+        if host.is_none() && self.free_ram {
+            let freed = &mut self.cards[ci].classes[k].blocks[b][s].freed;
+            for (f, b) in freed.iter_mut().zip(held(m, new.1, self.n_expert)) {
+                *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+            }
+        }
         Ok(())
     }
 
@@ -175,13 +209,13 @@ impl Vram {
     fn grow(&mut self, dev: &mut dev::Dev, ci: usize, k: usize) -> bool {
         let c = &mut self.cards[ci];
         let Some(ids) = dev.add_slots(c.card, BLOCK, &c.classes[k].shape) else { return false };
-        c.classes[k].blocks.push(ids.into_iter().map(|ids| Slot { ids, owner: None }).collect());
+        c.classes[k].blocks.push(ids.into_iter().map(|ids| Slot { ids, owner: None, freed: [None; 2] }).collect());
         true
     }
 
     fn drop_block(&mut self, dev: &mut dev::Dev, ci: usize, k: usize, b: usize) -> Result<()> {
+        for s in 0..BLOCK { self.clear(dev, (ci, k, b, s))?; }
         let block = self.cards[ci].classes[k].blocks.swap_remove(b);
-        for id in block.iter().filter_map(|s| s.owner) { self.clear(id); }
         let ids: Vec<_> = block.iter().map(|s| s.ids).collect();
         dev.drop_slots(self.cards[ci].card, &ids)
     }
@@ -223,7 +257,7 @@ impl Vram {
         let open = |k: &Class| k.count >= k.slots() + BLOCK;
         let gain = |k: &Class| {
             let empty = k.blocks.iter().flatten().filter(|s| s.owner.is_none()).count();
-            wanted(k, &self.tables, lut, empty + BLOCK).iter().skip(empty).map(|x| x.0).sum::<f32>() / k.slot_bytes() as f32
+            wanted(k, &self.tables, lut, empty + BLOCK, false).iter().skip(empty).map(|x| x.0).sum::<f32>() / k.slot_bytes() as f32
         };
         let best = c.classes.iter().enumerate().filter(|(_, k)| open(k)).map(|(i, k)| (gain(k), i))
             .max_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -233,9 +267,11 @@ impl Vram {
             .min_by(|(_, a), (_, b)| share(a).total_cmp(&share(b))).map(|(i, _)| (0.0, i))
     }
 
-    /// Follow the routing: grow into free VRAM, fill empty slots, and swap up to `swaps` experts.
+    /// Follow the routing: grow into free VRAM, fill empty slots, and swap up to `swaps` experts. At the start
+    /// (`usize::MAX`) slots no used expert needs take any other one, unless that means reading it from the disk.
     pub(super) fn place(&mut self, dev: &mut dev::Dev, layers: &[Layer], lut: &HostLookup, host: Option<&HostCache>, swaps: usize, grow: usize) -> Result<()> {
-        let mut left = swaps;
+        let (mut left, mut fills) = (swaps, swaps.max(FILLS));
+        let any = swaps == usize::MAX && host.is_none();
         for ci in 0..self.cards.len() {
             let card = self.cards[ci].card;
             let mut grown = 0;
@@ -261,16 +297,18 @@ impl Vram {
                 let mut slots: Vec<(f32, usize, usize)> = c.blocks.iter().enumerate().flat_map(|(b, x)| x.iter().enumerate()
                     .map(move |(s, x)| (x.owner.map_or(-1.0, |(il, e)| lut.score(il, e)), b, s))).collect();
                 slots.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                let new = wanted(c, &self.tables, lut, slots.len().min(left));
+                let empty = slots.iter().take_while(|x| x.0 < 0.0).count().min(fills);
+                let new = wanted(c, &self.tables, lut, slots.len().min(left.saturating_add(empty)), any);
                 moves.extend(new.into_iter().zip(slots).take_while(|((n, _), (o, ..))| *o < 0.0 || *n > MARGIN * o)
                     .map(|((n, id), (o, b, s))| (n - o.max(0.0), k, b, s, id)));
             }
             moves.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (_, k, b, s, id) in moves {
-                if left == 0 { break; }
+                let left = if self.cards[ci].classes[k].blocks[b][s].owner.is_none() { &mut fills } else { &mut left };
+                if *left == 0 { continue; }
                 self.fill(dev, layers, host, (ci, k, b, s), id)?;
                 self.swaps += 1;
-                left -= 1;
+                *left -= 1;
             }
         }
         Ok(())
@@ -279,6 +317,14 @@ impl Vram {
 
 #[cfg(test)]
 impl Vram {
+    /// Free the RAM again that a test read back.
+    pub(super) fn free_again(&self) {
+        for (p, n) in self.cards.iter().flat_map(|c| &c.classes).flat_map(|c| c.blocks.iter().flatten()).flat_map(|s| s.freed.iter().flatten()) {
+            assert!(crate::weights::give_back(unsafe { std::slice::from_raw_parts(*p as *const u8, *n) }));
+        }
+        crate::weights::moved();
+    }
+
     /// Free every slot and stay without.
     pub(super) fn empty(&mut self, dev: &mut dev::Dev) -> Result<()> {
         self.held += 1;
@@ -293,6 +339,7 @@ impl Vram {
             seen += 1;
             let m = layers[il].ffn.as_ref().unwrap().moe.as_ref().unwrap();
             anyhow::ensure!(m.gpu_exps.lock().unwrap().exps[e] == Some((ids[0], ids[1])), "table and slot disagree");
+            in_ram(m, [e], self.n_expert)?; // from the file
             for (w, id) in [m.up, m.down].iter().zip(ids) {
                 let data = w.expert_host(e, self.n_expert).data;
                 let t = dev.tensor(id);
@@ -310,6 +357,19 @@ impl Vram {
         anyhow::ensure!(seen == listed, "{seen} filled slots, {listed} table entries");
         Ok(())
     }
+}
+
+/// The matrices of expert `e` whose RAM is freed while a slot holds them. The up slice of an EXL3 expert spans all but
+/// the last scales of down.
+fn held<'a>(m: &Moe<'a>, e: usize, n_expert: usize) -> Vec<&'a [u8]> {
+    let up = m.up.expert_host(e, n_expert).data;
+    if m.up.ty == GgmlType::EXL3 { vec![up] } else { vec![up, m.down.expert_host(e, n_expert).data] }
+}
+
+/// Before the CPU reads `experts`: load those from the file whose RAM was freed.
+pub(super) fn in_ram(m: &Moe, experts: impl IntoIterator<Item = usize>, n_expert: usize) -> Result<()> {
+    for e in experts { for b in held(m, e, n_expert) { crate::weights::put_back(b)?; } }
+    Ok(())
 }
 
 pub(super) const fn swaps_after(n: usize) -> usize { if n >= 32 { PROMPT_SWAPS } else { SWAPS } }

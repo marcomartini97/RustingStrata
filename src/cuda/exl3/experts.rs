@@ -81,9 +81,9 @@ impl Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(&self, g: &Gpu, meta: &mut Buf, work: u64, latent: u64, out: u64, n: usize, jobs: &mut [Job], rows: usize) -> anyhow::Result<()> {
+    fn run(&self, g: &Gpu, meta: &mut Buf, work: u64, latent: u64, out: u64, n: usize, jobs: &mut [Job], rows: usize, clear: bool) -> anyhow::Result<()> {
         let be: &dyn Backend = g;
-        be.memset(&Buf::new(out, 4 * n * LAT, ()))?;
+        if clear { be.memset(&Buf::new(out, 4 * n * LAT, ()))?; }
         let Some(base) = jobs.iter().map(|j| j.at).min() else { return Ok(()) };
         let is_many = |j: &Job| j.pairs.len() >= GEMM_MIN && j.k2.iter().all(|&k| self.many[k as usize].is_some());
         jobs.sort_by_key(|j| (is_many(j), j.k2, j.at));
@@ -171,10 +171,10 @@ impl Kernels {
 pub(crate) fn prepare(g: &Gpu) -> anyhow::Result<()> { Exl3::get(g)?.experts().map(|_| ()) }
 
 /// Queue `out[t] = sum of weight * expert(latent[t])` for `n` tokens. `work` holds `SCRATCH` floats for each of
-/// `scratch_rows(jobs, rows)` pairs; `meta` grows as needed.
+/// `scratch_rows(jobs, rows)` pairs; `meta` grows as needed. Without `clear`, adds to `out`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run(g: &Gpu, meta: &mut Buf, work: u64, latent: u64, out: u64, n: usize, jobs: &mut [Job], rows: usize) -> anyhow::Result<()> {
-    Exl3::get(g)?.experts()?.run(g, meta, work, latent, out, n, jobs, rows)
+pub(crate) fn run(g: &Gpu, meta: &mut Buf, work: u64, latent: u64, out: u64, n: usize, jobs: &mut [Job], rows: usize, clear: bool) -> anyhow::Result<()> {
+    Exl3::get(g)?.experts()?.run(g, meta, work, latent, out, n, jobs, rows, clear)
 }
 
 #[cfg(test)]
@@ -221,7 +221,7 @@ mod tests {
         for rows in [4096, 60, 1] {
             let mut jobs: Vec<Job> = jobs.iter().map(|j| Job { at: j.0, k2: j.1, pairs: j.2.clone() }).collect();
             let work = g.alloc(4 * scratch_rows(&jobs, rows) * SCRATCH).unwrap();
-            run(&g, &mut Buf::new(0, 0, ()), work.addr(), x.addr(), out.addr(), n, &mut jobs, rows).unwrap();
+            run(&g, &mut Buf::new(0, 0, ()), work.addr(), x.addr(), out.addr(), n, &mut jobs, rows, true).unwrap();
             let got = be.get::<f32>(&out, 0, want.len()).unwrap();
             for t in 0..n {
                 let (a, b) = (&got[t * LAT..(t + 1) * LAT], &want[t * LAT..(t + 1) * LAT]);
@@ -248,7 +248,7 @@ mod tests {
             let mut line = format!("{experts:>3} experts, {pairs:>3} tokens:");
             for only in [None, Some("in"), Some("up"), Some("act"), Some("down"), Some("reduce"), Some("none")] {
                 unsafe { match only { Some(o) => std::env::set_var("ONLY", o), None => std::env::remove_var("ONLY") } }
-                let mut go = || run(&g, &mut meta, work.addr(), latent.addr(), out.addr(), pairs, &mut jobs(), 4096).unwrap();
+                let mut go = || run(&g, &mut meta, work.addr(), latent.addr(), out.addr(), pairs, &mut jobs(), 4096, true).unwrap();
                 go();
                 g.sync().unwrap();
                 let t = std::time::Instant::now();

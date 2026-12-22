@@ -501,12 +501,12 @@ impl<'a> Weights<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn madvise(p: usize, n: usize, advice: i32) {
+fn madvise(p: usize, n: usize, advice: i32) -> bool {
     unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
-    unsafe { madvise(p as *mut _, n, advice) };
+    unsafe { madvise(p as *mut _, n, advice) == 0 }
 }
 #[cfg(not(target_os = "linux"))]
-fn madvise(_: usize, _: usize, _: i32) {}
+fn madvise(_: usize, _: usize, _: i32) -> bool { false }
 
 /// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
 /// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
@@ -1090,22 +1090,216 @@ pub fn preloaded() -> bool {
 
 /// (start, end) of each model file copied into anonymous memory (`--arena`). Those bytes are the only copy: MADV_DONTNEED
 /// there frees them, and the next read sees zeros instead of reading the file again.
-static ANON: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+static ANON: std::sync::RwLock<Vec<Anon>> = std::sync::RwLock::new(Vec::new());
+struct Anon {
+    start: usize,
+    end: usize,
+    /// The file the bytes were read from, from its start.
+    file: Option<std::fs::File>,
+    /// Matrices whose whole pages were given back (`give_back`), by address.
+    gone: std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+}
+
+/// The whole pages inside `b`.
+fn pages(b: &[u8]) -> std::ops::Range<usize> {
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    a..e.max(a)
+}
 
 /// `b` is a file held in anonymous memory until `forget_anon` of the same bytes.
-pub fn anon(b: &[u8]) {
-    ANON.write().unwrap_or_else(|e| e.into_inner()).push((b.as_ptr() as usize, b.as_ptr() as usize + b.len()));
+pub fn anon(b: &[u8], file: Option<std::fs::File>) {
+    let start = b.as_ptr() as usize;
+    ANON.write().unwrap_or_else(|e| e.into_inner()).push(Anon { start, end: start + b.len(), file, gone: Default::default() });
+}
+
+/// Free the RAM of a matrix that VRAM holds: `put_back` has to run before anyone reads `b` again. False when the
+/// memory stays, because `b` is not in anonymous memory with a file to fall back on or its pages are locked. For a mapped
+/// file the page cache is asked to drop the pages, and a later read brings them back by itself.
+pub fn give_back(b: &[u8]) -> bool {
+    let r = pages(b);
+    if r.is_empty() { return false; }
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let (p, end) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
+    let Some(a) = anon.iter().find(|a| a.start < end && p < a.end) else {
+        madvise(r.start, r.len(), 21);
+        return false;
+    };
+    if a.file.is_none() || p < a.start || end > a.end { return false; }
+    a.gone.lock().unwrap_or_else(|e| e.into_inner()).insert(p, b.len());
+    drop(anon);
+    GAVE_BACK.store(true, std::sync::atomic::Ordering::Release);
+    mover::send(mover::Job::Free(r));
+    true
+}
+
+static GAVE_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `give_back` ever freed anything: without, nothing needs `put_back`.
+pub fn gave_back() -> bool { GAVE_BACK.load(std::sync::atomic::Ordering::Acquire) }
+
+/// Whether `b` was given back and is not in RAM again yet.
+fn is_gone(b: &[u8]) -> bool {
+    let p = b.as_ptr() as usize;
+    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.start <= p && p < a.end)
+        .is_some_and(|a| a.gone.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&p))
+}
+
+/// Make the bytes of `b` readable again after `give_back`: wait for a copy under way, else read the file. Does nothing
+/// for a matrix that is in RAM.
+pub fn put_back(b: &[u8]) -> anyhow::Result<()> {
+    if !is_gone(b) { return Ok(()); }
+    mover::flush();
+    let p = b.as_ptr() as usize;
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start <= p && p < a.end) else { return Ok(()) };
+    let mut gone = a.gone.lock().unwrap_or_else(|e| e.into_inner());
+    if !gone.contains_key(&p) { return Ok(()); }
+    a.read(b)?;
+    gone.remove(&p);
+    Ok(())
+}
+
+/// `put_back` in the background, with what `read` gives (`Backend::read_later`). When it fails, `b` stays away until
+/// `put_back` reads the file.
+pub fn put_back_from(b: &[u8], read: impl FnOnce() -> Option<crate::backend::LateRead>) {
+    if is_gone(b) && let Some(r) = read() { mover::send(mover::Job::Fill(b.as_ptr() as usize, b.len(), r)); }
+}
+
+/// Wait until what was given back is free.
+#[cfg(test)]
+pub(crate) fn moved() { mover::flush(); }
+
+/// Frees and refills pages of the arena on a thread of its own, in the order asked for: page faults and the kernel's
+/// page table work cost as much as the copies.
+mod mover {
+    use std::{collections::VecDeque, ops::Range, sync::{Condvar, Mutex, Once}};
+    pub(super) enum Job { Free(Range<usize>), Fill(usize, usize, crate::backend::LateRead) }
+    struct State { jobs: VecDeque<Job>, busy: bool }
+    static STATE: Mutex<State> = Mutex::new(State { jobs: VecDeque::new(), busy: false });
+    static WORK: Condvar = Condvar::new();
+    static IDLE: Condvar = Condvar::new();
+    /// Copies waiting at most: more would hold the RAM they are to save.
+    const WAITING: usize = 64;
+
+    fn state() -> std::sync::MutexGuard<'static, State> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    pub(super) fn send(job: Job) {
+        static START: Once = Once::new();
+        START.call_once(|| { std::thread::Builder::new().name("weights-mover".into()).spawn(run).expect("weights thread"); });
+        let mut st = state();
+        while st.jobs.len() >= WAITING { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
+        st.jobs.push_back(job);
+        drop(st);
+        WORK.notify_one();
+    }
+
+    /// Wait until everything asked for is done.
+    pub(super) fn flush() {
+        let mut st = state();
+        while st.busy || !st.jobs.is_empty() { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
+    }
+
+    fn run() {
+        // Not on the core of the thread that drives the GPU (`--pin`), which starts this one.
+        #[cfg(target_os = "linux")]
+        super::restore_preload_affinity(super::initial_preload_affinity().0);
+        let mut swept = std::time::Instant::now();
+        loop {
+            let job = {
+                let mut st = state();
+                loop {
+                    if let Some(j) = st.jobs.pop_front() { st.busy = true; break j; }
+                    st = WORK.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            match job {
+                Job::Free(r) => {
+                    super::free(r);
+                    // khugepaged fills holes with zero pages, slowly.
+                    if swept.elapsed().as_secs() >= 300 { super::free_gone(); swept = std::time::Instant::now(); }
+                }
+                Job::Fill(p, n, read) => super::refill(p, n, read),
+            }
+            state().busy = false;
+            IDLE.notify_all();
+        }
+    }
+}
+
+/// The matrix of `n` bytes at `p`, given back before, gets the bytes of `read`.
+fn refill(p: usize, n: usize, read: crate::backend::LateRead) {
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start <= p && p < a.end) else { return };
+    if a.gone.lock().unwrap_or_else(|e| e.into_inner()).get(&p) != Some(&n) { return; }
+    // SAFETY: a range `give_back` got as a slice of the arena, which `forget_anon` keeps mapped until this is done.
+    // Whoever wants it back waits for this thread first.
+    let dst = unsafe { hole(std::slice::from_raw_parts(p as *const u8, n)) };
+    madvise(dst.as_ptr() as usize, dst.len(), 23); // MADV_POPULATE_WRITE: one call instead of a fault per page
+    if read(dst.as_ptr() as usize - p, dst) { a.gone.lock().unwrap_or_else(|e| e.into_inner()).remove(&p); }
+}
+
+fn free(r: std::ops::Range<usize>) {
+    // MADV_COLD splits the huge pages at the ends. Without, the part that is freed stays allocated.
+    madvise(r.start, r.len(), 20);
+    madvise(r.start, r.len(), 4);
+}
+
+/// Free everything given back once more.
+fn free_gone() {
+    for a in ANON.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (&p, &n) in a.gone.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a range `give_back` got as a slice of this arena.
+            free(pages(unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
+        }
+    }
+}
+
+/// The part of a matrix `give_back` freed, to write it again.
+///
+/// # Safety
+/// `b` lies in the arena and is marked as given back, so nobody reads these pages. The edges of `b`, which other
+/// matrices share, stay out.
+#[allow(clippy::mut_from_ref)]
+unsafe fn hole(b: &[u8]) -> &mut [u8] {
+    let r = pages(b);
+    unsafe { std::slice::from_raw_parts_mut(r.start as *mut u8, r.len()) }
+}
+
+/// `put_back` from the file for everything given back in the anonymous copy that starts at `start`.
+pub fn put_back_all(start: usize) -> anyhow::Result<()> {
+    mover::flush();
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start == start) else { return Ok(()) };
+    let mut gone = a.gone.lock().unwrap_or_else(|e| e.into_inner());
+    for (&p, &n) in gone.iter() {
+        // SAFETY: `give_back` got this range as a slice of the copy, which `forget_anon` outlives.
+        a.read(unsafe { std::slice::from_raw_parts(p as *const u8, n) })?;
+    }
+    gone.clear();
+    Ok(())
+}
+
+impl Anon {
+    /// Read a matrix that was given back from the file.
+    fn read(&self, b: &[u8]) -> anyhow::Result<()> {
+        // SAFETY: the callers hold `gone`, which lists `b`.
+        let dst = unsafe { hole(b) };
+        let file = self.file.as_ref().ok_or_else(|| anyhow::anyhow!("no file to read weights back from"))?;
+        crate::gguf::read_exact_at(file, dst, (pages(b).start - self.start) as u64)
+            .map_err(|e| anyhow::anyhow!("reading weights back from the model file: {e}"))
+    }
 }
 
 /// The anonymous copy `b` (given to `anon`) is about to be unmapped.
 pub fn forget_anon(b: &[u8]) {
-    ANON.write().unwrap_or_else(|e| e.into_inner()).retain(|&(a, _)| a != b.as_ptr() as usize);
+    mover::flush();
+    ANON.write().unwrap_or_else(|e| e.into_inner()).retain(|a| a.start != b.as_ptr() as usize);
 }
 
 /// Whether any byte of `b` lies in a file copied into anonymous memory, which has no page cache to give back.
 fn in_anon(b: &[u8]) -> bool {
     let (a, e) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
-    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(s, t)| a < t && s < e)
+    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().any(|x| a < x.end && x.start < e)
 }
 
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
@@ -1477,6 +1671,38 @@ fn sgemm_nt_rejects_short_output_slice() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod anon_tests {
+    /// Memory given back is freed, and comes back from the copy or the file, without its neighbours' bytes changing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_back_bytes_return() {
+        let path = std::env::temp_dir().join(format!("strata-give-back-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 4096) as u8 | 1).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut arena = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        arena.copy_from_slice(&bytes);
+        super::anon(&arena, Some(std::fs::File::open(&path).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        let part = &arena[5000..300_000];
+        super::put_back_from(part, || panic!("nothing was given back"));
+        for from_file in [false, true] {
+            assert!(super::give_back(part));
+            super::mover::flush();
+            assert!(arena[8192..299_008].iter().all(|&b| b == 0), "the pages were not freed");
+            assert!(arena[..8192] == bytes[..8192] && arena[299_008..] == bytes[299_008..]);
+            let copy = bytes[5000..300_000].to_vec();
+            super::put_back_from(part, || Some(Box::new(move |off, dst: &mut [u8]| {
+                if !from_file { dst.copy_from_slice(&copy[off..][..dst.len()]); }
+                !from_file
+            })));
+            super::put_back(part).unwrap();
+            assert!(arena[..] == bytes[..]);
+        }
+        assert!(super::give_back(part) && super::give_back(&arena[400_000..500_000]));
+        super::put_back_all(arena.as_ptr() as usize).unwrap();
+        assert!(arena[..] == bytes[..]);
+        super::forget_anon(&arena);
+    }
+
     /// A shard the arena copied is the only copy: `cold` must leave it alone even when the model exceeds RAM. The
     /// same call on anonymous memory the arena does not own zeroes it, so the test would see the bug.
     #[test]
@@ -1485,7 +1711,7 @@ mod anon_tests {
         let (mut arena, mut other) = (memmap2::MmapMut::map_anon(1 << 20).unwrap(), memmap2::MmapMut::map_anon(1 << 20).unwrap());
         fill(&mut arena);
         fill(&mut other);
-        super::anon(&arena);
+        super::anon(&arena, None);
         super::cold_with(&arena[4096..], false);
         super::cold_with(&other[4096..], false);
         assert!(arena.iter().all(|&b| b != 0), "the arena copy lost its bytes");

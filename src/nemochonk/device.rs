@@ -939,11 +939,18 @@ struct PipePart {
     kvi: Buf,
     attn_q: Buf,
     exp_stage: Buf,
-    exp_stage_slot: usize,
     exp_work: Buf,
     exp_meta: Buf,
     /// The model has routed EXL3 experts and this GPU runs them.
     exl3: bool,
+}
+
+impl PipePart {
+    /// The staging buffer of experts that are not in VRAM.
+    fn stage(&mut self, be: &dyn crate::backend::Backend) -> Result<()> {
+        if self.exp_stage.len() < 3 * STAGE_SLOT { self.exp_stage = be.alloc(3 * STAGE_SLOT)?; }
+        Ok(())
+    }
 }
 
 impl PipePart {
@@ -969,6 +976,27 @@ const ACT_ROWS: usize = 4096;
 fn exl3_job(dev: &dev::Dev, (up, down): (u32, u32), pairs: Vec<(usize, f32)>) -> experts::Job {
     let t = dev.tensor(up);
     experts::Job { at: t.ptr, k2: [t, dev.tensor(down)].map(|t| t.exl3.map_or(0, |e| e.k2)), pairs }
+}
+
+/// Experts missing from VRAM are copied into three slots of this size, one filling while another one runs. Each holds 4
+/// MXFP4 or 6 to 10 smaller experts.
+const STAGE_SLOT: usize = 16 << 20;
+
+/// An expert of a decoded token on the GPU: its weights in VRAM, or in RAM to be copied first.
+pub(super) enum DecodeExpert<'a> { Slot(u32, u32), Copy(super::Mat<'a>, super::Mat<'a>) }
+
+/// Bytes an EXL3 expert takes in the staging buffer.
+fn exl3_bytes(up: &[u8], down: &[u8]) -> usize {
+    crate::gguf::exl3_slice(down).map_or(usize::MAX / 2, |d| up.len() + down.len() - d.suh_off).next_multiple_of(256)
+}
+
+/// Copy an EXL3 expert to byte `at` of `stage`, beside the kernels or in order with them.
+fn copy_exl3(be: &dyn crate::backend::Backend, stage: &Buf, at: usize, up: &[u8], down: &[u8], pairs: Vec<(usize, f32)>, beside: bool) -> Result<experts::Job> {
+    let [a, b] = experts::layout(up, down).context("EXL3 expert layout")?;
+    for (part, off) in [(up, at), (&down[b.suh_off..], at + up.len())] {
+        if beside { be.htod_side(part, stage, off)? } else { be.htod(part, stage, off)? }
+    }
+    Ok(experts::Job { at: stage.addr() + at as u64, k2: [a.k2, b.k2], pairs })
 }
 
 /// One expert assigned to the GPU for a prompt chunk.
@@ -1065,7 +1093,6 @@ impl GpuPipe {
                 kvi: empty.clone(),
                 attn_q: empty.clone(),
                 exp_stage: empty.clone(),
-                exp_stage_slot: 0,
                 exp_work: empty.clone(),
                 exp_meta: empty.clone(),
                 exl3,
@@ -1185,6 +1212,7 @@ impl GpuPipe {
                 pp.exp_work = Buf::new(0, 0, ());
                 pp.exp_work = dev.parts[card].be.alloc(need)?;
             }
+            pp.stage(&*dev.parts[card].be)?;
         }
         Ok(())
     }
@@ -1939,14 +1967,7 @@ impl GpuPipe {
         if jobs.is_empty() {
             return Ok(false);
         }
-        if up_ty == crate::quant::GgmlType::EXL3 {
-            let jobs = jobs.iter().map(|j| {
-                let ids = j.resident.context("EXL3 experts are not streamed")?;
-                Ok(exl3_job(dev, ids, j.pairs.iter().map(|&(t, _, w)| (t, w)).collect()))
-            }).collect::<Result<Vec<_>>>()?;
-            self.launch_exl3(dev, il, jobs, n, n_expert)?;
-            return Ok(true);
-        }
+        if up_ty == crate::quant::GgmlType::EXL3 { self.run_exl3_chunk(dev, il, jobs, n, n_expert)?; return Ok(true); }
         let card = self.layer_card[il];
         let pp = self.parts[card].as_mut().unwrap();
         let be = &*dev.parts[card].be;
@@ -1966,13 +1987,8 @@ impl GpuPipe {
         let mut ptrs = vec![(0u64, 0u64); jobs.len()];
 
         if has_streamed {
-            // 3 slots of 16 MiB (each holds 4 MXFP4 or 6-7 IQ2/IQ3 experts) -> 48 MiB total.
-            const SLOT_BYTES: usize = 16 << 20;
-            if pp.exp_stage.len() < 3 * SLOT_BYTES {
-                pp.exp_stage = be.alloc(3 * SLOT_BYTES)?;
-                pp.exp_stage_slot = SLOT_BYTES;
-            }
-            let slot = pp.exp_stage_slot;
+            pp.stage(be)?;
+            let slot = STAGE_SLOT;
             let sb = pp.exp_stage.addr();
             let mut fill = slot;
             for (o, &i) in order.iter().enumerate() {
@@ -2159,9 +2175,21 @@ impl GpuPipe {
         Ok(true)
     }
 
+    /// The weighted sums of a prompt chunk's experts, for latents from the host.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chunk_experts_of(&mut self, dev: &dev::Dev, il: usize, ty: (crate::quant::GgmlType, crate::quant::GgmlType), latent: &[f32], jobs: &[GpuExpertJob<'_>], n: usize, n_expert: usize, k: usize) -> Result<Vec<f32>> {
+        let card = self.layer_card[il];
+        let be = &*dev.parts[card].be;
+        self.ensure(dev, n, n_expert)?;
+        be.put(latent, &self.parts[card].as_ref().unwrap().io, n * n_expert)?;
+        self.run_experts_chunk_async(dev, il, ty.0, ty.1, jobs, n, n_expert, k)?;
+        be.get(&self.parts[card].as_ref().unwrap().exp_work, 0, n * LAT)
+    }
+
     /// The weighted sum `launch_experts_decode` leaves on the GPU, for a latent from the host.
     #[cfg(test)]
-    pub(super) fn decode_experts_of(&mut self, dev: &dev::Dev, il: usize, latent: &[f32], experts: &[((u32, u32), f32)], n_expert: usize) -> Result<Vec<f32>> {
+    pub(super) fn decode_experts_of(&mut self, dev: &dev::Dev, il: usize, latent: &[f32], experts: &[(DecodeExpert<'_>, f32)], n_expert: usize) -> Result<Vec<f32>> {
         let card = self.layer_card[il];
         let be = &*dev.parts[card].be;
         be.put(latent, &self.parts[card].as_ref().unwrap().io, n_expert)?;
@@ -2169,44 +2197,121 @@ impl GpuPipe {
         be.get(&self.parts[card].as_ref().unwrap().exp_work, 0, LAT)
     }
 
+    /// EXL3 experts of a prompt chunk: those in VRAM first, then the others in groups, each copied while the one before
+    /// it runs.
+    fn run_exl3_chunk(&mut self, dev: &dev::Dev, il: usize, jobs: &[GpuExpertJob<'_>], n: usize, n_expert: usize) -> Result<()> {
+        let pairs = |j: &GpuExpertJob| j.pairs.iter().map(|&(t, _, w)| (t, w)).collect::<Vec<_>>();
+        // Allocated before the mark below: a new buffer may be memory that queued work still reads.
+        let card = self.layer_card[il];
+        if jobs.iter().any(|j| j.resident.is_none()) { self.parts[card].as_mut().unwrap().stage(&*dev.parts[card].be)?; }
+        // Room for the largest group: the sums must stay in place from the first one on.
+        let rows = jobs.iter().map(|j| j.pairs.len());
+        let rows = ACT_ROWS.min(rows.clone().sum()).max(rows.max().unwrap_or(0));
+        let need = 4 * (n * LAT + rows * experts::SCRATCH);
+        let pp = self.parts[self.layer_card[il]].as_mut().unwrap();
+        if pp.exp_work.len() < need {
+            pp.exp_work = Buf::new(0, 0, ());
+            pp.exp_work = dev.parts[self.layer_card[il]].be.alloc(need.next_multiple_of(4096))?;
+        }
+        // The layer before may still read the staging buffer.
+        let before = dev.parts[self.layer_card[il]].be.main_mark()?;
+        let here = jobs.iter().filter_map(|j| Some(exl3_job(dev, j.resident?, pairs(j)))).collect();
+        self.launch_exl3(dev, il, here, n, n_expert, true)?;
+        let card = self.layer_card[il];
+        let be = &*dev.parts[card].be;
+        let mut away = jobs.iter().filter(|j| j.resident.is_none()).peekable();
+        if away.peek().is_none() { return Ok(()); }
+        let stage = self.parts[card].as_ref().unwrap().exp_stage.clone();
+        let mut done = [before; 3];
+        for g in (0..3).cycle() {
+            if away.peek().is_none() { break; }
+            be.side_waits(done[g])?;
+            let (mut at, end, mut group) = (g * STAGE_SLOT, (g + 1) * STAGE_SLOT, Vec::new());
+            while let Some(j) = away.next_if(|j| at + exl3_bytes(j.up_data, j.down_data) <= end) {
+                group.push(copy_exl3(be, &stage, at, j.up_data, j.down_data, pairs(j), true)?);
+                at += exl3_bytes(j.up_data, j.down_data);
+            }
+            anyhow::ensure!(!group.is_empty(), "expert exceeds staging slot");
+            be.main_waits(be.side_mark()?)?;
+            self.launch_exl3(dev, il, group, n, n_expert, false)?;
+            done[g] = be.main_mark()?;
+        }
+        Ok(())
+    }
+
     /// Whether every GPU of the model runs routed EXL3 experts.
     pub(super) fn runs_exl3(&self) -> bool { self.parts.iter().flatten().all(|p| p.exl3) }
 
-    /// Queue EXL3 experts in VRAM for `n` tokens. The weighted sums start `exp_work`, as for the other types.
-    fn launch_exl3(&mut self, dev: &dev::Dev, il: usize, mut jobs: Vec<experts::Job>, n: usize, n_expert: usize) -> Result<()> {
+    /// Queue EXL3 experts in VRAM for `n` tokens. The weighted sums start `exp_work`, as for the other types; without
+    /// `clear` they are added to those there.
+    fn launch_exl3(&mut self, dev: &dev::Dev, il: usize, mut jobs: Vec<experts::Job>, n: usize, n_expert: usize, clear: bool) -> Result<()> {
         let card = self.layer_card[il];
         let pp = self.parts[card].as_mut().unwrap();
         let gpu = dev.parts[card].be.cuda_gpu().context("EXL3 experts need CUDA")?;
         // [sum | scratch of the pairs]
         let need = 4 * (n * LAT + experts::scratch_rows(&jobs, ACT_ROWS) * experts::SCRATCH);
         if pp.exp_work.len() < need {
+            anyhow::ensure!(clear, "EXL3 scratch too small for a later group");
             pp.exp_work = Buf::new(0, 0, ());
             pp.exp_work = gpu.alloc(need.next_multiple_of(4096))?;
         }
         let (sum, latent) = (pp.exp_work.addr(), pp.io.addr() + (4 * n * n_expert) as u64);
-        experts::run(gpu, &mut pp.exp_meta, sum + (4 * n * LAT) as u64, latent, sum, n, &mut jobs, ACT_ROWS)
+        experts::run(gpu, &mut pp.exp_meta, sum + (4 * n * LAT) as u64, latent, sum, n, &mut jobs, ACT_ROWS, clear)
     }
 
-    /// Queue the routed experts of a decoded token that are in VRAM on layer `il`'s GPU, reading `latent` in `pp.io`.
-    /// Their weighted sum stays at the start of `exp_work` for `finish_moe`, so nothing is read back. `experts`: the
-    /// tensors of the up and down projection, and the weight.
+    /// Queue routed experts of a decoded token on layer `il`'s GPU, after copying those not in VRAM, reading `latent` in `pp.io`.
+    /// Their weighted sum stays at the start of `exp_work` for `finish_moe`, so nothing is read back.
     pub(super) fn launch_experts_decode(
         &mut self,
         dev: &dev::Dev,
         il: usize,
-        experts: &[((u32, u32), f32)],
+        experts: &[(DecodeExpert<'_>, f32)],
         n_expert: usize,
     ) -> Result<()> {
         if experts.is_empty() {
             return Ok(());
         }
-        if dev.tensor(experts[0].0.0).ty == crate::quant::GgmlType::EXL3 {
-            let jobs: Vec<_> = experts.iter().map(|&(ids, w)| exl3_job(dev, ids, vec![(0, w)])).collect();
-            return self.launch_exl3(dev, il, jobs, 1, n_expert);
-        }
         let card = self.layer_card[il];
-        let pp = self.parts[card].as_mut().unwrap();
         let be = &*dev.parts[card].be;
+        if experts.iter().any(|x| matches!(x.0, DecodeExpert::Copy(..))) { self.parts[card].as_mut().unwrap().stage(be)?; }
+        let stage = self.parts[card].as_ref().unwrap().exp_stage.clone();
+        let mut at = 0;
+        let mut place = |bytes: usize| -> Result<usize> {
+            anyhow::ensure!(at + bytes <= stage.len(), "experts exceed the staging buffer");
+            at += bytes;
+            Ok(at - bytes)
+        };
+        let exl3 = match &experts[0].0 { DecodeExpert::Slot(up, _) => dev.tensor(*up).ty, DecodeExpert::Copy(up, _) => up.ty } == crate::quant::GgmlType::EXL3;
+        if exl3 {
+            let mut jobs = Vec::with_capacity(experts.len());
+            for (x, w) in experts {
+                jobs.push(match x {
+                    DecodeExpert::Slot(up, down) => exl3_job(dev, (*up, *down), vec![(0, *w)]),
+                    DecodeExpert::Copy(up, down) => copy_exl3(be, &stage, place(exl3_bytes(up.data, down.data))?, up.data, down.data, vec![(0, *w)], false)?,
+                });
+            }
+            return self.launch_exl3(dev, il, jobs, 1, n_expert, true);
+        }
+        let mut ptrs = Vec::with_capacity(experts.len());
+        for (x, _) in experts {
+            ptrs.push(match x {
+                DecodeExpert::Slot(up, down) => [dev.tensor(*up).ptr, dev.tensor(*down).ptr],
+                DecodeExpert::Copy(up, down) => {
+                    let mut p = [0; 2];
+                    for (p, m) in p.iter_mut().zip([up, down]) {
+                        let off = place(m.data.len().next_multiple_of(256))?;
+                        be.htod(m.data, &stage, off)?;
+                        *p = stage.addr() + off as u64;
+                    }
+                    p
+                }
+            });
+        }
+        let types = match &experts[0].0 {
+            DecodeExpert::Slot(up, down) => [dev.tensor(*up).ty, dev.tensor(*down).ty],
+            DecodeExpert::Copy(up, down) => [up.ty, down.ty],
+        };
+        let pp = self.parts[card].as_mut().unwrap();
         let k = experts.len();
         let latent = pp.io.addr() + (4 * n_expert) as u64;
         // [sum | down outputs | hidden rows | their int8 copy with scales | int8 latent with scales]
@@ -2224,25 +2329,24 @@ impl GpuPipe {
         // One launch per projection for all experts: slots start at multiples of 256 bytes, so their distance from the
         // lowest one in those units serves as the expert number.
         const UNIT: u64 = 256;
-        let side = |f: fn(&(u32, u32)) -> u32| -> Result<(u64, Vec<i32>)> {
-            let at: Vec<u64> = experts.iter().map(|(ids, _)| dev.tensor(f(ids)).ptr).collect();
+        let side = |i: usize| -> Result<(u64, Vec<i32>)> {
+            let at: Vec<u64> = ptrs.iter().map(|p| p[i]).collect();
             let base = *at.iter().min().unwrap();
             anyhow::ensure!(at.iter().all(|a| (a - base) % UNIT == 0 && (a - base) / UNIT <= i32::MAX as u64), "expert slots not aligned");
             Ok((base, at.iter().map(|a| ((a - base) / UNIT) as i32).collect()))
         };
-        let (up_base, mut meta) = side(|x| x.0)?;
-        let (down_base, down_ids) = side(|x| x.1)?;
+        let (up_base, mut meta) = side(0)?;
+        let (down_base, down_ids) = side(1)?;
         meta.extend(down_ids);
         meta.extend(0..k as i32);
         meta.extend(experts.iter().map(|x| x.1.to_bits() as i32));
         be.put(&meta, &pp.exp_meta, 0)?;
         let m = |i: usize| pp.exp_meta.addr() + (4 * i * k) as u64;
-        let (up, dn) = (dev.tensor(experts[0].0.0), dev.tensor(experts[0].0.1));
         be.quant_xq(latent, LAT, LAT, 1, latent_q)?;
-        be.moe_gemv(up.ty, FF, LAT, up_base, UNIT as usize, m(0), k, latent, LAT, k, act, None, latent_q)?;
+        be.moe_gemv(types[0], FF, LAT, up_base, UNIT as usize, m(0), k, latent, LAT, k, act, None, latent_q)?;
         be.nemo_act(act, k * FF)?;
         be.quant_xq(act, FF, FF, k, act_q)?;
-        be.moe_gemv(dn.ty, LAT, FF, down_base, UNIT as usize, m(1), k, act, FF, 1, down, None, act_q)?;
+        be.moe_gemv(types[1], LAT, FF, down_base, UNIT as usize, m(1), k, act, FF, 1, down, None, act_q)?;
         be.memset(&Buf::new(sum, 4 * LAT, ()))?;
         be.moe_combine_seq(sum, down, m(3), m(2), k, 0, 0, LAT, 1)
     }

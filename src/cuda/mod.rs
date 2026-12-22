@@ -214,6 +214,8 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
+    /// Buffers of `read_later`.
+    late: Arc<std::sync::Mutex<Vec<PinnedHostSlice<u8>>>>,
     /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
@@ -1153,7 +1155,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), late: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1863,6 +1865,7 @@ impl Backend for Gpu {
             graphs_full: Default::default(),
             capturing: Default::default(),
             ring,
+            late: Default::default(),
             marks: Default::default(),
             done,
             wait_policy,
@@ -2043,6 +2046,28 @@ impl Backend for Gpu {
 
     /// Queued, not waited for: the prefill host cache moves many slots a pass and syncs once at its end. Pageable
     /// destinations still block inside the call, as CUDA documents.
+    fn read_later(&self, src: &Buf) -> anyhow::Result<Option<crate::backend::LateRead>> {
+        self.ctx.bind_to_thread()?;
+        let n = src.len();
+        let pool = Arc::clone(&self.late);
+        let spare = { let mut p = pool.lock().unwrap(); p.iter().position(|b| b.len() >= n).map(|i| p.swap_remove(i)) };
+        // Pinned: from pageable memory the driver copies at a fraction of the speed, and the caller waits.
+        let mut buf = match spare { Some(b) => b, None => unsafe { self.ctx.alloc_pinned::<u8>(n.next_multiple_of(1 << 20))? } };
+        let host = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr()?, n) };
+        unsafe { result::memcpy_dtoh_async(host, src.addr(), self.stream.cu_stream()) }?;
+        let done = self.stream.record_event(None)?;
+        Ok(Some(Box::new(move |off, dst: &mut [u8]| {
+            let ok = done.synchronize().is_ok() && buf.as_ptr().is_ok_and(|p| {
+                assert!(off + dst.len() <= n);
+                unsafe { std::ptr::copy_nonoverlapping(p.add(off), dst.as_mut_ptr(), dst.len()) };
+                true
+            });
+            let mut p = pool.lock().unwrap();
+            if p.len() < 32 { p.push(buf); }
+            ok
+        })))
+    }
+
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         anyhow::ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()),
             "dtoh: {} bytes at {off} from {}", dst.len(), src.len());

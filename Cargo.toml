@@ -44,17 +44,11 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 indexmap = "2"
 
+# Compiled on all cores: one codegen unit with thin LTO took 166 s, almost all of it on one core, and read prompts about
+# 4% faster.
 [profile.release]
 opt-level = 3
 debug = 1
-codegen-units = 1
-lto = "thin"
-
-# Release code without its single-threaded steps (one codegen unit, LTO): a rebuild takes a fraction of the time.
-# `cargo build --profile fast`, in target/fast.
-[profile.fast]
-inherits = "release"
-debug = 0
 codegen-units = 32
 lto = "off"
 incremental = true

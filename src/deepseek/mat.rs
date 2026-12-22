@@ -1191,6 +1191,14 @@ pub(crate) mod dev {
             anyhow::ensure!(t.room() == data.len(), "expert slot of {} bytes, matrix of {}", t.room(), data.len());
             self.parts[gpu_of(id)].be.htod(&data[from..], &Buf::new(t.ptr, data.len(), ()), from)
         }
+        /// Copy a slot back to RAM, after the work already queued (`Backend::read_later`).
+        pub(crate) fn read_slot(&self, id: u32) -> anyhow::Result<crate::backend::LateRead> {
+            let (t, be) = (self.tensor(id), &self.parts[gpu_of(id)].be);
+            let slot = Buf::new(t.ptr, t.room(), ());
+            if let Some(r) = be.read_later(&slot)? { return Ok(r); }
+            let bytes = be.get::<u8>(&slot, 0, slot.len())?;
+            Ok(Box::new(move |off, dst: &mut [u8]| { dst.copy_from_slice(&bytes[off..off + dst.len()]); true }))
+        }
         /// Free all slots of one `add_slots` call. Nothing queued later may use them.
         pub(crate) fn drop_slots(&mut self, d: usize, slots: &[[u32; 2]]) -> anyhow::Result<()> {
             let p = &mut self.parts[d];

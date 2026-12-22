@@ -765,12 +765,9 @@ rustingstrata bench --model "$NEMO_MODEL" --gpu --backend cuda --threads 16 --pi
     --overlap on --kv q8 --pp 128,1024 --tg 64 --reps 3
 ```
 
-`./run-nemochonk.sh` defaults to CUDA, 16 CPU threads and Q8 KV. Use
-`NEMO_BACKEND=vulkan ./run-nemochonk.sh` for Vulkan or pass `--gpu --backend vulkan` to
-`chat`, `generate`, `bench` or `serve`. Set `NEMO_THREADS` or `NEMO_KV` to change the
-launcher defaults. On Linux the launcher uses `--pin` to put the expert pool on
-distinct physical cores allowed by the process affinity mask. Set `NEMO_PIN=0`
-to leave scheduling to the OS. The KV cache grows with the prompt
+`./run-nemochonk.sh` builds the release version and serves the model in `NEMO_MODEL` on the GPU with a Turbo4 KV cache,
+a context of 200,000 tokens and `--pin`. Further arguments go to `serve`, and one given again replaces the launcher's:
+`./run-nemochonk.sh --kv q8 --backend vulkan --addr 0.0.0.0:8080`. The KV cache grows with the prompt
 and supports `f16`, `q8` and `turbo4`, including independent `--k` and `--v`. The
 sparse index keeps its keys in FP32. Chat uses low reasoning effort with thinking
 off and high with thinking on. The server also accepts `reasoning_effort=max`.
@@ -794,15 +791,15 @@ On AVX2 hosts with enough RAM, prefill groups tokens by expert to reuse the
 packed MXFP4 weights. AVX-512 VNNI fuses the up projection, soft-capped squared ReLU,
 unsigned activation quantization, and down projection in one pass over each weight matrix
 for up to 128 tokens per job. Set `STRATA_NEMO_GROUPED=0` to compare against individual expert
-products. Prompt chunks hold up to 1,024 tokens on CUDA, 512 on Vulkan and 64
-when using the disk-backed expert cache. For repeatable throughput measurements,
+products. Prompt chunks hold up to 2,048 tokens on CUDA, 512 on Vulkan and 64
+when using the disk-backed expert cache without CUDA. For repeatable throughput measurements,
 let the model warm up and keep other GPU workloads idle.
 
 By default, CPU experts run concurrently with the mixer and shared feed-forward
 network during prefill and decode. Use `--overlap off` to run the experts
 after both finish. GPU offload and threading within each branch stay enabled.
 The switch applies to CUDA, Vulkan and CPU-only runs. For example, launch with
-`NEMO_BACKEND=vulkan ./run-nemochonk.sh --overlap off`. The shared flag takes
+`./run-nemochonk.sh --backend vulkan --kv q8 --overlap off`. The shared flag takes
 precedence over the older `STRATA_NEMO_OVERLAP` setting.
 
 For the checkpoint tests, set `STRATA_NEMO_MODEL` to the first shard and run
@@ -813,10 +810,17 @@ and decode with `STRATA_DS_GPU=0`. To check the first recurrent layer on Vulkan,
 On CUDA the routed experts fill all VRAM that the other weights and the scratch leave free, whatever
 `STRATA_DS_GPU_FRACTION` says. The server counts which experts are used, across all layers, and every 8 decoded tokens
 swaps the least used ones in VRAM for more used ones. Before a prompt chunk or an image that needs the room it gives
-VRAM back, and takes it again afterwards. `STRATA_NEMO_VRAM_RESERVE_MIB` (448) is what stays free, and
+VRAM back, and takes it again afterwards. `STRATA_NEMO_VRAM_RESERVE_MIB` (576) is what stays free, and
 `STRATA_NEMO_GPU_EXPS=N` caps the experts at about N per layer. This holds for GGUF experts and for the EXL3 experts of
-`.basalt` packs, which have a width each and run on the GPU straight from the trellis. Only GGUF experts are also
-streamed to the GPU for a prompt.
+`.basalt` packs, which have a width each and run on the GPU straight from the trellis.
+
+An expert in VRAM does not take RAM as well: its pages are freed once it is on the GPU, and it is copied back before it
+leaves. `STRATA_NEMO_KEEP_RAM=1` keeps both copies, as `--mtp` does, whose verifier reads experts from RAM.
+
+Experts that are not in VRAM run on the CPU or are copied to the GPU for the moment. Which is faster depends on the PCIe
+link, the GPU and the CPU, so the server times both while it works and keeps the faster one: for prompts it tries CPU
+shares of 0.62, 0.3 and 0, for decoding all or nothing. `--cpu-frac 0` always copies them, so the GPU runs every expert,
+and `--cpu-frac 1` never does. Another value fixes the share for prompts only.
 
 Hy4, Kolibri, GigaChat 4, Raon and Gemma 4 fill their weight budget with experts first come, first served. In decode, an
 expert that keeps running on the CPU then takes the slots of one used less, at most one per layer and token.

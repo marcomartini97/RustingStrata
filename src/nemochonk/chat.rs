@@ -1083,7 +1083,7 @@ pub fn workers<'a>(
         .map(|s| s.parse::<usize>())
         .transpose()
         .context("invalid STRATA_NEMO_IMAGE_FOLLOWUP_BUDGET")?
-        .unwrap_or(0);
+        .unwrap_or(512);
 
     // Single-slot direct fast path (`--parallel 1`).
     if count == 1 {
