@@ -463,11 +463,10 @@ fn slot_for(len: usize) -> usize { (len + PAGE - 1).next_multiple_of(PAGE) }
 
 /// Read `dst` from `off`, stopping early only at the end of the file (`left` bytes after `off`).
 fn read_all(f: &File, dst: &mut [u8], off: u64, left: usize) -> bool {
-    use std::os::unix::fs::FileExt;
     let want = dst.len().min(left);
     let mut done = 0;
     while done < want {
-        match f.read_at(&mut dst[done..], off + done as u64) {
+        match crate::gguf::read_at(f, &mut dst[done..], off + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
