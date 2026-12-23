@@ -190,7 +190,7 @@ pub struct Engine {
     #[arg(long)]
     pub fixed_experts: bool,
     /// NemoChonk on CUDA: let the GPU pick each token's experts and queue whole layers, with the CPU running only the
-    /// experts missing from VRAM (default off)
+    /// experts missing from VRAM (default on). Use --gpu-picks off to let the CPU pick them
     #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     pub gpu_picks: Option<bool>,
     /// Run independent CPU and GPU work concurrently (default on). Use --overlap off to serialize it.
@@ -490,7 +490,7 @@ impl Engine {
             s.verbose |= self.verbose;
             s.profile = self.profile;
             s.profile_kernels = self.profile_kernels;
-            s.gpu_picks = self.gpu_picks.unwrap_or(false);
+            s.gpu_picks = self.gpu_picks.unwrap_or(true);
             s.dump = self.dump.clone();
             s.trace = self.trace;
             s.image_min_tokens = self.image_min_tokens;
