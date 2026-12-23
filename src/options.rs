@@ -35,6 +35,7 @@ pub struct Engine {
     #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "on", overrides_with = "arena")]
     pub arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
+    /// NemoChonk also locks its experts in RAM, so that the GPU copies them directly; those in VRAM then keep their RAM.
     #[arg(long)]
     pub pin: bool,
     /// Fix the CPU's share of the experts missing from VRAM, between 0 and 1. By default it finds the fastest one by itself.

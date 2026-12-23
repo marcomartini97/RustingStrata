@@ -131,6 +131,8 @@ pub struct Model<'a> {
     host: Option<std::sync::Arc<HostCache>>,
     /// Which experts are in VRAM and in RAM; shared by the slots.
     experts: Option<std::sync::Arc<Cache>>,
+    /// `--pin`: the GPU copies experts straight from the arena.
+    locked: Option<std::sync::Arc<mat::Locked>>,
     overlap: bool,
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     pipe: Option<std::sync::Arc<std::sync::Mutex<device::GpuPipe>>>,
@@ -496,6 +498,7 @@ impl<'a> Model<'a> {
             sides: (0., 0.),
             host,
             experts: None,
+            locked: None,
             overlap: crate::overlap::nemo_enabled(),
             cfg,
             kv: Kv::default(),
@@ -1795,6 +1798,7 @@ impl<'a> Model<'a> {
             layer_card: self.layer_card.clone(),
             host: self.host.clone(),
             experts: self.experts.clone(),
+            locked: self.locked.clone(),
             overlap: self.overlap,
             pool: self.pool.clone(),
             pipe: self.pipe.clone(),
@@ -1850,8 +1854,13 @@ impl<'a> Model<'a> {
         let exl3 = moes.iter().any(|(_, m)| m.up.ty == crate::quant::GgmlType::EXL3);
         let vram = moes.iter().all(|(_, m)| fits(m)) && self.pipe.as_ref().is_some_and(|p| !exl3 || p.lock().unwrap().runs_exl3());
         let stacks = moes.iter().map(|(il, m)| m.stack(*il, self.layer_card[*il])).collect();
-        // The drafter reads the target's experts on the CPU.
-        let plan = Plan { name: "NemoChonk", vram, host: true, free_ram: self.mtp.is_none(), state: 0, remember: true };
+        if vram && g.moe.pin && self.host.is_none() {
+            let t = std::time::Instant::now();
+            self.locked = mat::lock_host(g.anon_spans()).map(std::sync::Arc::new);
+            if self.locked.is_some() { crate::say!("NemoChonk: RAM locked for direct copies to the GPU in {:.1} s", t.elapsed().as_secs_f32()); }
+        }
+        // The drafter reads the target's experts on the CPU, and locked pages cannot be freed.
+        let plan = Plan { name: "NemoChonk", vram, host: true, free_ram: self.mtp.is_none() && self.locked.is_none(), state: 0, remember: true };
         self.experts = Cache::with_host(Some(g), plan, self.layers.len(), self.cfg.n_expert, stacks, self.gpu_guard.clone(), self.host.clone());
         let Some(cache) = &self.experts else { return };
         // The scratch of a full prompt chunk comes first.
@@ -3596,6 +3605,7 @@ mod tests {
             layer_card: vec![0, 1],
             host: None,
             experts: None,
+            locked: None,
             overlap: true,
             pool: None,
             pipe: None,

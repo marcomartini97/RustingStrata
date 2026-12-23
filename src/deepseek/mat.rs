@@ -2292,6 +2292,34 @@ pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()
 pub(crate) fn card(m: &Mat) -> usize { m.gpu.filter(|&i| i != dev::STAGED).map_or(0, dev::gpu_of) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
+/// Memory of a model that the first GPU copies from directly, for as long as this lives.
+pub(crate) struct Locked(Vec<(usize, usize)>);
+
+/// Page-lock whole spans (address, length) of anonymous memory. None when any of them cannot be.
+pub(crate) fn lock_host(spans: Vec<(usize, usize)>) -> Option<Locked> {
+    let dev = dev::get()?;
+    let mut held = Locked(vec![]);
+    for (start, len) in spans {
+        // SAFETY: the caller's model owns the span and outlives the lock.
+        let span = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        if !dev.lock().unwrap().parts[0].be.pin_host_rw(span).unwrap_or(false) { return None; }
+        held.0.push((start, len));
+    }
+    (!held.0.is_empty()).then_some(held)
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let Some(dev) = dev::get() else { return };
+        let dev = dev.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = dev.parts[0].be.sync();
+        for &(start, len) in &self.0 {
+            // SAFETY: as in `lock_host`.
+            dev.parts[0].be.unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) });
+        }
+    }
+}
+
 /// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged
 /// copies from it skip the pinned ring. False without a GPU or when the backend cannot.
 pub fn pin_host(data: &[u8]) -> bool {

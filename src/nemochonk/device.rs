@@ -1311,7 +1311,7 @@ impl GpuPipe {
         let total = n * (n_expert + LAT);
         let n_log = n * n_expert;
         let n_lat = n * LAT;
-        if n >= 32
+        if (n >= 32 || n == 1 && overlap_delta.is_some())
             && let Some(read) = be.begin_prefill_read(&pp.io, 0, total)?
         {
             // Pinned D2H of `pp.io` is now queued on a forked stream right after `compress`.

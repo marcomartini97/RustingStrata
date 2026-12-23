@@ -93,6 +93,8 @@ pub struct Gpu {
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
     prefill_input: std::sync::Mutex<Option<PrefillInput>>,
+    /// The same for one token, which is waited for without sleeping.
+    decode_input: std::sync::Mutex<Option<PrefillInput>>,
     moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
     /// allocated by the first such GEMM.
@@ -881,7 +883,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), late: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), late: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), decode_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1491,7 +1493,7 @@ impl Backend for Gpu {
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
-            prefill_input: Default::default(),
+            prefill_input: Default::default(), decode_input: Default::default(),
             moe_gate_q8: Default::default(),
             gd: Default::default(),
             sk: Default::default(),
@@ -1681,9 +1683,10 @@ impl Backend for Gpu {
     fn begin_prefill_read(&self, src: &Buf, offset: usize, count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
         let bytes = 4 * count;
         anyhow::ensure!(offset + bytes <= src.len(), "prefill activation read exceeds scratch");
-        let mut input = self.prefill_input.lock().unwrap();
+        let short = count <= 4096;
+        let mut input = if short { &self.decode_input } else { &self.prefill_input }.lock().unwrap();
         if input.as_ref().is_none_or(|input| input.data.len() < count) {
-            let flags = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+            let flags = if short { None } else { Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC) };
             // Allocation is optional. The ordinary activation read still works under host memory pressure.
             let Ok(data) = (unsafe { self.ctx.alloc_pinned_with_flags::<f32>(count, 0) }) else { return Ok(None); };
             *input = Some(PrefillInput { stream: self.stream.fork()?, data, done: self.ctx.new_event(flags)? });
