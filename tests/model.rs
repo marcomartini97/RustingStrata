@@ -5,7 +5,7 @@ use rusting_strata::{gguf::Gguf, model::{Model, State}, ops, tokenizer::Tokenize
 fn greedy_continuation_is_sane() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is").unwrap();
     let mut st = State::new(&m.cfg);
@@ -25,7 +25,7 @@ fn mtp_draft_acceptance() {
     use rusting_strata::model::Mtp;
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut ids = tok.encode("Write a short story about a dragon.").unwrap();
     let n_prompt = ids.len();
@@ -50,7 +50,7 @@ const QWEN4EXP: &str = "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0
 fn qwen4_greedy_paris() {
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     assert_eq!((m.cfg.n_layer, m.cfg.n_nextn, m.cfg.hc_n), (40, 1, 4));
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut st = State::new(&m.cfg);
@@ -67,7 +67,7 @@ fn qwen4_mtp_draft_acceptance() {
     use rusting_strata::model::Mtp;
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut ids = tok.encode("Write a short story about a dragon.").unwrap();
     let n_prompt = ids.len();
@@ -90,7 +90,7 @@ fn qwen4exp_ple_rows() {
     let p = std::path::Path::new(QWEN4EXP);
     if !p.exists() { return }
     let g = Gguf::open(p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let mut st = State::new(&m.cfg);
     let case = [(11, [-1, -1]), (22, [11, -1]), (33, [22, 11]), (44, [33, 22])];
     let rows: Vec<u64> = case.iter().flat_map(|&(t, [old, new])| { st.ple_prev = [new, old]; m.ple_rows(&mut st.ple_prev, t) }).collect();
@@ -105,7 +105,7 @@ fn qwen4exp_greedy_paris() {
     let p = std::path::Path::new(QWEN4EXP);
     if !p.exists() { return }
     let g = Gguf::open(p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut st = State::new(&m.cfg);
     let mut logits = vec![];
@@ -122,7 +122,7 @@ fn qwen4exp_mtp_draft_acceptance() {
     let (p, d) = (std::path::Path::new(QWEN4EXP), std::path::Path::new("/mnt/ollama/qwen4exp/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"));
     if !p.exists() || !d.exists() { return }
     let (g, ag) = (Gguf::open(p).unwrap(), Gguf::open(d).unwrap());
-    let m = Model::load_with_aux(&g, Some(&ag), &[]).unwrap();
+    let m = Model::exact_with(&g, Some(&ag), &[]).unwrap();
     assert_eq!(m.cfg.n_nextn, 1);
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut ids = tok.encode("Write a short story about a dragon.").unwrap();
@@ -149,7 +149,7 @@ fn qwen4exp_qsa_matches_llama() {
     let p = std::path::Path::new(QWEN4EXP);
     if !p.exists() { return }
     let g = Gguf::open(p).unwrap();
-    let mut m = Model::load(&g).unwrap();
+    let mut m = Model::exact(&g).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
@@ -180,7 +180,7 @@ fn qwen4exp_qsa_matches_llama() {
 fn batched_prefill_matches_steps() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    let m = Model::load(&g, None, &[]).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
     let ids = &tok.encode(&text).unwrap()[..39];
@@ -202,7 +202,7 @@ fn batched_prefill_matches_steps() {
 fn qwen4exp_batched_prefill_matches_steps() {
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    let mut m = Model::load(&g, None, &[]).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);

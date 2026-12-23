@@ -71,7 +71,7 @@ fn qwen35_2b_red_image_predicts_red() {
     let Some(p) = projector() else { return };
     let Some(model_path) = text_model() else { return };
     let g = Gguf::open(&model_path).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let img = image::RgbImage::from_pixel(128, 128, image::Rgb([200, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
@@ -115,7 +115,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
     let Some(model_path) = text_model() else { return };
     let _l = common::gpu_lock();
     let g = Gguf::open(&model_path).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let img = image::RgbImage::from_fn(256, 192, |x, y| image::Rgb([x as u8, y as u8, 90]));
     let pre = p.preprocess(&img).unwrap();
@@ -150,7 +150,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_the_system_prompt() {
     let Some(model_path) = text_model() else { return };
     let _l = common::gpu_lock();
     let g = Gguf::open(&model_path).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let id = |t| tok.token_id(t).unwrap();
     let enc = |img: &image::RgbImage| {
@@ -193,7 +193,7 @@ fn qwen35_2b_gpu_image_prefill_matches_cpu() {
     let Some(model_path) = text_model() else { return };
     let _l = common::gpu_lock();
     let g = Gguf::open(&model_path).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     // 8x6 tokens: x and y positions differ.
     let img = image::RgbImage::from_fn(256, 192, |x, y| image::Rgb([x as u8, y as u8, 90]));

@@ -60,7 +60,7 @@ fn memset_clears_past_4_gib() {
     }
 }
 
-/// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
+/// The device timer that finds the CPU's share of a prompt's experts reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
 fn device_timer_reads_back() {

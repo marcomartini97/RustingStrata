@@ -969,12 +969,13 @@ pub struct GpuModel<'a> {
     row_keys: HashMap<Vec<(usize, bool)>, u64>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
-    /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
-    cpu_frac: f64,
+    /// The CPU's share of the experts a prompt chunk misses in VRAM: none at first, a copy of all of them goes out ahead
+    /// of the chunk's kernels.
+    shares: crate::experts::tune::Shares,
+    /// Seconds the GPU and the CPU spent on them in this chunk.
+    sides: (f32, f32),
     /// Fixed CPU share of missed prefill experts (`--cpu-frac` or calibration); `None` adapts.
     fixed_cpu_frac: Option<f64>,
-    /// Eligible MoE layers since the last CPU timing sample.
-    cpu_unsampled: usize,
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
@@ -2042,7 +2043,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_dense, lora_tmp, lora_host, drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: false, rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, fixed_cpu_frac: m.w.g.moe.cpu_frac.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)), cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: false, rows: vec![], row_keys: HashMap::new(), row_tokens: 0, shares: crate::experts::tune::Shares::new(0.0), sides: (0.0, 0.0), fixed_cpu_frac: m.w.g.moe.cpu_frac.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)).or(crate::settings::get().fixed_experts.then_some(0.0)), kv_stage, hand: Vec::new() })
     }
 
     /// Override the fixed CPU share of missed prefill experts (e.g. from calibration), propagating across split GPUs.
@@ -5872,7 +5873,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let gg = Gguf::open(&path).unwrap();
-        let mut m = Model::load(&gg).unwrap();
+        let mut m = Model::exact(&gg).unwrap();
         m.cfg.hc_n = 4;
         m.cfg.hc_rank = 16;
         let c = &m.cfg;
@@ -6003,7 +6004,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         if let Ok(bk) = crate::backend::open(None, 0) {
             // Two slots and a context past KV_START: each slot's KV starts small and grows on demand, as under
             // `--parallel` (`load_slots` is what serve uses then).
@@ -6038,7 +6039,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         if let Ok(bk) = crate::backend::open(None, 0) {
             // One slot: no growth, so the KV holds exactly `ctx` rows.
             let ctx = 32;
@@ -6071,7 +6072,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false);
         let head = super::part_weight_bytes(&m, 0..0, true);
         let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true);
@@ -6101,7 +6102,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let file = Gguf::open(&path).unwrap();
-        let model = Model::load(&file).unwrap();
+        let model = Model::exact(&file).unwrap();
         let mut g = GpuModel::load_slots(&model, device, 4096, 128, 0, 2).unwrap();
         let ids: Vec<_> = (0..1070).map(|i| i % 7 + 1).collect();
         g.prefill(&ids).unwrap();
@@ -6129,7 +6130,7 @@ mod tests {
         let path = dir.join("tiny.gguf");
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         if let Ok(bk) = crate::backend::open(None, 0) {
             let mut gm = GpuModel::load_slots(&m, bk, 256, 16, 0, 2).unwrap();
             gm.short = 0;  // take the chunked prefill, not `step_all`
@@ -6255,7 +6256,7 @@ mod tests {
         let Some(p) = std::env::var_os("STRATA_MODEL") else { return eprintln!("{name}: STRATA_MODEL unset, skipping") };
         let Ok(g) = crate::gguf::Gguf::open(p.as_ref()) else { return eprintln!("{name}: {} is not a readable GGUF, skipping", std::path::Path::new(&p).display()) };
         let Some(gpu) = test_device(name) else { return };
-        let m = crate::model::Model::load(&g).unwrap();
+        let m = crate::model::Model::exact(&g).unwrap();
         crate::settings::update(|s| { s.fixed_experts = true; s.cpu_frac = Some(0.5); });
         let gm = GpuModel::load(&m, gpu, ctx, 256, 3000 << 20, 0);
         crate::settings::update(|s| s.fixed_experts = false);

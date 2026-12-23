@@ -127,7 +127,6 @@ pub struct MoeOptions {
     pub exl3_dense: bool,
     pub arena: bool,
     pub pin: bool,
-    pub prefill_cpu: bool,
     pub cpu_frac: Option<f64>,
     pub host_share: i32,
     /// Defer background page-cache preloading until the caller invokes `Gguf::start_deferred_preload`

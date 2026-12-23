@@ -500,10 +500,10 @@ pub(crate) mod tests {
         let want = |i: usize| Want { prompt: &prompts[i], owner: 1, sys: 2, keep: 5 + i };
         let run = |together: bool| {
             // `Seq` owns the model it runs on; the GPU part borrows a second, leaked copy.
-            let m: &'static model::Model<'static> = Box::leak(Box::new(model::Model::load(g).unwrap()));
+            let m: &'static model::Model<'static> = Box::leak(Box::new(model::Model::exact(g).unwrap()));
             let gm = GpuModel::load_slots(m, crate::backend::open(Some("cuda"), 0).unwrap(), 128, 64, 0, 5).unwrap();
             assert!(gm.batch_cap() >= 5);
-            let mut s = seqs(gm, model::Model::load(g).unwrap(), tok, 5);
+            let mut s = seqs(gm, model::Model::exact(g).unwrap(), tok, 5);
             for (i, x) in s.iter_mut().enumerate() { assert_eq!(x.open(&want(i)).unwrap().0, 0); x.mark(Mark::Start).unwrap(); }
             let mut all: Vec<Vec<f32>> = vec![];
             if together {

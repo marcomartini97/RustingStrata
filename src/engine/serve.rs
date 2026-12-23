@@ -401,12 +401,46 @@ impl<A: Arch> Host for Served<'_, A> {
     }
 }
 
+/// Reads a text and writes a few tokens before the first request. A model larger than free RAM otherwise reads its CPU
+/// experts off the drive one page fault at a time during that request, and the CPU's share of the experts missing from
+/// VRAM is still a guess: more rounds follow while it finds better ones, for a few seconds.
+fn warm_up<M: Model>(tok: &Tokenizer, m: &mut M) -> Result<()> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+    let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
+    let t = Instant::now();
+    let mut ids = tok.encode(&text.repeat(16))?;
+    ids.truncate(512.min(m.ctx() / 2));
+    let _ = m.prefill(&ids, Default::default());
+    m.reset();
+    // As many tokens as take about a second, for chunks of the size real prompts have.
+    let speed = ids.len() as f32 / t.elapsed().as_secs_f32();
+    let (mut n, long) = (ids.len(), (speed as usize).clamp(512, 4096).min(m.ctx().saturating_sub(65)));
+    if m.expert_stats().is_some_and(|s| s.cached && !s.all_fast) && long >= 512 {
+        let ids: Vec<u32> = ids.iter().copied().cycle().take(long).collect();
+        // Made-up text says nothing about what is used.
+        let _quiet = crate::experts::usage::Quiet::new();
+        loop {
+            let before = crate::experts::tune::tried();
+            let mut next = m.prefill(&ids, Default::default());
+            n += long;
+            for _ in 0..32 {
+                let Ok(l) = &next else { break };
+                next = m.step(crate::ops::argmax(l) as u32);
+            }
+            m.reset();
+            if next.is_err() || crate::experts::tune::tried() == before || t.elapsed() > LIMIT { break; }
+        }
+    }
+    crate::say!("warm-up: {n} tokens in {:.1} s", t.elapsed().as_secs_f32());
+    Ok(())
+}
+
 /// Loads the model for a server, with as many sequences as fit (`o.parallel` at most).
 pub fn host<'a, A: Arch>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mut o: Opts, stats: Arc<Mutex<Stats>>) -> Result<Arc<dyn Host + 'a>> {
     o.serving = true;
     let a = A::open(g, &o)?;
     let mut m = A::load(g, tok, &o)?;
-    crate::serve::warm_up(tok, |ids| { let _ = m.prefill(ids, Default::default()); m.reset(); })?;
+    warm_up(tok, &mut m)?;
     let (ctx, chunk, vision) = (m.ctx(), m.chunk().min(m.ctx()), A::takes_images(&m));
     let images = Images::new(o.mmproj.clone(), &m);
     images.check::<A>()?;

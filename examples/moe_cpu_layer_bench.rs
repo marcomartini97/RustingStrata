@@ -10,7 +10,7 @@ use std::time::Instant;
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let g = Gguf::open(std::path::Path::new(&a[1]))?;
-    let m = Model::load(&g)?;
+    let m = Model::exact(&g)?;
     let k: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
     let toks: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
     let gap = std::env::var("STRATA_BENCH_GAP_US").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_micros);

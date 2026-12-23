@@ -70,11 +70,11 @@ pub(super) fn index_scores(q: &[f32], ik: &[f32], d: usize, scores: &mut [f32]) 
 
 pub(super) fn mix(
     q: &[f32], k: &[f32], v: &[f32], nkv: usize, hd: usize,
-    cells: &[usize], sinks: &[f32], fast: bool,
+    cells: &[usize], sinks: &[f32],
 ) -> Vec<f32> {
     let group = q.len() / hd / nkv;
     let scale = 1.0 / (hd as f32).sqrt();
-    if fast && cells.len() >= 2 * CELLS {
+    if cells.len() >= 2 * CELLS {
         if group == 8 && hd == DIM && cells.len() >= 256 && rayon::current_num_threads() > 4 {
             return mix_qwen4(q, k, v, nkv, cells, sinks, scale);
         }
@@ -100,7 +100,7 @@ pub(super) fn mix(
         }
     }
     let mut out = vec![0.0; q.len()];
-    if fast && nkv >= 4 {
+    if nkv >= 4 {
         out.par_chunks_mut(group * hd).enumerate().for_each(|(g, out_g)| {
             let mut sc = vec![0.0; cells.len()];
             for (h, oh) in out_g.chunks_exact_mut(hd).enumerate() {
@@ -119,6 +119,13 @@ pub(super) fn mix(
         });
         return out;
     }
+    mix_plain(q, k, v, nkv, hd, cells, sinks, out)
+}
+
+/// One head after another.
+#[allow(clippy::too_many_arguments)]
+fn mix_plain(q: &[f32], k: &[f32], v: &[f32], nkv: usize, hd: usize, cells: &[usize], sinks: &[f32], mut out: Vec<f32>) -> Vec<f32> {
+    let (group, scale) = (q.len() / hd / nkv, 1.0 / (hd as f32).sqrt());
     let mut sc = vec![0.0; cells.len()];
     for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
         let g = i / group;
@@ -249,8 +256,8 @@ fn grouped_attention_keeps_reference_bits() {
             for n in [4, 15, 16, 17, 23, 24, 256, 263] {
                 let cells = (0..n).map(|i| (i / 4) * 9 + i % 4).collect::<Vec<_>>();
                 for sink in [&sinks[..], &[]] {
-                    let run = |fast| mix(&q, &k, &v, nkv, d, &cells, sink, fast);
-                    assert!(run(true).iter().map(|x| x.to_bits()).eq(run(false).iter().map(|x| x.to_bits())),
+                    let plain = mix_plain(&q, &k, &v, nkv, d, &cells, sink, vec![0.0; q.len()]);
+                    assert!(mix(&q, &k, &v, nkv, d, &cells, sink).iter().map(|x| x.to_bits()).eq(plain.iter().map(|x| x.to_bits())),
                         "d={d} nkv={nkv} group={group} n={n}");
                 }
             }

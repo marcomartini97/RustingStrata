@@ -6,7 +6,7 @@ use rusting_strata::{cpu_moe, gguf::Gguf, model::Model};
 fn fast_experts_match_reference() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_expert == 0 { return eprintln!("SKIP: dense model"); }
     let h: Vec<f32> = (0..m.cfg.n_embd).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
     for il in [0, 17, m.cfg.n_layer - 1] {
@@ -29,7 +29,7 @@ fn fast_experts_match_reference() {
 fn experts_multi_matches_experts() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_expert == 0 { return eprintln!("SKIP: dense model"); }
     let hs: Vec<Vec<f32>> = (0..3).map(|t| (0..m.cfg.n_embd).map(|i| ((i * 13 + t * 7) % 101) as f32 / 50.0 - 1.0).collect()).collect();
     for il in [0, m.cfg.n_layer - 1] {
@@ -50,7 +50,7 @@ fn experts_multi_matches_experts() {
 fn kernel_throughput() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_expert == 0 { return eprintln!("SKIP: dense model"); }
     let last = format!("blk.{}.ffn_down_exps.weight", m.cfg.n_layer - 1);
     for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight", &last] {

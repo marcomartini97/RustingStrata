@@ -105,7 +105,7 @@ fn mxfp4_experts_run_on_the_main_engine() {
 fn run(ty: GgmlType) -> Vec<f32> {
     let p = write_model(ty);
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     assert_eq!(m.w.get("blk.0.ffn_up_exps.weight").unwrap().ty, ty);
     let mut rel = vec![];
     let ids: Vec<u32> = (0..12).map(|i| (i * 37 % VOCAB) as u32).collect();

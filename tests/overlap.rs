@@ -11,9 +11,8 @@ fn serial_experts_match_overlapped_prefill_and_decode() -> anyhow::Result<()> {
     let path = std::env::temp_dir().join(format!("strata-overlap-{}.gguf", std::process::id()));
     testutil::make_qwen3moe(&path);
     let mut g = Gguf::open(&path)?;
-    g.moe.prefill_cpu = true;
     g.moe.cpu_frac = Some(0.5);
-    let m = Model::load(&g)?;
+    let m = Model::exact(&g)?;
     let kind = std::env::var("STRATA_TEST_GPU").ok();
     let run = |enabled| -> anyhow::Result<_> {
         overlap::configure(Some(enabled));

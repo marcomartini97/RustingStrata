@@ -27,9 +27,7 @@ impl Knobs {
     /// A short, stable label used in progress lines and in the JSON report.
     pub fn label(&self) -> String {
         self.0.iter().map(|(k, v)| {
-            let val = if k == "cpu_frac" && *v < 0.0 {
-                "auto".to_string()
-            } else if v.fract() == 0.0 {
+            let val = if v.fract() == 0.0 {
                 format!("{v:.0}")
             } else {
                 format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string()

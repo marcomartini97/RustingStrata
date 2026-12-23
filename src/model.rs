@@ -49,10 +49,11 @@ pub struct Model<'a> {
     pub loras: Vec<Lora>,
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
-    fast_matvec: bool,
+    /// Runs on the CPU, whose matrix products take integer dots with quantized activations.
+    int_dots: bool,
     #[cfg(target_feature = "avx2")]
     packed: cpu_moe::packed::Cache,
-    /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
+    /// On the CPU, LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
     /// LFM3 `rope_freqs`: per-pair divisors of the full-attention RoPE angles (1e30 leaves a pair unrotated, which
     /// is how the file encodes partial rotation). Empty for the other architectures.
@@ -152,10 +153,10 @@ const QSA_POOL: usize = 4;
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k (empty for an LFM3
     /// short convolution).
-    /// Fast CPU keeps each head in value tiles (see `delta`); resume a state with the model that filled it.
+    /// Each head is kept in value tiles (see `delta`); resume a state with the model that filled it.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim QSA keys (empty without an indexer).
-    /// Fast CPU stores the pooled key in the last row of each complete indexer block.
+    /// The pooled key is in the last row of each complete indexer block.
     Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
 }
 
@@ -199,7 +200,7 @@ impl Default for Mtp {
 impl<'a> Model<'a> {
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
-        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.int_dots && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -220,16 +221,14 @@ impl<'a> Model<'a> {
             #[cfg(target_feature = "avx2")]
             if let Some(p) = self.packed.get(t) { return p.mv(xq, t.scale, y); }
             cpu_moe::matvec_q8k(t, xq, y, dot);
-        } else if self.fast_matvec {
-            t.matmul(x, 1, y);
         } else {
-            t.matvec(x, y);
+            t.matmul(x, 1, y);
         }
     }
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || xs.len() <= 1 {
+        if xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
         let mut ys = self.mm_base(t, xs, xq);
@@ -402,7 +401,7 @@ impl<'a> Model<'a> {
         let q = OnceCell::new();
         let mut a = self.mm(gate, hin, &q);
         let u = self.mm(up, hin, &q);
-        if self.fast_matvec && a.len() > 1 {
+        if a.len() > 1 {
             a.par_iter_mut().zip(&u).for_each(|(at, ut)| {
                 for (x, &u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
             });
@@ -425,7 +424,7 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        if hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
         let c = &self.cfg;
         let q = OnceCell::new();
         let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
@@ -499,25 +498,26 @@ impl<'a> Model<'a> {
         last
     }
 
-    pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
-    pub fn load_with_lora(g: &'a Gguf, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
-        Self::load_with_aux(g, None, loras)
-    }
-    pub fn load_with_aux(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
-        Self::load_with_matvec(g, aux, loras, false)
+    /// A model that runs on the CPU, with an optional file of draft heads and LoRA adapters.
+    pub fn load(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
+        Self::load_inner(g, aux, loras, true, false)
     }
 
-    pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
-        Self::load_inner(g, aux, loras, fast_matvec, false)
-    }
-
-    /// Load for CUDA GPU inference: leaves `gpu_runtime_lora_target` dense weights quantized so the GPU applies their
+    /// The weights for a GPU forward: `gpu_runtime_lora_target` dense weights stay quantized so the GPU applies their
     /// LoRA deltas at run time instead of baking F32 copies (saving VRAM and memory bandwidth).
     pub fn load_for_gpu(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
         Self::load_inner(g, aux, loras, false, true)
     }
 
-    fn load_inner(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool, gpu_rt_lora: bool) -> anyhow::Result<Model<'a>> {
+    /// Computes without quantized activations and with baked adapters: what tests compare a forward with.
+    #[doc(hidden)]
+    pub fn exact(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::exact_with(g, None, &[]) }
+    #[doc(hidden)]
+    pub fn exact_with(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
+        Self::load_inner(g, aux, loras, false, false)
+    }
+
+    fn load_inner(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], int_dots: bool, gpu_rt_lora: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -549,7 +549,7 @@ impl<'a> Model<'a> {
         }
         // PTQ1_0 rows are copied to the 2-bit PTQ1_0R layout, whose AVX2 tiles decode Ternary Bonsai 27B at 1.7 tok/s
         // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM.
-        if fast_matvec && cfg!(target_feature = "avx2") {
+        if int_dots && cfg!(target_feature = "avx2") {
             let t0 = std::time::Instant::now();
             let n = w.repack_ptq1_0();
             if n > 0 { crate::say!("ptq1_0: repacked {} MB for the CPU kernels in {:.1} s", n >> 20, t0.elapsed().as_secs_f32()); }
@@ -557,7 +557,7 @@ impl<'a> Model<'a> {
         let mut draft_model = None;
         if is_standalone_draft {
             let ag = aux.unwrap();
-            let dm = Self::load_with_matvec(ag, None, &[], fast_matvec)?;
+            let dm = Self::load_inner(ag, None, &[], int_dots, false)?;
             anyhow::ensure!(
                 dm.cfg.n_vocab == cfg.n_vocab,
                 "standalone draft model vocab ({}) != target vocab ({})",
@@ -694,7 +694,7 @@ impl<'a> Model<'a> {
             cfg.n_nextn = 0;
         }
         let emb_t = w.get("token_embd.weight")?;
-        if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "nanbeige")
+        if int_dots && matches!(cfg.arch.as_str(), "qwen4exp" | "nanbeige")
             && w.get("output.weight").is_ok_and(|t| t.data.as_ptr() != emb_t.data.as_ptr())
         {
             // Only one embedding row per token. Avoid paging in the full 273 MiB
@@ -752,10 +752,10 @@ impl<'a> Model<'a> {
             .map(|i| (cfg.rope_base as f64).powf(-2.0 * i as f64 / cfg.n_rot as f64))
             .collect();
         #[cfg(target_feature = "avx2")]
-        let packed = if fast_matvec && matches!(cfg.arch.as_str(), "qwen4exp" | "lfm3" | "nanbeige") {
+        let packed = if int_dots && matches!(cfg.arch.as_str(), "qwen4exp" | "lfm3" | "nanbeige") {
             cpu_moe::packed::Cache::load(&w, cfg.n_layer)
         } else { Default::default() };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec,
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, int_dots,
             #[cfg(target_feature = "avx2")] packed, lora_rt: HashMap::new(), rope_freqs, rope_inv_freq, host: Default::default(), ngram: Default::default() };
         m.apply_lora_inner(loras, gpu_rt_lora && m.cfg.hadamard.is_none())?;
         Ok(m)
@@ -784,7 +784,7 @@ impl<'a> Model<'a> {
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
         // to the quantized product instead; the CUDA GPU path likewise keeps its dense output targets quantized.
-        if !self.fast_matvec {
+        if !self.int_dots {
             if skip_gpu_rt_bake {
                 let n_rt = self.loras.iter().flat_map(|l| l.entries.keys()).filter(|n| gpu_runtime_lora_target(n)).count();
                 if n_rt > 0 { crate::say!("lora: {n_rt} dense tensors will take their deltas at run time on the GPU"); }
@@ -1357,10 +1357,8 @@ impl<'a> Model<'a> {
                 blocks.truncate(shared / 256);
                 blocks.extend(cpu_moe::quantize_q8k(&tail));
                 cpu_moe::matvec_q8k(proj, &blocks, y, dot);
-            } else if self.fast_matvec {
-                proj.matmul(&tail, 1, y);
             } else {
-                proj.matvec(&tail, y);
+                proj.matmul(&tail, 1, y);
             }
         }
         out
@@ -1452,7 +1450,7 @@ impl<'a> Model<'a> {
                 let keys = kh * dk..(kh + 1) * dk;
                 let values = vh * dv..(vh + 1) * dv;
                 delta::update(sm, &q[keys.clone()], &k[keys], &v[values.clone()], ops::sigmoid(beta[t][vh]),
-                    g.exp(), scale, &mut o, self.fast_matvec);
+                    g.exp(), scale, &mut o);
                 ops::rms_norm(&o, &norm_w, c.eps, oh);
                 for (x, zz) in oh.iter_mut().zip(&z[t][values]) { *x *= gate(*zz); }
             }
@@ -1536,7 +1534,7 @@ impl<'a> Model<'a> {
                 let oh = &mut hout[t * dv..(t + 1) * dv];
                 let decay = decays[t][vh];
                 let bt = betas[t][vh];
-                delta::update(sm, qh, khv, vv, bt, decay, scale, &mut o_vec, self.fast_matvec);
+                delta::update(sm, qh, khv, vv, bt, decay, scale, &mut o_vec);
                 ops::rms_norm(&o_vec, &norm_w, c.eps, oh);
                 for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
             }
@@ -1620,7 +1618,7 @@ impl<'a> Model<'a> {
     // block by truncating the vector leaves all of its original keys intact.
     fn qsa_append(&self, il: usize, ik: &mut Vec<f32>, key: &[f32], pos: usize) {
         ik.extend_from_slice(key);
-        if self.fast_matvec && (pos + 1).is_multiple_of(QSA_POOL) {
+        if (pos + 1).is_multiple_of(QSA_POOL) {
             let d = self.cfg.idx_head_dim;
             let start = pos + 1 - QSA_POOL;
             let mut mean = vec![0.0; d];
@@ -1651,19 +1649,7 @@ impl<'a> Model<'a> {
             self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
         }
         let mut score = vec![0f32; nb];
-        if self.fast_matvec {
-            attention::index_scores(&q, ik, d, &mut score);
-        } else {
-            let kn = self.f(il, "indexer.k_norm.weight");
-            let (mut mean, mut k) = (vec![0f32; d], vec![0f32; d]);
-            for (b, s) in score.iter_mut().enumerate() {
-                let start = b * QSA_POOL;
-                Self::qsa_mean(&ik[start * d..(start + QSA_POOL) * d], &mut mean);
-                ops::rms_norm(&mean, &kn, c.eps, &mut k);
-                self.rope(&mut k, start, [start as i32; 4]);
-                *s = attention::index_score(&q, &k);
-            }
-        }
+        attention::index_scores(&q, ik, d, &mut score);
         let mut blocks = ops::top_indices(&score, top);
         blocks.sort_unstable();
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
@@ -1737,7 +1723,7 @@ impl<'a> Model<'a> {
         }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(v);
-        let mut out = attention::mix(&q, kc, vc, nkv, hd, cells, &sinks, self.fast_matvec);
+        let mut out = attention::mix(&q, kc, vc, nkv, hd, cells, &sinks);
         if c.q_gate {
             for (i, oh) in out.chunks_exact_mut(hd).enumerate() {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
@@ -1756,7 +1742,7 @@ impl<'a> Model<'a> {
         let activation = OnceCell::new();
         let mut a = self.mv_cached(gate, h, &activation);
         let u = self.mv_cached(up, h, &activation);
-        if self.fast_matvec && a.len() >= 4096 {
+        if a.len() >= 4096 {
             a.par_chunks_mut(1024).zip(u.par_chunks(1024)).for_each(|(ac, uc)| {
                 for (x, &uv) in ac.iter_mut().zip(uc) { *x = ops::silu(*x) * uv; }
             });
@@ -1908,7 +1894,7 @@ mod tests {
     fn qwen4_pooled_keys_match_raw_indexer_after_rewind() {
         let Some(path) = std::env::var_os("STRATA_QWEN4") else { return };
         let g = Gguf::open(path.as_ref()).unwrap();
-        let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let mut m = Model::load(&g, None, &[]).unwrap();
         m.cfg.idx_top_k = 8;
         let il = (0..m.cfg.n_layer).find(|&il| m.w.layer(il, "indexer.k_proj.weight").is_ok()).unwrap();
         let d = m.cfg.idx_head_dim;
@@ -1929,9 +1915,16 @@ mod tests {
                 let q = random(m.cfg.idx_n_head * d);
                 let rope = [pos as i32; 4];
                 let fast = m.qsa_select(il, &q, &cache, pos, rope);
-                m.fast_matvec = false;
-                let reference = m.qsa_select(il, &q, &raw, pos, rope);
-                m.fast_matvec = true;
+                // From the raw keys: pool, normalize and rotate each block again.
+                let mut pooled = raw.clone();
+                for b in 0..(pos + 1) / QSA_POOL {
+                    let (start, mut mean, mut k) = (b * QSA_POOL, vec![0.0; d], vec![0.0; d]);
+                    Model::qsa_mean(&raw[start * d..(start + QSA_POOL) * d], &mut mean);
+                    ops::rms_norm(&mean, &m.f(il, "indexer.k_norm.weight"), m.cfg.eps, &mut k);
+                    m.rope(&mut k, start, [start as i32; 4]);
+                    pooled[(start + QSA_POOL - 1) * d..(start + QSA_POOL) * d].copy_from_slice(&k);
+                }
+                let reference = m.qsa_select(il, &q, &pooled, pos, rope);
                 assert_eq!(fast, reference, "rewind to {from}, position {pos}");
             }
         }
@@ -1956,7 +1949,7 @@ mod tests {
     }
 
     fn with_ple(g: &Gguf) -> Model<'_> {
-        let mut m = Model::load(g).unwrap();
+        let mut m = Model::exact(g).unwrap();
         m.cfg.n_embd_ple = 32;
         m.ple = Some(Ple { mult: vec![7919, 104_729, 1_299_709], off: vec![0, 100_000], vocab: vec![99_991, 99_989], eos: 3, heads_per_ngram: 1, direct: None });
         m
@@ -2075,12 +2068,12 @@ mod tests {
         let g = Gguf::open(Path::new(&m)).unwrap();
         // The first block that has it: the default model's blk.0 is DeltaNet, which has ssm_out instead.
         let name = &(0..g.tensors.len()).map(|i| format!("blk.{i}.attn_output.weight")).find(|n| g.tensors.contains_key(n)).unwrap();
-        let (base, out_dim, in_dim) = { let m0 = Model::load(&g).unwrap(); let t = m0.w.get(name).unwrap(); (t.to_f32(), t.rows, t.cols) };
+        let (base, out_dim, in_dim) = { let m0 = Model::exact(&g).unwrap(); let t = m0.w.get(name).unwrap(); (t.to_f32(), t.rows, t.cols) };
         let rank = 3;
         let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 1e-3).collect();
         let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 1e-2).collect();
         let p = adapter_file("dense", name, in_dim as u64, rank as u64, out_dim as u64, &a, &b);
-        let lm = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 0.5)]);
+        let lm = Model::exact_with(&g, None, &[(p.to_str().unwrap().to_string(), 0.5)]);
         std::fs::remove_file(&p).ok();
         let lm = lm.unwrap();
         let got = lm.w.get(name).unwrap().to_f32();
@@ -2142,14 +2135,14 @@ mod tests {
         let mp = std::env::temp_dir().join(format!("strata-embd-lora-model-{}.gguf", std::process::id()));
         make_qwen3(&mp, 0);
         let g = Gguf::open(&mp).unwrap();
-        let base = Model::load(&g).unwrap();
+        let base = Model::exact(&g).unwrap();
         let (n_vocab, n_embd, rank) = (base.cfg.n_vocab, base.cfg.n_embd, 2usize);
         let a: Vec<f32> = (0..n_vocab * rank).map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1).collect();
         let b: Vec<f32> = (0..n_embd * rank).map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1).collect();
         let p = embd_adapter_file("embd", "adapter.lora_alpha", 4.0, rank as u64, n_vocab as u64, n_embd as u64, &a, &b);
         let spec = [(p.to_str().unwrap().to_string(), 0.5f32)];
-        let m_baked = Model::load_with_matvec(&g, None, &spec, false).unwrap();
-        let m_fast = Model::load_with_matvec(&g, None, &spec, true).unwrap();
+        let m_baked = Model::exact_with(&g, None, &spec).unwrap();
+        let m_fast = Model::load(&g, None, &spec).unwrap();
         std::fs::remove_file(&p).ok();
 
         assert_eq!(m_baked.loras[0].alpha, 4.0);
@@ -2177,7 +2170,7 @@ mod tests {
         make_qwen3(&mp, 0);
         let g = Gguf::open(&mp).unwrap();
         let p = embd_adapter_file("embd-bad", "adapter.lora.alpha", 1.0, 1, 3, 5, &[0.0; 3], &[0.0; 5]);
-        let r = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 1.0)]);
+        let r = Model::exact_with(&g, None, &[(p.to_str().unwrap().to_string(), 1.0)]);
         std::fs::remove_file(&p).ok();
         let e = format!("{:#}", r.err().expect("mismatched token_embd LoRA must be refused"));
         assert!(e.contains("token_embd.weight") && e.contains("adapter is 3x5"), "{e}");
@@ -2192,7 +2185,7 @@ mod tests {
         let g = Gguf::open(Path::new(&m)).unwrap();
         if !g.tensors.contains_key("blk.0.ffn_down_exps.weight") { return; }
         let p = tiny_adapter("dims");
-        let r = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 1.0)]);
+        let r = Model::exact_with(&g, None, &[(p.to_str().unwrap().to_string(), 1.0)]);
         std::fs::remove_file(&p).ok();
         let e = format!("{:#}", r.err().expect("a 3x4 adapter on the expert down matrix must be refused"));
         assert!(e.contains("blk.0.ffn_down_exps.weight") && e.contains("adapter is 3x4"), "{e}");
@@ -2288,7 +2281,7 @@ mod tests {
         std::fs::write(&pa, &aux).unwrap();
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&pa).unwrap();
-        let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        let m = Model::exact_with(&gt, Some(&ga), &[]).unwrap();
         std::fs::remove_file(&pt).ok();
         std::fs::remove_file(&pa).ok();
         let ec = m.cfg.eagle3.as_ref().expect("eagle3 config loaded");
@@ -2401,7 +2394,7 @@ mod tests {
 
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
-        let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        let m = Model::exact_with(&gt, Some(&ga), &[]).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         let ec = m.cfg.eagle3.as_ref().expect("eagle3 config loaded from converted safetensors");
         assert_eq!(m.cfg.n_nextn, 1);
@@ -2509,7 +2502,7 @@ mod tests {
         crate::gguf::convert_safetensors_dflash_to_gguf(&st_path, &cfg_path, &aux_gguf, 1).unwrap();
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
-        let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        let m = Model::exact_with(&gt, Some(&ga), &[]).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         let df = m.cfg.dflash.as_ref().expect("dflash config loaded");
         assert_eq!(m.cfg.n_nextn, 0);
@@ -2646,7 +2639,7 @@ mod tests {
 
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
-        let mut m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        let mut m = Model::exact_with(&gt, Some(&ga), &[]).unwrap();
 
         assert!(m.cfg.eagle3.is_none());
         assert_eq!(m.cfg.n_nextn, 0);
@@ -2682,7 +2675,7 @@ mod tests {
             ("output.weight", &[32, 64]),
         ])).unwrap();
         let gt_mtp = Gguf::open(&pt_mtp).unwrap();
-        let m_mtp = Model::load_with_aux(&gt_mtp, Some(&ga), &[]).unwrap();
+        let m_mtp = Model::exact_with(&gt_mtp, Some(&ga), &[]).unwrap();
 
         assert_eq!(m_mtp.cfg.n_nextn, 0);
         assert!(m_mtp.cfg.dflash.is_some(), "llamacpp dflash2 must replace target MTP head");
@@ -2696,7 +2689,7 @@ mod tests {
             ("dspark_fuse.weight", &[32, 32]),
         ])).unwrap();
         let ga_nofc = Gguf::open(&aux_nofc).unwrap();
-        let m_nofc = Model::load_with_aux(&gt_mtp, Some(&ga_nofc), &[]).unwrap();
+        let m_nofc = Model::exact_with(&gt_mtp, Some(&ga_nofc), &[]).unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(m_nofc.cfg.n_nextn, 1, "aux without fc.weight must keep target MTP head");
@@ -2792,7 +2785,7 @@ mod tests {
         std::fs::write(&p, &gg).unwrap();
 
         let g = Gguf::open(&p).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         assert_eq!(m.cfg.phys_layer, vec![0, 1, 0, 1]);
         assert_eq!(m.cfg.mhc_streams, 2);
 
@@ -2835,11 +2828,11 @@ mod tests {
         let (a, b): (Vec<f32>, Vec<f32>) = ((0..128).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect(), (0..128).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.03).collect());
         let adapter = adapter_file("runtime_lora", "blk.0.ffn_down.weight", 64, 2, 64, &a, &b);
         let spec = [(adapter.display().to_string(), 1.0)];
-        let (rt, plain) = (Model::load_with_matvec(&g, None, &spec, true).unwrap(), Model::load_with_matvec(&g, None, &[], true).unwrap());
+        let (rt, plain) = (Model::load(&g, None, &spec).unwrap(), Model::load(&g, None, &[]).unwrap());
         assert!(rt.w.lora_baked.is_empty() && rt.lora_rt.len() == 1, "the fast path must not bake");
-        let mut baked = Model::load_with_matvec(&g, None, &spec, false).unwrap();
+        let mut baked = Model::exact_with(&g, None, &spec).unwrap();
         assert!(baked.lora_rt.is_empty() && !baked.w.lora_baked.is_empty());
-        baked.fast_matvec = true;
+        baked.int_dots = true;
         let x: Vec<f32> = (0..64).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
         let (t, tp, tb) = (rt.t(0, "ffn_down.weight"), plain.t(0, "ffn_down.weight"), baked.t(0, "ffn_down.weight"));
         let want: Vec<f32> = baked.mv(&tb, &x).iter().zip(plain.mv(&tp, &x)).map(|(b, p)| b - p).collect();
@@ -2863,10 +2856,10 @@ mod tests {
         for (name, ty, dims) in [(weight, 40, vec![64, 1, 256]), (scale, 0, vec![256])] {
             g.tensors.insert(name.into(), TensorInfo { name: name.into(), dims, ty, offset: 0, file: 0, expert_stride: 0, nvfp4_scale_off: None });
         }
-        let err = Model::load(&g).err().unwrap().to_string();
+        let err = Model::exact(&g).err().unwrap().to_string();
         assert!(err.contains("NVFP4") && err.contains(scale), "{err}");
         g.tensors.get_mut(scale).unwrap().dims = vec![1];
-        Model::load(&g).unwrap();
+        Model::exact(&g).unwrap();
         drop(g);
         std::fs::remove_file(path).unwrap();
     }
@@ -2878,10 +2871,10 @@ mod tests {
         make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let adapter = tiny_adapter("cpu_projection");
-        let model = Model::load_with_matvec(&g, Some(&g), &[(adapter.display().to_string(), 1.0)], true).unwrap();
-        assert!(model.fast_matvec && model.draft_model.as_ref().unwrap().fast_matvec);
+        let model = Model::load(&g, Some(&g), &[(adapter.display().to_string(), 1.0)]).unwrap();
+        assert!(model.int_dots && model.draft_model.as_ref().unwrap().int_dots);
         assert_eq!(model.loras.len(), 1);
-        assert!(!Model::load(&g).unwrap().fast_matvec);
+        assert!(!Model::exact(&g).unwrap().int_dots);
         for (ty, cols) in [(F32, 256), (F16, 30), (Q8_0, 96), (Q8_0, 256), (Q8_0, 512), (Q8_0, 768)] {
             let rows = 8;
             let mut data = vec![0; rows * ty.row_bytes(cols as u64)];
@@ -2943,7 +2936,7 @@ mod tests {
 
         let gt = Gguf::open(&pt).unwrap();
         let gd = Gguf::open(&pd).unwrap();
-        let m = Model::load_with_aux(&gt, Some(&gd), &[]).unwrap();
+        let m = Model::exact_with(&gt, Some(&gd), &[]).unwrap();
         assert!(m.draft_model.is_some());
 
         if let Ok(bk1) = crate::backend::open(None, 0)
@@ -2980,7 +2973,7 @@ mod tests {
             let rejection_draft = dir.join("draft-rejection.gguf");
             make_qwen3(&rejection_draft, 42);
             let gd2 = Gguf::open(&rejection_draft).unwrap();
-            let m2 = Model::load_with_aux(&gt, Some(&gd2), &[]).unwrap();
+            let m2 = Model::exact_with(&gt, Some(&gd2), &[]).unwrap();
             if let Ok(bk3) = crate::backend::open(None, 0) {
                 let mut gm_diff = crate::gpu_model::GpuModel::load(&m2, bk3, 64, 0, 0, 3).unwrap();
                 let l_diff = gm_diff.prefill(&[1, 2]).unwrap();

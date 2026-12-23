@@ -201,7 +201,7 @@ mod tests {
     fn qwen4_resumed_logits_match_fresh_prefill() {
         let Some(path) = std::env::var_os("STRATA_QWEN4") else { return };
         let g = crate::gguf::Gguf::open(path.as_ref()).unwrap();
-        let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let mut m = Model::load(&g, None, &[]).unwrap();
         // Exercise QSA in a short conversation, including rewind into a partial pool.
         m.cfg.idx_top_k = 4;
         let mut cache = Cache::new(256 << 20);

@@ -241,7 +241,7 @@ impl<'a> DsModel<'a> {
             engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: crate::settings::get().trace, cfg,
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
-            chunk: None, turbo4, experts: None, host: None, cpu_share: [0.5, 0.5].map(crate::experts::tune::Share::new), gkv, card, snaps: vec![],
+            chunk: None, turbo4, experts: None, host: None, cpu_share: [1.0, 1.0].map(crate::experts::tune::Share::pinned), gkv, card, snaps: vec![],
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -257,9 +257,11 @@ impl<'a> DsModel<'a> {
         m.experts = crate::experts::Cache::new(g, plan, n, m.cfg.n_expert, stacks, m.expert_guard.clone());
         m.host = m.experts.as_ref().and_then(|c| c.host.clone());
         if let Some(c) = &m.experts { c.open(); }
+        // The share stays 1 where the fused kernels take every miss.
+        let (mut start, mut fused) = (0.5, false);
         let active = groups.iter().map(|g| g.1 / m.cfg.n_expert * m.cfg.n_used).sum::<usize>();
         if budget < active && super::mat::dev_info().is_some() {
-            m.cpu_share = [0.8, 0.8].map(crate::experts::tune::Share::new);
+            start = 0.8;
             crate::say!("DeepSeek routed experts: {} MiB of VRAM for {} MiB per step", budget >> 20, active >> 20);
             // With a fast host and one undersized card, streaming a cold
             // expert over PCIe competes with the CPU for the same pages.
@@ -270,10 +272,11 @@ impl<'a> DsModel<'a> {
                 && m.layers.iter().all(|l| l.banks.is_some())
                 && std::arch::is_x86_feature_detected!("avx512vnni")
                 && rayon::current_num_threads() >= 16 && super::mat::device_ids().len() == 1 {
-                m.cpu_share = [1.0, 1.0].map(crate::experts::tune::Share::pinned);
+                fused = true;
                 crate::say!("DeepSeek routed experts: using the fused CPU kernels for VRAM misses (--cpu-frac to override)");
             }
         }
+        if !fused { m.cpu_share = [("decoding", 8 * n), ("prompts", n)].map(|(what, trial)| crate::experts::tune::Share::new(what, start, trial)); }
         if turbo4 {
             crate::say!("DeepSeek KV: turbo4, {} bytes per shared key/value row", m.kv_row_bytes());
         }

@@ -128,7 +128,9 @@ pub struct Model<'a> {
     pipe: Option<std::sync::Arc<std::sync::Mutex<device::GpuPipe>>>,
     gpu_guard: std::sync::Arc<std::sync::Mutex<()>>,
     expert_out: Vec<f32>,
-    tune: std::sync::Arc<std::sync::Mutex<tune::Tuning>>,
+    shares: tune::Shares,
+    /// Seconds the GPU and the CPU spent on the experts of the last prompt chunk.
+    sides: (f32, f32),
     cpu_frac: Option<f64>,
 }
 
@@ -486,7 +488,8 @@ impl<'a> Model<'a> {
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: Vec::new(),
             cpu_frac,
-            tune: Default::default(),
+            shares: tune::Shares::new(0.62),
+            sides: (0., 0.),
             host,
             experts: None,
             overlap: crate::overlap::nemo_enabled(),
@@ -1054,20 +1057,13 @@ fn activate(x: &mut [f32]) {
 
 /// Choose which non-resident active experts stream to GPU 0 during a prompt chunk.
 ///
-/// With a fixed `cpu_frac` (`--cpu-frac` or calibration): the heaviest non-resident experts until their routed pairs
-/// best match `(1.0 - cpu_frac) * total_non_resident_pairs`. Without: up to 16 of the heaviest with at least 36 tokens.
+/// The heaviest non-resident experts until their routed pairs best match `(1.0 - cpu_share) * total_non_resident_pairs`.
 fn select_gpu_stream_experts(
     count: &[usize],
     resident: &[bool],
-    cpu_frac: Option<f64>,
+    cpu_share: f64,
 ) -> Vec<usize> {
-    let Some(frac) = cpu_frac.filter(|v| v.is_finite()) else {
-        // The 16 heaviest experts with rows enough to pay for the copy.
-        let mut cands: Vec<(usize, usize)> = count.iter().copied().enumerate().filter(|&(e, c)| c >= 36 && !resident[e]).collect();
-        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        cands.truncate(16);
-        return cands.into_iter().map(|(e, _)| e).collect();
-    };
+    let frac = cpu_share;
     let gpu_frac = (1.0 - frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     if gpu_frac <= 0.0 {
         return Vec::new();
@@ -1100,53 +1096,6 @@ fn select_gpu_stream_experts(
         acc += c;
     }
     picked
-}
-
-/// Choose a small set of non-resident routed experts to stream to GPU during batched decode
-/// (`B >= 2`) so the remaining CPU experts fit into fewer full `n_threads`-wide waves and the
-/// heaviest shared experts (`count >= 2`) run on GPU in parallel with CPU `Moe::grouped`.
-fn select_batch_gpu_stream_experts(
-    count: &[usize],
-    resident: &[bool],
-    n_threads: usize,
-    cpu_frac: Option<f64>,
-) -> Vec<usize> {
-    if n_threads == 0 {
-        return Vec::new();
-    }
-    if cpu_frac.is_some_and(|f| f >= 1.0) {
-        return Vec::new();
-    }
-    let mut cands: Vec<(usize, usize)> = count
-        .iter()
-        .enumerate()
-        .filter(|&(e, &c)| c > 0 && !resident[e])
-        .map(|(e, &c)| (e, c))
-        .collect();
-    let cpu_u = cands.len();
-    if cpu_u <= n_threads {
-        return Vec::new();
-    }
-    let waves = cpu_u / n_threads;
-    let rem = cpu_u % n_threads;
-    if rem == 0 {
-        return Vec::new();
-    }
-    // Only trim a small straggler tail so PCIe H2D stays hidden behind `waves` full CPU waves.
-    let max_trim = if let Some(frac) = cpu_frac.filter(|v| v.is_finite()) {
-        let gpu_frac = (1.0 - frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        ((cpu_u as f64 * gpu_frac).round() as usize).min(cpu_u)
-    } else {
-        (waves * 3).min(6)
-    };
-    if rem > max_trim {
-        return Vec::new();
-    }
-    // Offload highest-count shared experts first to save multiple dot products per weight copy
-    // and remove the heaviest multi-token stragglers from CPU waves.
-    cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    cands.truncate(rem);
-    cands.into_iter().map(|(e, _)| e).collect()
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
@@ -1930,7 +1879,8 @@ impl<'a> Model<'a> {
             mtp: None,
             ngrams: None,
             cpu_frac: self.cpu_frac,
-            tune: self.tune.clone(),
+            shares: self.shares.clone(),
+            sides: (0., 0.),
         }
     }
 
@@ -2093,7 +2043,7 @@ impl<'a> Model<'a> {
             slots[0].make_expert_room(1)?;
             let t = std::time::Instant::now();
             let Some(got) = Self::forward_batch_gpu_pipe(slots, ids)? else { return Ok(None) };
-            if slots[0].host.is_none() && slots[0].cpu_frac.is_none_or(|f| f > 0. && f < 1.) { slots[0].tune.lock().unwrap().decoded(n, t.elapsed().as_secs_f32() * 1e3); }
+            if slots[0].host.is_none() && slots[0].cpu_frac.is_none() { slots[0].shares.batch.took(tune::Cost { secs: t.elapsed().as_secs_f32(), units: n as f32, ..Default::default() }); }
             slots[0].place_experts(1)?;
             for (s, &id) in slots.iter_mut().zip(ids) {
                 s.toks.push(id);
@@ -2190,12 +2140,8 @@ impl<'a> Model<'a> {
         let mut p_res_exps = 0usize;
         let mut p_stream_exps = 0usize;
         let mut p_cpu_exps = 0usize;
-        // Opt-in: live RTX 2080 SUPER measurements showed PCIe-streamed straggler experts
-        // slower than leaving them on CPU (B=2 0.88x, B=4 1.10x vs 1.12x / 1.40x).
         let cpu_frac = slots[0].cpu_frac;
-        let tune = std::sync::Arc::clone(&slots[0].tune);
-        let stream_all = tune.lock().unwrap().streams(cpu_frac, true);
-        let n_threads = rayon::current_num_threads();
+        let share = slots[0].shares.batch.or(cpu_frac.map(|f| f as f32)).0 as f64;
         let mut logits = Vec::new();
         let mut latent = Vec::new();
         let mut cpu_y = Vec::new();
@@ -2275,7 +2221,7 @@ impl<'a> Model<'a> {
 
                 let m_ref = slots[0].layers[il].ffn.as_ref().unwrap().moe.as_ref().unwrap();
                 let exp_loaded = m_ref.gpu_exps.lock().unwrap().loaded;
-                let stream_enabled = stream_all && host.is_none()
+                let stream_enabled = share < 1. && host.is_none()
                     && (m_ref.up.ty != crate::quant::GgmlType::EXL3 || pipe.runs_exl3());
                 let use_gpu_hybrid = (exp_loaded > 0 || stream_enabled)
                     && gpu_expert_ty(m_ref.up.ty)
@@ -2319,16 +2265,7 @@ impl<'a> Model<'a> {
                         }
                     }
                     if stream_enabled {
-                        let streamed = if stream_all {
-                            (0..cfg.n_expert).filter(|&e| count_slice[e] > 0 && !resident[e]).collect()
-                        } else {
-                            select_batch_gpu_stream_experts(
-                            count_slice,
-                            &resident[..cfg.n_expert],
-                            n_threads,
-                            cpu_frac,
-                        )
-                        };
+                        let streamed = select_gpu_stream_experts(count_slice, &resident[..cfg.n_expert], share);
                         m_ref.need_ram(streamed.iter().copied(), &cfg);
                         p_stream_exps += streamed.len();
                         for e in streamed {
@@ -2565,13 +2502,13 @@ impl<'a> Model<'a> {
             CHUNK
         })
     }
-    /// A chunk of `n` tokens started at `t`: learn from its time where the experts missing from VRAM run best.
-    fn tune_split(&self, n: usize, first: bool, t: std::time::Instant) {
+    /// A chunk of `n` tokens started at `t`: learn from its time where the experts missing from VRAM run best. `sides`:
+    /// the seconds the GPU and the CPU spent on experts.
+    fn learn_share(&self, n: usize, first: bool, t: std::time::Instant, sides: (f32, f32)) {
         // Nothing to choose with a host cache or an override.
-        if self.host.is_some() || self.mtp.is_some() || self.cpu_frac.is_some_and(|f| f <= 0. || f >= 1.) { return; }
-        let ms = t.elapsed().as_secs_f32() * 1e3;
-        let mut tune = self.tune.lock().unwrap();
-        if n == 1 { tune.decoded(1, ms); } else if self.cpu_frac.is_none() && 2 * n >= self.chunk_size() { tune.read(first, n, ms); }
+        if self.host.is_some() || self.mtp.is_some() || self.cpu_frac.is_some() { return; }
+        let cost = tune::Cost { secs: t.elapsed().as_secs_f32(), units: n as f32, gpu: sides.0, cpu: sides.1 };
+        if n == 1 { self.shares.decode.took(cost); } else if 2 * n >= self.chunk_size() { self.shares.prompt(first).took(cost); }
     }
 
     fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Result<Vec<f32>> {
@@ -2600,7 +2537,8 @@ impl<'a> Model<'a> {
             t_chunks += 1;
             let t = std::time::Instant::now();
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, first, self.mtp.is_some())? {
-                self.tune_split(n, first, t);
+                let sides = std::mem::take(&mut self.sides);
+                self.learn_share(n, first, t, sides);
                 self.place_experts(n)?;
                 if report_prefill {
                     crate::term::prefilled(n);
@@ -2760,8 +2698,8 @@ impl<'a> Model<'a> {
                 return Ok(None);
             }
         }
-        let share = self.tune.lock().unwrap().share(self.cpu_frac, first);
-        let stream_decode = n == 1 && self.host.is_none() && self.tune.lock().unwrap().streams(self.cpu_frac, false);
+        let share = if n == 1 { &self.shares.decode } else { self.shares.prompt(first) }.or(self.cpu_frac.map(|f| f as f32)).0 as f64;
+        let mut timers = Vec::new();
         let out_of_order_prefill = self.overlap;
         let mut logits = Vec::new();
         let mut latent = Vec::new();
@@ -2904,7 +2842,7 @@ impl<'a> Model<'a> {
                         let picked = select_gpu_stream_experts(
                             count_slice,
                             &resident[..self.cfg.n_expert],
-                            Some(share),
+                            share,
                         );
                         m.need_ram(picked.iter().copied(), &self.cfg);
                         for e in picked { on_gpu[e] = true; }
@@ -2986,7 +2924,8 @@ impl<'a> Model<'a> {
                     let gpu_pairs: usize = gpu_jobs.iter().map(|j| j.pairs.len()).sum();
                     p_gpu_hits += gpu_pairs;
                     p_cpu_misses += cpu_order.len();
-                    let mut run_gpu_part = || -> Result<(bool, f64)> {
+                    let timed = stream_enabled && self.cpu_frac.is_none() && !defer_main;
+                    let mut run_gpu_part = || -> Result<(bool, f64, Option<Box<dyn crate::backend::DeviceTimer>>)> {
                         let t0 = prof.then(std::time::Instant::now);
                         let is_attn = is_attn
                             || (defer_main
@@ -3008,6 +2947,7 @@ impl<'a> Model<'a> {
                             a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                 .context("NemoChonk GPU finish_attn_kvi")?;
                         }
+                        let mut timer = if timed && !gpu_jobs.is_empty() { dev.parts[card].be.device_timer()? } else { None };
                         let has_gpu_y = pipe
                             .run_experts_chunk_async(
                                 &dev,
@@ -3021,24 +2961,26 @@ impl<'a> Model<'a> {
                             )
                             .context("NemoChonk GPU run_experts_chunk_async")?;
                         let ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                        Ok((has_gpu_y, ms))
+                        if let Some(t) = &mut timer { t.stop()?; }
+                        Ok((has_gpu_y, ms, timer))
                     };
-                    let ((has_gpu_y, gms), cms) =
+                    let ((has_gpu_y, gms, timer), cms) =
                         if overlap && (defer_main || !gpu_jobs.is_empty()) {
                             std::thread::scope(|s| -> Result<_> {
                                 let gh = s.spawn(run_gpu_part);
-                                let tc = prof.then(std::time::Instant::now);
+                                let tc = std::time::Instant::now();
                                 run_cpu_part();
-                                let cms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                                let cms = tc.elapsed().as_secs_f64() * 1e3;
                                 Ok((gh.join().expect("GPU expert thread")?, cms))
                             })?
                         } else {
                             let gy = run_gpu_part()?;
-                            let tc = prof.then(std::time::Instant::now);
+                            let tc = std::time::Instant::now();
                             run_cpu_part();
-                            let cms = tc.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                            let cms = tc.elapsed().as_secs_f64() * 1e3;
                             (gy, cms)
                         };
+                    if let Some(t) = timer { timers.push((t, cms as f32 / 1e3)); }
                     p_moe_cpu += cms;
                     p_moe_gpu += gms;
                     attn_done = true;
@@ -3066,9 +3008,10 @@ impl<'a> Model<'a> {
                     }
                     p_gpu_hits += gpu_ids.len();
                     p_cpu_misses += cpu_slots.len();
-                    if stream_decode {
-                        m_ref.need_ram(cpu_slots.iter().map(|&j| routes[j].0), cfg_ref);
-                        gpu_ids.extend(cpu_slots.drain(..).map(|j| {
+                    let copied = if self.host.is_none() { ((1. - share) * cpu_slots.len() as f64).round() as usize } else { 0 };
+                    if copied > 0 {
+                        m_ref.need_ram(cpu_slots[..copied].iter().map(|&j| routes[j].0), cfg_ref);
+                        gpu_ids.extend(cpu_slots.drain(..copied).map(|j| {
                             let (e, w) = routes[j];
                             (device::DecodeExpert::Copy(m_ref.up.expert_host(e, cfg_ref.n_expert), m_ref.down.expert_host(e, cfg_ref.n_expert)), w)
                         }));
@@ -3189,6 +3132,10 @@ impl<'a> Model<'a> {
         } else {
             pipe.finish_last(&dev, n)
         }.context("NemoChonk GPU head")?;
+        for (t, cpu) in timers {
+            self.sides.0 += t.elapsed()?.as_secs_f32();
+            self.sides.1 += cpu;
+        }
         if let Some(t) = t_all {
             static DEC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let show = n > 1 || DEC_COUNT.fetch_add(1, Ordering::Relaxed) % 32 == 15;
@@ -3364,26 +3311,21 @@ mod tests {
         let count = [50, 40, 30, 20, 10, 0];
         let resident = [true, false, false, false, false, false];
         // cpu_frac = 1.0 -> all misses on CPU (0 streamed).
-        assert!(select_gpu_stream_experts(&count, &resident, Some(1.0)).is_empty());
+        assert!(select_gpu_stream_experts(&count, &resident, 1.0).is_empty());
         // cpu_frac = 0.0 -> all active non-resident experts streamed to GPU.
         assert_eq!(
-            select_gpu_stream_experts(&count, &resident, Some(0.0)),
+            select_gpu_stream_experts(&count, &resident, 0.0),
             vec![1, 2, 3, 4]
         );
         // cpu_frac = 0.6 -> target 40 GPU pairs -> heaviest expert e1 (40).
         assert_eq!(
-            select_gpu_stream_experts(&count, &resident, Some(0.6)),
+            select_gpu_stream_experts(&count, &resident, 0.6),
             vec![1]
         );
         // cpu_frac = 0.3 -> target 70 GPU pairs -> e1 (40) + e2 (30).
         assert_eq!(
-            select_gpu_stream_experts(&count, &resident, Some(0.3)),
+            select_gpu_stream_experts(&count, &resident, 0.3),
             vec![1, 2]
-        );
-        // Default (None / auto): >= 36 tokens -> only e1 (40).
-        assert_eq!(
-            select_gpu_stream_experts(&count, &resident, None),
-            vec![1]
         );
     }
 
@@ -3799,7 +3741,8 @@ mod tests {
             expert_out: vec![5.; 16],
             mtp: None,
             ngrams: None,
-            tune: Default::default(),
+            shares: tune::Shares::new(0.62),
+            sides: (0., 0.),
             cpu_frac: Some(0.6),
         };
 
@@ -3822,55 +3765,5 @@ mod tests {
         // Shared GPU expert residency table points to the same Arc.
         let m1_exp = m1.layers[1].ffn.as_ref().unwrap().moe.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(&exp_tbl, &m1_exp.gpu_exps));
-    }
-
-    #[test]
-    fn select_batch_gpu_stream_experts_trims_straggler_waves_highest_count_first() {
-        let mut count = [0usize; 64];
-        let mut resident = [false; 64];
-        // 18 non-resident active experts on 16 threads -> trim 2 highest-count shared experts.
-        for e in 0..18 {
-            count[e] = 1;
-        }
-        count[5] = 2;
-        count[12] = 3;
-        resident[20] = true;
-        count[20] = 4; // already resident: must not be returned
-        assert_eq!(
-            select_batch_gpu_stream_experts(&count, &resident, 16, None),
-            vec![12, 5]
-        );
-
-        // Exact wave multiple (16) -> no streaming needed.
-        count[16] = 0;
-        count[17] = 0;
-        assert!(select_batch_gpu_stream_experts(&count, &resident, 16, None).is_empty());
-
-        // 36 non-resident active experts on 16 threads -> trim 4 highest-count experts (36 -> 32).
-        for e in 0..36 {
-            count[e] = 1;
-        }
-        count[2] = 4;
-        count[9] = 3;
-        count[20] = 4; // resident
-        count[25] = 2;
-        count[31] = 2;
-        // Total non-resident = 35 (e=20 is resident) -> 35 % 16 = 3 trimmed.
-        assert_eq!(
-            select_batch_gpu_stream_experts(&count, &resident, 16, None),
-            vec![2, 9, 25]
-        );
-
-        // Large remainder (28 on 16 threads -> rem=12 > max_trim=3) -> keep on CPU.
-        let mut count2 = [0usize; 64];
-        for e in 0..28 {
-            count2[e] = 1;
-        }
-        assert!(select_batch_gpu_stream_experts(&count2, &[false; 64], 16, None).is_empty());
-
-        // cpu_frac = 1.0 disables GPU streaming completely.
-        assert!(
-            select_batch_gpu_stream_experts(&count, &resident, 16, Some(1.0)).is_empty()
-        );
     }
 }

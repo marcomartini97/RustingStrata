@@ -92,7 +92,7 @@ impl<'a> DsModel<'a> {
         };
         let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { crate::overlap::join(gpu_side, cpu_side) };
         PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
-        if n_miss > 0 { self.balance(false, tg, tc); }
+        self.balance(false, n_miss, tg, tc);
         for j in 0..n { out[j] += a[j] + b[j]; }
         PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -246,7 +246,9 @@ impl<'a> DsModel<'a> {
 
     // Prefill and decode have different CPU/GPU break-even points. A large
     // prompt must not determine how the first few decode tokens are split.
-    fn balance(&self, prompt: bool, tg: f32, tc: f32) { self.cpu_share[prompt as usize].follow(tg, tc); }
+    fn balance(&self, prompt: bool, missing: usize, gpu: f32, cpu: f32) {
+        self.cpu_share[prompt as usize].took(crate::experts::tune::Cost { secs: gpu.max(cpu), units: missing as f32, gpu, cpu });
+    }
 
     /// Group prompt activations by expert and resident experts by card.
     /// Each card returns a weighted partial sum for the whole prompt.
@@ -339,7 +341,7 @@ impl<'a> DsModel<'a> {
             (out, t.elapsed().as_secs_f32())
         };
         let ((a, gsum, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu(), cpu()) } else { crate::overlap::join(gpu, cpu) };
-        if n_miss > 0 { self.balance(true, tg, tc); }
+        if nt >= 64 { self.balance(true, n_miss, tg, tc); }
         PROF[11].fetch_add((tg * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[13].fetch_add((tc * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[14].fetch_add(on_cpu.len() as u64, std::sync::atomic::Ordering::Relaxed);

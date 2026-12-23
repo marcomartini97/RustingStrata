@@ -983,7 +983,7 @@ pub(crate) mod tests {
         let p = std::env::temp_dir().join(format!("strata-{}-slot-loan.gguf", std::process::id()));
         crate::testutil::make_qwen3moe(&p);
         let g = crate::gguf::Gguf::open(&p)?;
-        let m = Model::load(&g)?;
+        let m = Model::exact(&g)?;
         let gpu = StubPin::new(|_| Ok(false), vec![]);
         let a = gpu.alloc(128 << 20)?;
         let mut c = ExpertCache::new_in(&m, &gpu, 0, 0, 0..m.cfg.n_layer, Some((&a, a.len())))?;
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
         let p = std::env::temp_dir().join(format!("strata-{}-map-experts.gguf", std::process::id()));
         crate::testutil::make_qwen3moe(&p);
         let g = crate::gguf::Gguf::open(&p).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         let mut layers = vec![None; m.cfg.n_layer];
         for (il, slot) in layers.iter_mut().enumerate() {
             if !m.cfg.is_moe_layer(il) { continue }
@@ -1075,7 +1075,7 @@ pub(crate) mod tests {
         let p = std::env::temp_dir().join(format!("strata-{}-map-wanted.gguf", std::process::id()));
         crate::testutil::make_qwen3moe(&p);
         let g = crate::gguf::Gguf::open(&p).unwrap();
-        let mut m = Model::load(&g).unwrap();
+        let mut m = Model::exact(&g).unwrap();
         let mut s = crate::settings::Settings { map_experts: true, ..Default::default() };
         assert!(map_wanted_by(&s, &m));
         s.expert_mb = Some(0);
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
         let path = std::env::temp_dir().join(format!("strata-{}-fit-below.gguf", std::process::id()));
         crate::testutil::make_qwen3moe_sized(&path, 3, 8);
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         let gpu = StubPin::new(|_| Ok(false), vec![]);
         let mut c = arena_cache(&m, &[0, 1, 2], &[6, 6, 6]);
         let stride = c.pools[0].slot_bytes;

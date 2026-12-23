@@ -6442,7 +6442,7 @@ mod tests {
         let path = dir.join("q5k_q6k.gguf");
         make_quant_moe_gguf(&path, GgmlType::Q5K, 13, GgmlType::Q6K, 14);
         let g = crate::gguf::Gguf::open(&path).unwrap();
-        let (plain, m) = (Model::load(&g).unwrap(), Model::load(&g).unwrap());
+        let (plain, m) = (Model::exact(&g).unwrap(), Model::exact(&g).unwrap());
         let n = m.cfg.n_expert;
         let lens = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
             .flat_map(|s| std::iter::repeat_n(m.w.layer(0, s).unwrap().data.len() / n, n)).collect::<Vec<_>>();
@@ -6481,7 +6481,7 @@ mod tests {
             let path = dir.join(format!("{tag}.gguf"));
             make_quant_moe_gguf(&path, gty, gid, dty, did);
             let g = crate::gguf::Gguf::open(&path).unwrap();
-            let m = Model::load(&g).unwrap();
+            let m = Model::exact(&g).unwrap();
             let ne = m.cfg.n_embd;
             let mut dec_scratch = DecodeExpertScratch::new();
             let mut multi_scratch = MultiExpertScratch::new();

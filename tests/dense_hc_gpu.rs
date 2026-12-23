@@ -164,7 +164,7 @@ fn dense_qwen4exp_hc_gpu_matches_cpu() {
     let _rm = Rm(path.clone());
 
     let g = Gguf::open(&path).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     assert!(m.cfg.hc_n == 4 && !m.cfg.is_moe());
 
     let ids: Vec<u32> = vec![1, 5, 12, 3, 27, 8, 19, 4, 30, 11];

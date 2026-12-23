@@ -124,7 +124,6 @@ rustingstrata serve --model $M --pretty --graph --status-interval 250ms   # live
 rustingstrata bench --model $M --pp 512,4096 --tg 128
 ```
 
-`--backend reference` runs the Qwen family on the CPU with exact arithmetic, which is very slow and meant for checking.
 
 ## Models
 
@@ -154,7 +153,7 @@ know. The ones that matter most:
 | `--ctx N` | Context length. K/V memory grows with it. |
 | `--kv q8` | K/V cache format: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo3`, `turbo2`, or a pair such as `f16-q8`. |
 | `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |
-| `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM; `0` runs all of them on the GPU. It adapts by itself. |
+| `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM, from `0` (all on the GPU) to `1`. Without it, the share is timed during warm-up and now and then while running, and the fastest one is kept. A changed share changes rounding, so fix it for repeatable replies. |
 | `--mtp N`, `--mtp-model FILE`, `--draft-model FILE`, `--spec-type` | Speculative decoding. |
 | `--vram-margin MB`, `--expert-mb MB`, `--cache-ram MB` | VRAM left free; most VRAM for experts (all that is free by default; the Qwen family needs a fixed `--chunk` with it); RAM for parked conversations. |
 | `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |
@@ -219,7 +218,7 @@ Where things are:
 |---|---|
 | `src/main.rs`, `src/settings.rs` | The command line, and the settings it hands to everything below. Nothing reads its configuration from the environment. |
 | `src/serve.rs`, `src/web/` | The HTTP server and the chat page. |
-| `src/model.rs`, `src/gpu_model.rs` | The main engine (Qwen family): CPU reference and GPU forward. |
+| `src/model.rs`, `src/gpu_model.rs` | The Qwen family: CPU and GPU forward. |
 | `src/engine/` | The engine of every other model: loading, sampling, chat, server and benchmarks, written once. |
 | `src/<model>/` | What one architecture adds to it: an `Arch` (load, template, reply format) and a `Model` (forward). |
 | `src/cuda/`, `src/vulkan/`, `src/hip/` | The GPU backends, behind the trait in `src/backend.rs`. |

@@ -37,10 +37,7 @@ pub struct Engine {
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
     #[arg(long)]
     pub pin: bool,
-    /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
-    #[arg(long)]
-    pub prefill_cpu: bool,
-    /// Fix the CPU share of missing prefill experts between 0 and 1. By default the share adapts.
+    /// Fix the CPU's share of the experts missing from VRAM, between 0 and 1. By default it finds the fastest one by itself.
     #[arg(long, value_parser = parse_cpu_frac)]
     pub cpu_frac: Option<f64>,
     /// Let CUDA compute one expert from pinned host RAM when at least N experts miss VRAM. Requires --arena. Default 0 disables it.
@@ -145,7 +142,7 @@ pub struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     pub force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores (Linux, Windows, macOS), all logical cores with --backend reference].
+    /// CPU threads for expert work [default: calibrated, else physical cores (Linux, Windows, macOS)].
     #[arg(long)]
     pub threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -256,9 +253,8 @@ pub struct Engine {
     /// The VRAM it frees holds expert slots.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     pub kv_host: Option<String>,
-    /// Where to run: cuda, vulkan, hip, cpu, or reference (the Qwen family on the CPU without quantized activations: exact
-    /// and very slow) [default: cuda if it loads, else vulkan, else cpu]. Experts that do not fit in VRAM run on the CPU.
-    #[arg(long, value_parser = ["cuda", "vulkan", "hip", "cpu", "reference"])]
+    /// Where to run: cuda, vulkan, hip or cpu [default: cuda if it loads, else vulkan, else cpu]. Experts that do not fit in VRAM run on the CPU.
+    #[arg(long, value_parser = ["cuda", "vulkan", "hip", "cpu"])]
     pub backend: Option<String>,
     /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
     /// their free VRAM.
@@ -349,7 +345,7 @@ impl Engine {
 
     pub fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let mut g = Gguf::open_with_moe_options(path, crate::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, pin: self.pin,
             cpu_frac: self.cpu_frac, host_share: self.host_share,
             defer_preload,
             nemo_drafts: if self.parallel > 1 { 0 } else { self.mtp.unwrap_or(0).min(3) },
@@ -385,7 +381,7 @@ impl Engine {
             self.nemo_mtp(path, &mut g)?;
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
-        if self.fast_cpu() && g.get("general.architecture").ok().and_then(|v| v.as_str())
+        if !self.gpu() && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| crate::qwen::runs(arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
@@ -490,11 +486,9 @@ impl Engine {
     }
 
     /// `--backend` names the CPU.
-    fn on_cpu(&self) -> bool { matches!(self.backend.as_deref(), Some("cpu" | "reference")) }
+    fn on_cpu(&self) -> bool { self.backend.as_deref() == Some("cpu") }
     /// The model runs on a GPU: the one named, else whichever works.
     pub fn gpu(&self) -> bool { !self.on_cpu() && (self.gpu || self.backend.is_some() || backend::any()) }
-    /// On the CPU with Q8_K activations, which changes the logits a little.
-    pub fn fast_cpu(&self) -> bool { !self.gpu() && self.backend.as_deref() != Some("reference") }
     /// Models without a GPU forward.
     fn to_cpu(&mut self, name: &str) {
         if self.on_cpu() { return; }
@@ -573,7 +567,6 @@ impl Engine {
         if v["bytes"].as_u64().is_some_and(|n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) { return; }
         settings::update(|s| {
             if s.chunk.is_none() { s.chunk = v["chunk"].as_u64().map(|n| n as usize).filter(|n| (1..=1 << 20).contains(n)); }
-            if s.cpu_frac.is_none() { s.cpu_frac = v["cpu_frac"].as_f64().filter(|f| (0.0..=1.0).contains(f)); }
         });
     }
 

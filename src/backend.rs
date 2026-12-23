@@ -223,7 +223,7 @@ pub trait SharedHost: Send {
     fn f32s(&mut self) -> &mut [f32];
 }
 
-pub trait DeviceTimer {
+pub trait DeviceTimer: Send {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }

@@ -320,7 +320,7 @@ impl<'a> Gemma4Model<'a> {
         let hit = |m: &[Mat; 2]| m.iter().all(|m| m.gpu.is_some());
         let miss: Vec<(usize, usize)> = sel.iter().zip(&found).filter(|(_, m)| !hit(m)).map(|(s, _)| (s.0, 1)).collect();
         let fetched = self.balance.fetch(il, 1, &miss);
-        let (mut left, fixed) = self.balance.on_cpu(il, 1, miss.len());
+        let (mut left, fixed) = self.balance.on_cpu(1, miss.len());
         for ((e, w), m) in sel.into_iter().zip(found) {
             let sc = w * l.down_scale.as_ref().expect("expert FFN has no down_scale")[e];
             if hit(&m) { gpu_sel.push((m[0], m[1], sc)); continue; }
@@ -387,7 +387,7 @@ impl<'a> Gemma4Model<'a> {
         };
         let on_cpu = || { let t = std::time::Instant::now(); (on_cpu(), t.elapsed().as_secs_f32()) };
         let ((d, tg), (dv, tc)) = crate::overlap::join(on_card, on_cpu);
-        if !fixed && !miss.is_empty() { self.balance.took(il, 1, tg, tc); }
+        if !fixed && !miss.is_empty() { self.balance.took(1, miss.len(), tg, tc); }
         let mut mlp_n = vec![0f32; n];
         rms_norm_w(&d[..n], l.post_ffw_norm_1.as_ref().expect("expert FFN has no post_ffw_norm_1"), eps, &mut mlp_n);
         self.tr("ffn_mlp", il as i32, &mlp_n);
@@ -447,7 +447,7 @@ impl<'a> Gemma4Model<'a> {
         let fetched = self.balance.fetch(il, nt, &miss.iter().map(|m| (m.0, m.1.len())).collect::<Vec<_>>());
         // The CPU takes the experts of the fewest tokens: its time grows with them, the GPU's is mostly the copy.
         miss.sort_by_key(|m| m.1.len());
-        let (left, _) = self.balance.on_cpu(il, nt, miss.len());
+        let (left, _) = self.balance.on_cpu(nt, miss.len());
         for (i, (e, uses)) in miss.into_iter().enumerate() {
             let (gm, dm) = (fetched.of(gate_up.expert_host(e, cfg.n_expert)), fetched.of(down_exps.expert_host(e, cfg.n_expert)));
             if i < left { on_cpu.push((gm, dm, uses)); } else { on_gpu.push((gm.staged(), dm.staged(), uses)); }

@@ -6,7 +6,7 @@ use std::time::Instant;
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let g = Gguf::open(std::path::Path::new(&a[1]))?;
-    let m = Model::load(&g)?;
+    let m = Model::exact(&g)?;
     let mut seen = std::collections::BTreeSet::new();
     for il in 0..m.cfg.n_layer {
         for name in ["ffn_gate_exps.weight", "ffn_down_exps.weight"] {

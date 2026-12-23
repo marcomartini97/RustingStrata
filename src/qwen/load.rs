@@ -75,15 +75,11 @@ impl Engine {
             mtp_cal = cal_mtp.is_some();
         }
         let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
-        let cal_cpu_frac = v["cpu_frac"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
-        let cpu_frac_given = self.cpu_frac.is_some();
-        let eff_cpu_frac = self.cpu_frac.or(cal_cpu_frac);
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). The fast CPU path is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
-        // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
-        let fast_cpu = self.fast_cpu();
-        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
+        // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32).
+        let threads = self.worker_threads(&v, true);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             let kv = match kv_types(&e.kv) {
@@ -91,26 +87,20 @@ impl Engine {
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
             };
-            let split = if m.cfg.n_expert > 0 && (e.prefill_cpu || eff_cpu_frac.is_some()) {
-                format!(", cpu-frac {} ({})",
-                    eff_cpu_frac.map_or_else(|| "auto".into(), format_cpu_frac),
-                    setting_source("cpu-frac", cpu_frac_given, cal_cpu_frac.is_some()))
-            } else { String::new() };
+            let split = e.cpu_frac.map_or_else(String::new, |f| format!(", cpu-frac {}", format_cpu_frac(f)));
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}){split}, cache-ram {} MB",
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
-        if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
-            let mode = if fast_cpu { "fast CPU" } else { "CPU reference" };
-            say!("settings: {mode}, ctx {}, kv f32, chunk {}, threads {}, cache-ram {} MB",
-                self.ctx, m.cpu_prefill_chunk(), rayon::current_num_threads(), if fast_cpu { self.cache_ram } else { 0 });
-            let budget = if fast_cpu { self.cache_ram.saturating_mul(1 << 20) } else { 0 };
+            say!("settings: CPU, ctx {}, kv f32, chunk {}, threads {}, cache-ram {} MB",
+                self.ctx, m.cpu_prefill_chunk(), rayon::current_num_threads(), self.cache_ram);
+            let budget = self.cache_ram.saturating_mul(1 << 20);
             return Ok(Loaded::Cpu(Box::new(State::new(&m.cfg)), Cache::new(budget)));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
@@ -207,7 +197,7 @@ impl Engine {
         if !self.rpc.is_empty() { self.cache_ram = 0; }
         settings(self, self.chunk(), mtp);
         g.short = short;
-        if let Some(f) = eff_cpu_frac { g.set_fixed_cpu_frac(Some(f)); }
+        if let Some(f) = self.cpu_frac { g.set_fixed_cpu_frac(Some(f)); }
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
@@ -272,7 +262,7 @@ impl Engine {
         if gpu_rt_lora {
             Model::load_for_gpu(g, aux, &self.lora_specs())
         } else {
-            Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu())
+            Model::load(g, aux, &self.lora_specs())
         }
     }
 

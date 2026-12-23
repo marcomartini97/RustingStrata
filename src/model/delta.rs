@@ -28,23 +28,29 @@ pub(super) fn convolve(history: &mut [f32], w: &[f32], rows: &[Vec<f32>], width:
     out
 }
 
+/// One recurrence of a head whose value width is no multiple of a tile, a key row per value.
+#[allow(clippy::too_many_arguments)]
+fn update_rows(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32], beta: f32, decay: f32, scale: f32, out: &mut [f32]) {
+    let dk = k.len();
+    for x in state.iter_mut() { *x *= decay; }
+    for ((row, &value), o) in state.chunks_exact_mut(dk).zip(v).zip(out) {
+        let sk: f32 = row.iter().zip(k).map(|(a, b)| a * b).sum();
+        let d = beta * (value - sk);
+        for (r, kk) in row.iter_mut().zip(k) { *r += d * kk; }
+        *o = row.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale;
+    }
+}
+
 pub(super) fn update(
     state: &mut [f32], q: &[f32], k: &[f32], v: &[f32],
-    beta: f32, decay: f32, scale: f32, out: &mut [f32], fast: bool,
+    beta: f32, decay: f32, scale: f32, out: &mut [f32],
 ) {
     let dk = k.len();
     debug_assert_eq!(q.len(), dk);
     debug_assert_eq!(v.len(), out.len());
     debug_assert_eq!(state.len(), dk * v.len());
-    if !fast || !v.len().is_multiple_of(TILE) {
-        for x in state.iter_mut() { *x *= decay; }
-        for ((row, &value), o) in state.chunks_exact_mut(dk).zip(v).zip(out) {
-            let sk: f32 = row.iter().zip(k).map(|(a, b)| a * b).sum();
-            let d = beta * (value - sk);
-            for (r, kk) in row.iter_mut().zip(k) { *r += d * kk; }
-            *o = row.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale;
-        }
-        return;
+    if !v.len().is_multiple_of(TILE) {
+        return update_rows(state, q, k, v, beta, decay, scale, out);
     }
 
     // [value tile][key][value in tile]. The state starts at zero, so it never needs
@@ -118,8 +124,8 @@ fn tiled_state_matches_every_reference_step() {
             let mut tiled = vec![0.0; dv];
             let beta = 0.4 + t as f32 * 0.03;
             let scale = 1.0 / (dk as f32).sqrt();
-            update(&mut a, &q, &k, &v, beta, 0.97, scale, &mut reference, false);
-            update(&mut b, &q, &k, &v, beta, 0.97, scale, &mut tiled, true);
+            update_rows(&mut a, &q, &k, &v, beta, 0.97, scale, &mut reference);
+            update(&mut b, &q, &k, &v, beta, 0.97, scale, &mut tiled);
             for j in 0..dv {
                 assert_eq!(reference[j].to_bits(), tiled[j].to_bits());
                 for i in 0..dk {

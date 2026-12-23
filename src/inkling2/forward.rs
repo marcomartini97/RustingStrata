@@ -8,7 +8,7 @@ use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
-use crate::{engine::draft::Gate, experts::tune::Share};
+use crate::{engine::draft::Gate, experts::tune::{Cost, Share}};
 use crate::weights::dot;
 use anyhow::{Context, Result, ensure};
 use half::{f16, slice::HalfFloatSliceExt};
@@ -101,7 +101,8 @@ pub struct Inkling2Model<'a> {
     out_norm: Vec<f32>,
     output: Mat<'a>,
     slots: Vec<Slot>,
-    /// Share of a verify chunk's VRAM-cache misses the CPU computes; it follows the two sides' times.
+    /// The CPU's share of the misses of a token or a draft check: all of them unless `--cpu-frac` says otherwise, since
+    /// staging an expert costs an allocation, copies and a wait. It also makes the output repeatable.
     cpu_share: Share,
     /// The same share for a chunk of tokens, where an expert runs once for all its tokens.
     chunk_share: Share,
@@ -552,8 +553,8 @@ impl<'a> Inkling2Model<'a> {
             out_norm: f32s(g, "output_norm.weight")?,
             output: Mat::load(g, "output.weight")?,
             slots: (0..cfg.n_slot()).map(|_| Slot::default()).collect(),
-            cpu_share: Share::new(0.5),
-            chunk_share: Share::new(0.3),
+            cpu_share: Share::pinned(1.0),
+            chunk_share: Share::new("prompts", 0.3, cfg.n_layer),
             split: Default::default(),
             toks: vec![],
             trace: crate::settings::get().trace,
@@ -783,15 +784,6 @@ impl<'a> Inkling2Model<'a> {
         convolve_rows(&proj.chunks_exact(l.wo.rows).collect::<Vec<_>>(), &l.convs[2], None, &mut slot.hist[2], nc)
     }
 
-    /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self, share: &Share) -> (f32, bool) {
-        let (now, fixed) = share.get();
-        // A single token (and a draft check) gives every miss to the CPU by default: staging an expert costs an
-        // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. It also makes the
-        // output repeatable: a hit and a miss compute the same way on every run.
-        if !fixed && std::ptr::eq(share, &self.cpu_share) { (1.0, true) } else { (now, fixed) }
-    }
-
     /// The shared expert cache, in the VRAM the device leaves. None before the device is there.
     fn cached(&self) -> Option<&crate::engine::moe::Balance> {
         // `step` takes the device out of the model while it runs.
@@ -816,7 +808,7 @@ impl<'a> Inkling2Model<'a> {
         // GPU uploads and runs the rest, both at once (`stage_count` picks how many). `--cpu-frac` fixes the
         // share; 0 (also `--fixed-experts`) runs every expert on the GPU: the same numerics on every run.
         self.lap(4, t);
-        let (share, fixed) = self.share(&self.cpu_share);
+        let (share, fixed) = self.cpu_share.get();
         let bal = self.cached();
         let _working = bal.and_then(|b| b.begin(ip, 1, sel.iter().map(|s| s.0)));
         let gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
@@ -907,7 +899,7 @@ impl<'a> Inkling2Model<'a> {
         // A draft check is a few rows with nearly no shared experts, so it splits like single tokens and leaves the
         // split of the prefill chunks alone.
         let cell = if xs.len() <= device::VERIFY_MAX { &self.cpu_share } else { &self.chunk_share };
-        let (share, fixed) = self.share(cell);
+        let (share, fixed) = cell.get();
         let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
         let bal = self.cached();
         let _working = bal.and_then(|b| b.begin(ip, xs.len(), sels.iter().flatten().map(|s| s.0)));
@@ -960,7 +952,7 @@ impl<'a> Inkling2Model<'a> {
         };
         let (((sum, a), tg), (b, tc)) = crate::overlap::join(gpu_side, cpu_side);
         // A layer with few misses says nothing of the split: the GPU side is then the experts it holds.
-        self.balance(cell, !fixed && 2 * n_miss >= by_e.len(), tg, tc);
+        self.balance((!fixed && 2 * n_miss >= by_e.len()).then_some((cell, n_miss)), tg, tc);
         // Each token sums its experts in its own selection order, as `ffn` does (after the sum made on the device).
         let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
         for (e, dy) in a.iter().chain(&b) {
@@ -975,11 +967,11 @@ impl<'a> Inkling2Model<'a> {
         }).collect()
     }
 
-    /// Count the two sides' times and move the CPU share toward the side that finished first.
-    fn balance(&self, share: &Share, adapt: bool, tg: f32, tc: f32) {
+    /// Count the two sides' times, also for the share that split this many misses.
+    fn balance(&self, share: Option<(&Share, usize)>, tg: f32, tc: f32) {
         self.prof[5].set(self.prof[5].get() + tg as f64);
         self.prof[6].set(self.prof[6].get() + tc as f64);
-        if adapt { share.follow(tg, tc); }
+        if let Some((s, missing)) = share { s.took(Cost { secs: tg.max(tc), units: missing as f32, gpu: tg, cpu: tc }); }
     }
 
     /// One layer run of a chunk of tokens (the first at `pos`): slot `il` (state) with the weights of layer `ip`.

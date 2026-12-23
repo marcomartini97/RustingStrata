@@ -23,7 +23,7 @@ fn worker(path: std::path::PathBuf, bk: &'static str) -> String {
     let addr = l.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         let opts = rpc::WorkerOpts { kv: KV.into(), llama_numerics: false, fixed_experts: false, vram_margin: MARGIN };
         rpc::serve_worker(&m, &|| open(bk).ok_or_else(|| anyhow::anyhow!("no {bk}")), &opts, l).unwrap();
     });
@@ -50,7 +50,7 @@ fn rpc_matches_local_split() {
     // Verify snapshots, as for n-gram drafts, so a rejected draft rolls back.
     let _set = common::Set::new(&_gpu, |s| { s.expert_mb = Some(0); s.draft_snapshots = true; });
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
     let b = split_ends(&[1.0, 1.0], m.cfg.n_layer)[1];

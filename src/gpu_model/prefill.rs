@@ -29,10 +29,10 @@ const STAGE_GROUPS: usize = 3;
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
-fn split_cpu_experts(missed: &mut Vec<usize>, off: &[usize], early_ids: &[usize], frac: f64, fixed: bool, probe: bool) -> Vec<usize> {
+fn split_cpu_experts(missed: &mut Vec<usize>, off: &[usize], early_ids: &[usize], frac: f64, fixed: bool) -> Vec<usize> {
     let count = missed.len();
     let n_cpu = (count as f64 * frac).round() as usize;
-    if fixed || n_cpu == 0 && !probe || n_cpu == count {
+    if fixed || n_cpu == 0 || n_cpu == count {
         return missed.split_off(count - n_cpu);
     }
     let rows = |e: usize| off[e + 1] - off[e];
@@ -69,11 +69,6 @@ fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>>
         }
     }
     ranges
-}
-
-fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
-    const STEP: f64 = 0.02;
-    (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
 }
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
@@ -864,8 +859,12 @@ impl GpuModel<'_> {
         // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
         // n_layer) is stored plain (`config::Hadamard::from_gguf`).
         let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
-        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
-        let fixed_cpu_frac = self.fixed_cpu_frac;
+        let cpu_enabled = c.hadamard.is_none();
+        let first = self.pos == 0;
+        // Short prompts read together say nothing about a chunk of one text.
+        let (cpu_frac, fixed_frac) = if cpu_enabled { self.shares.prompt(first).or(self.fixed_cpu_frac.map(|f| f as f32)) } else { (0.0, true) };
+        let cpu_frac = cpu_frac as f64;
+        let learn = !fixed_frac && rows.is_none() && 2 * t >= chunk;
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
@@ -913,7 +912,6 @@ impl GpuModel<'_> {
                 Ok(at(l.hr))
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
-            let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(ahead) = ahead.take() {
                 ahead
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
@@ -1246,7 +1244,7 @@ impl GpuModel<'_> {
                 Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let ids_d = pf.ints.addr();
-                    let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
+                    let read = if cpu_frac > 0.0 {
                         g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
                     } else { None };
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
@@ -1277,9 +1275,9 @@ impl GpuModel<'_> {
                             lower --chunk (for example --chunk 1024) or --ctx; --trace shows where the values stop being finite", self.pos);
                     }
                     if let Some((timer, cpu_time)) = pending_timing.take() {
-                        self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
+                        self.sides.0 += timer.elapsed()?.as_secs_f32();
+                        self.sides.1 += cpu_time.as_secs_f32();
                     }
-                    let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
                     cache.record_prompt(il, t, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
@@ -1290,11 +1288,7 @@ impl GpuModel<'_> {
                     let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                    let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
-                    let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
-                    if cpu_enabled && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
-                        self.cpu_unsampled = if cpu_experts.is_empty() { self.cpu_unsampled + 1 } else { 0 };
-                    }
+                    let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_frac);
                     let row_ranges = pack_expert_rows(&off, &cpu_experts);
                     let mut fill: Vec<_> = row_ranges.iter().map(|r| r.start).collect();
                     let (mut xrow, mut inv) = (vec![0i32; t * k], vec![0i32; t * k]);
@@ -1460,7 +1454,7 @@ impl GpuModel<'_> {
                     // The CPU experts run as a job of the current rayon pool (a `serve` load with the page's threads
                     // has its own), beside the host side of the staging copies below.
                     let m = self.m;
-                    let balance = cpu.is_some() && fixed_cpu_frac.is_none();
+                    let balance = cpu.is_some() && learn;
                     let overlap = crate::overlap::enabled();
                     let mut cpu_out = None;
                     if !overlap && let Some((pairs, hs)) = cpu.as_ref() {
@@ -1513,7 +1507,8 @@ impl GpuModel<'_> {
                         if let Some(timer) = timer {
                             pending_timing = Some((timer, cpu_time));
                         } else if let Some(gpu_time) = gpu_time {
-                            self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, gpu_time);
+                            self.sides.0 += gpu_time.as_secs_f32();
+                            self.sides.1 += cpu_time.as_secs_f32();
                         }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
@@ -1533,8 +1528,7 @@ impl GpuModel<'_> {
                     if early_enabled && c.hadamard.is_none()
                         && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
-                        let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-                        let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
+                        let experts = plan_early(cache, il + 1, t, cpu_frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
                     }
@@ -1566,7 +1560,13 @@ impl GpuModel<'_> {
             g.kick()?;
         }
         if let Some((timer, cpu_time)) = pending_timing {
-            self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
+            self.sides.0 += timer.elapsed()?.as_secs_f32();
+            self.sides.1 += cpu_time.as_secs_f32();
+        }
+        if learn {
+            let (gpu, cpu) = std::mem::take(&mut self.sides);
+            // Each layer's routing was read back, so the GPU is at most a layer behind this clock.
+            self.shares.prompt(first).took(crate::experts::tune::Cost { secs: tl0.elapsed().as_secs_f32(), units: t as f32, gpu, cpu });
         }
         if rows.is_some() {
             // A --device split: the next part takes the rows' hidden states as its input.
@@ -1945,17 +1945,8 @@ pub(crate) mod tests {
     fn prefill_cpu_split_uses_routed_rows_and_keeps_staged_experts_on_gpu_first() {
         let off = [0, 3, 4, 5, 15, 16];
         let mut missed = vec![0, 1, 2, 3, 4];
-        assert_eq!(split_cpu_experts(&mut missed, &off, &[0, 1], 0.4, false, false), [2, 4]);
+        assert_eq!(split_cpu_experts(&mut missed, &off, &[0, 1], 0.4, false), [2, 4]);
         assert_eq!(missed, [0, 1, 3]);
-    }
-
-    #[test]
-    fn prefill_cpu_split_can_probe_a_small_batch_without_changing_fixed_shares() {
-        let off = [0, 1, 4];
-        let mut missed = vec![0, 1];
-        assert!(split_cpu_experts(&mut missed, &off, &[], 0.02, true, true).is_empty());
-        assert_eq!(split_cpu_experts(&mut missed, &off, &[], 0.02, false, true), [0]);
-        assert_eq!(missed, [1]);
     }
 
     /// Under `--parallel`, `between` runs `Sched::run`. When only a shifted image slot (`rope_offset != 0`) decodes
@@ -1965,7 +1956,7 @@ pub(crate) mod tests {
     fn prefill_slots_restores_unshifted_slot_after_between_switches_to_shifted_slot() {
         let path = write_tiny_qwen3_gguf("shifted");
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
         // ns > STEP_ROWS (4) enables `Batch` (`batch_cap() > 0`) for `prefill_slots`.
         let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
         assert!(gm.batch_cap() > 0);
@@ -2101,7 +2092,7 @@ pub(crate) mod tests {
     fn hc_prefill_scratch_only_aliases_dead_rows() {
         let path = write_tiny_mtp_gguf("hc_layout", 4);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
         for chunk in [1, 257, 4096] {
             let p = super::plan(&m, chunk);
             let l = p.lay;
@@ -2128,7 +2119,7 @@ pub(crate) mod tests {
     fn prefill_hc_mtp_handles_single_token_trailing_and_initial_chunks() {
         let path = write_tiny_mtp_gguf("hc_mtp", 2);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
 
         // Trailing 1-token chunk (5 = 4 + 1 with chunk=4, pos > 0) reproduces issue #282:
         // `t - 1 == 0` must not launch `rms_norm` with zero rows.
@@ -2160,7 +2151,7 @@ pub(crate) mod tests {
     fn prefill_plain_mtp_handles_single_token_trailing_and_initial_chunks() {
         let path = write_tiny_mtp_gguf("plain_mtp", 0);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
 
         let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
         gm.short = 1;
@@ -2189,7 +2180,7 @@ pub(crate) mod tests {
     fn prompt_cache_rejects_directory_or_file_parent_without_binding_path() {
         let path = write_tiny_mtp_gguf("pc_dir_guard", 0);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
 
         let dir = std::env::temp_dir().join(format!("strata_pc_guard_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2216,8 +2207,8 @@ pub(crate) mod tests {
         let path_b = write_tiny_mtp_gguf("pc_model_b", 0);
         let gg_a = Gguf::open(&path_a.0).unwrap();
         let gg_b = Gguf::open(&path_b.0).unwrap();
-        let m_a = Model::load(&gg_a).unwrap();
-        let m_b = Model::load(&gg_b).unwrap();
+        let m_a = Model::exact(&gg_a).unwrap();
+        let m_b = Model::exact(&gg_b).unwrap();
 
         let dir = std::env::temp_dir().join(format!("strata_pc_models_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2286,7 +2277,7 @@ pub(crate) mod tests {
         // after a restart the prompt cache file must too.
         let path = write_tiny_mtp_gguf("pc_stash", 0);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
         let dir = std::env::temp_dir().join(format!("strata_pc_stash_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("stash.stratapc");
@@ -2319,7 +2310,7 @@ pub(crate) mod tests {
         // stays parked (and in the file), the history is left out, rather than the history pushing the reply out.
         let path = write_tiny_mtp_gguf("pc_evict", 0);
         let gg = Gguf::open(&path.0).unwrap();
-        let m = Model::load(&gg).unwrap();
+        let m = Model::exact(&gg).unwrap();
         let dir = std::env::temp_dir().join(format!("strata_pc_evict_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("evict.stratapc");
@@ -2351,8 +2342,8 @@ pub(crate) mod tests {
         let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
         let gg_a = Gguf::open(&path_a.0).unwrap();
         let gg_b = Gguf::open(&path_b.0).unwrap();
-        let m_a = Model::load(&gg_a).unwrap();
-        let m_b = Model::load(&gg_b).unwrap();
+        let m_a = Model::exact(&gg_a).unwrap();
+        let m_b = Model::exact(&gg_b).unwrap();
 
         let dir = std::env::temp_dir().join(format!("strata_pc_nobind_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

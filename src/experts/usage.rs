@@ -57,6 +57,13 @@ const PROMPT: f32 = 0.25;
 /// `history` in the score, at 1.5 times and 2 uses more, it was 57% with 4.8.
 pub(crate) fn beats(new: f32, old: f32) -> bool { new >= 1.25 * old + 2.0 }
 
+/// While one lives, nothing is counted.
+pub(crate) struct Quiet(());
+static QUIET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+impl Quiet { pub(crate) fn new() -> Self { QUIET.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Quiet(()) } }
+impl Drop for Quiet { fn drop(&mut self) { QUIET.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); } }
+fn quiet() -> bool { QUIET.load(std::sync::atomic::Ordering::Relaxed) > 0 }
+
 pub(crate) struct Usage {
     entries: Vec<Entry>,
     per_layer: usize,
@@ -108,6 +115,7 @@ impl Usage {
 
     /// Count the experts that a prompt chunk of `nt` tokens picked.
     pub(crate) fn observe_prompt(&mut self, il: usize, nt: usize, picks: impl IntoIterator<Item = usize>) {
+        if quiet() { return; }
         let mut n = 0;
         let r = il * self.per_layer..(il + 1) * self.per_layer;
         for e in picks { self.entries[r.start + e].prompt += 1.0; n += 1; }
@@ -126,6 +134,7 @@ impl Usage {
 
     /// Count the experts that `nt` tokens picked in layer `il`, one item a use.
     pub(crate) fn observe(&mut self, il: usize, nt: usize, picks: impl IntoIterator<Item = usize>) {
+        if quiet() { return picks.into_iter().for_each(drop); }
         let swapped = self.aging.prompt == 0.0;
         if swapped && nt >= self.aging.chunk { return self.observe_prompt(il, nt, picks); }
         // Where RAM is the fastest tier a long prompt fills the history in full.
@@ -162,6 +171,7 @@ impl Usage {
 
     /// After a chunk of `nt` tokens. Whether the statistics are due for a new placement; `age` follows it.
     pub(crate) fn advance(&mut self, nt: usize) -> bool {
+        if quiet() { return false; }
         self.changed(nt);
         if self.aging.prompt == 0.0 {
             // A prompt chunk places experts at once and lets nothing fade.
@@ -187,6 +197,7 @@ impl Usage {
     }
 
     pub(crate) fn fade(&mut self) {
+        if quiet() { return; }
         for item in &mut self.entries {
             item.recent *= self.aging.recent;
             item.history *= self.aging.history;

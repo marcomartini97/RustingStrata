@@ -216,7 +216,7 @@ fn q8_multi_slot_matches_single() {
     set_kv_mode(None);
     assert_eq!(gpu.kv_words(64, 64), 34);
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village"]
         .iter().map(|s| tok.encode(s).unwrap()).collect();

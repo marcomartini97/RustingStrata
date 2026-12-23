@@ -3,7 +3,7 @@
 //! expert is; the rest (cache lookups, staging, the CPU/GPU balance, summing) is here.
 use crate::deepseek::mat::{self, Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::swiglu_clamp;
-use crate::{experts::{tune::Share, Cache, Fetched, Plan, Stack, Table}, gguf::Gguf, ops::{sigmoid, silu, situ_glu}};
+use crate::{experts::{tune::{Cost, Share}, Cache, Fetched, Plan, Stack, Table}, gguf::Gguf, ops::{sigmoid, silu, situ_glu}};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::{cell::Cell, collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}, time::Instant};
@@ -77,12 +77,10 @@ pub fn route_sigmoid(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, sc
     idx.into_iter().map(|i| (i, if norm { probs[i] / sum } else { probs[i] } * scale)).collect()
 }
 
-/// The CPU's share of the experts missing from VRAM: one for the decode steps, one a layer for the prompt chunks. Each
-/// follows the times of the two sides, so a machine with many cores leans on the CPU and one with a fast card on the
-/// GPU. `--cpu-frac` fixes it; 0 (also `--fixed-experts`) runs every expert on the GPU, the same numerics on every run.
+/// The CPU's share of the experts missing from VRAM, for the decode steps and for the prompt chunks. `--cpu-frac` fixes it; 0 (also `--fixed-experts`) runs every expert on the GPU, the same numerics on every run.
 pub struct Balance {
     step: Share,
-    chunk: Vec<Share>,
+    chunk: Share,
     /// Which experts are in VRAM and RAM.
     cache: Option<Arc<Cache>>,
     /// The layer that ran last and the tokens of its chunk.
@@ -104,7 +102,7 @@ impl Balance {
     }
 
     /// For experts that stay where they are.
-    pub fn uncached(n_layer: usize) -> Self { Balance { step: Share::new(0.5), chunk: vec![Share::new(0.5); n_layer], cache: None, last: Cell::new(None) } }
+    pub fn uncached(n_layer: usize) -> Self { Balance { step: Share::new("decoding", 0.5, 8 * n_layer), chunk: Share::new("prompts", 0.5, n_layer), cache: None, last: Cell::new(None) } }
 
     /// Before layer `il` looks for the experts that `nt` tokens picked: counts them and, when a new chunk begins, lets
     /// the cache follow the last one. No slot changes while the result lives.
@@ -122,13 +120,17 @@ impl Balance {
     }
 
     /// How many of `missing` experts the CPU takes in this layer, and whether that is fixed.
-    pub(crate) fn on_cpu(&self, il: usize, nt: usize, missing: usize) -> (usize, bool) {
-        let (share, fixed) = self.share(il, nt).get();
+    pub(crate) fn on_cpu(&self, nt: usize, missing: usize) -> (usize, bool) {
+        let (share, fixed) = self.share(nt).get();
         ((share * missing as f32).round() as usize, fixed)
     }
-    /// The seconds each side of a layer with missing experts took.
-    pub(crate) fn took(&self, il: usize, nt: usize, gpu: f32, cpu: f32) { self.share(il, nt).follow(gpu, cpu) }
-    fn share(&self, il: usize, nt: usize) -> &Share { if nt <= STEP { &self.step } else { &self.chunk[il] } }
+    /// The seconds each side of a layer took, whose missing experts have `uses` in the chunk.
+    pub(crate) fn took(&self, nt: usize, uses: usize, gpu: f32, cpu: f32) {
+        // The rest of a prompt costs more per use than a full chunk.
+        if nt > STEP && nt < 64 { return; }
+        self.share(nt).took(Cost { secs: gpu.max(cpu), units: uses as f32, gpu, cpu })
+    }
+    fn share(&self, nt: usize) -> &Share { if nt <= STEP { &self.step } else { &self.chunk } }
 
     /// The bytes of experts outside VRAM. `uses`: tokens that picked each.
     pub(crate) fn fetch(&self, il: usize, nt: usize, experts: &[(usize, usize)]) -> Fetched<'_> {
@@ -154,8 +156,7 @@ impl std::fmt::Display for Balance {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         use std::sync::atomic::Ordering::Relaxed;
         let ex = &mat::EX_LOOKUPS;
-        let mean = self.chunk.iter().map(Share::now).sum::<f32>() / self.chunk.len().max(1) as f32;
-        write!(f, "expert cache hit {} miss {}, cpu share {:.2} (prompt chunks {mean:.2})", ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.step.now())
+        write!(f, "expert cache hit {} miss {}, cpu share {:.2} (prompt chunks {:.2})", ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.step.now(), self.chunk.now())
     }
 }
 
@@ -203,7 +204,8 @@ impl<'a> Experts<'a> {
         let n_miss = miss.len();
         miss.sort_by_key(|e| uses[e].len());
         let fetched = bal.fetch(il, nt, &miss.iter().map(|&e| (e, uses[&e].len())).collect::<Vec<_>>());
-        let (n_cpu, fixed) = bal.on_cpu(il, nt, n_miss);
+        let (n_cpu, fixed) = bal.on_cpu(nt, n_miss);
+        let missing = miss.iter().map(|e| uses[e].len()).sum();
         miss.truncate(n_cpu);
         let (cpu, gpu): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| miss.contains(&f.0));
         let cpu: Vec<Job> = cpu.into_iter().map(|(e, _)| (Some(e), self.each(|m| fetched.of(m.expert_host(e, self.n))))).collect();
@@ -223,7 +225,7 @@ impl<'a> Experts<'a> {
         };
         let ((mut mix, tg), (b, tc)) = crate::overlap::join(on_gpu, on_cpu);
         for (a, b) in mix.iter_mut().zip(&b) { *a += b; }
-        if !fixed && n_miss > 0 { bal.took(il, nt, tg, tc); }
+        if !fixed && n_miss > 0 { bal.took(nt, missing, tg, tc); }
         (mix, ride.is_some())
     }
 }

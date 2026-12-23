@@ -81,9 +81,6 @@ struct CalibSetup {
     /// As `--pin` of the other commands.
     #[arg(long)]
     pin: bool,
-    /// As `--prefill-cpu` of the other commands.
-    #[arg(long)]
-    prefill_cpu: bool,
     /// As `--cpu-frac` of the other commands.
     #[arg(long, value_parser = parse_cpu_frac)]
     cpu_frac: Option<f64>,
@@ -109,7 +106,7 @@ impl CalibSetup {
         val("--host-share", self.host_share.map(|n| n.to_string()));
         val("--exl3-dense", self.exl3_dense.clone());
         val("--arena", self.arena.map(|on| if on { "on" } else { "off" }.into()));
-        for (flag, on) in [("--pin", self.pin), ("--prefill-cpu", self.prefill_cpu)] {
+        for (flag, on) in [("--pin", self.pin)] {
             if on { a.push(flag.to_string()); }
         }
         a
@@ -127,7 +124,6 @@ fn calib_setup(e: &Engine) -> CalibSetup {
         max_ram: (e.max_ram != 0).then_some(e.max_ram),
         arena: (!e.arena).then_some(false),
         pin: e.pin,
-        prefill_cpu: e.prefill_cpu,
         cpu_frac: e.cpu_frac,
         host_share: (e.host_share != 0).then_some(e.host_share),
         exl3_dense: e.exl3_dense.clone(),
@@ -551,9 +547,6 @@ enum Cmd {
         /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
-        /// CPU share values (0 to 1) for missed MoE experts to search alongside `auto`, comma-separated. [default: 0,0.25,0.5,0.75,1]
-        #[arg(long, value_delimiter = ',', value_parser = parse_cpu_frac)]
-        cpu_frac_values: Option<Vec<f64>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
         task: Vec<String>,
@@ -1203,7 +1196,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             print_bench_build();
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
-                         samples, reps, warmup, pp, tg, chunk_values, cpu_frac_values, task, seed,
+                         samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, pretty);
             term::live(false, interval, pretty, graph);
@@ -1233,10 +1226,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            settings.prefill_cpu = setup.prefill_cpu;
-            settings.cpu_frac_pinned = setup.cpu_frac.is_some();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
-            if let Some(v) = cpu_frac_values { settings.cpu_frac_values = v; }
             settings.threads_values = threads_to_search(setup.threads, physical_cores());
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
@@ -1932,7 +1922,7 @@ fn bench<A: Arch>(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let traffic = total.bytes > 0;
     write_bench_json(json_out, &meta, &results, expert.as_ref(), |v| {
         v["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
-        if backend == "cpu" { (v["fast_cpu"], v["threads"]) = (json!(engine.fast_cpu()), json!(rayon::current_num_threads())); }
+        if backend == "cpu" { v["threads"] = json!(rayon::current_num_threads()); }
         if traffic && let Some(rows) = v["results"].as_array_mut() {
             for (row, reads) in rows.iter_mut().zip(details) { row["decode_traffic"] = reads; }
         }
@@ -1958,12 +1948,6 @@ struct CalibSettings {
     pp: Vec<usize>,
     tg: usize,
     chunk_values: Vec<usize>,
-    /// Candidate fixed CPU shares (`0..=1`) searched alongside `auto` on MoE models.
-    cpu_frac_values: Vec<f64>,
-    /// Whether `--prefill-cpu` is enabled (needed for main-engine MoE models to split prefill experts).
-    prefill_cpu: bool,
-    /// Whether `--cpu-frac` was explicitly pinned (skips searching `cpu_frac`, like a pinned `--threads`).
-    cpu_frac_pinned: bool,
     /// The default chunk failed its baseline (a small card cannot hold its prefill buffer, and a `--chunk` given on
     /// the command line is not halved the way the default is): the smaller chunks cannot tie it and are searched.
     small_chunks: bool,
@@ -1988,9 +1972,6 @@ impl CalibSettings {
             model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096],
-            cpu_frac_values: vec![0.0, 0.25, 0.5, 0.75, 1.0],
-            prefill_cpu: false,
-            cpu_frac_pinned: false,
             small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
@@ -2114,9 +2095,6 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
     if let Some(t) = knobs.i("threads").filter(|&t| t > 0) { args.extend(["--threads".into(), t.to_string().into()]); }
-    if let Some(f) = knobs.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
-        args.extend(["--cpu-frac".into(), format_cpu_frac(f).into()]);
-    }
     if let Some(p) = &settings::get().ple { args.extend(["--ple".into(), p.as_os_str().to_os_string()]); }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
@@ -2236,52 +2214,6 @@ fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> anyhow::Result<(Vec<
     }
 }
 
-/// Whether the model has routed MoE experts (`{arch}.expert_count > 0`) without Hadamard rotation.
-fn model_is_moe(g: &Gguf) -> bool {
-    let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-    g.get(&format!("{arch}.expert_count")).ok().and_then(|v| v.as_u64()).unwrap_or(0) > 0
-        && !g.meta.keys().any(|k| k.starts_with("prism.hadamard."))
-}
-
-/// Sentinel knob value for `cpu_frac` meaning `auto` (the engine's built-in adaptive or default split).
-const CPU_FRAC_AUTO: f64 = -1.0;
-
-/// Whether `arch` honors a CPU/GPU expert split (`--cpu-frac`) during GPU prefill.
-/// Own-arch MoE models with a hybrid expert path always split missed experts; main-engine MoE models only
-/// do so when `--prefill-cpu` is enabled (otherwise every missed prefill expert runs on the GPU).
-fn arch_supports_cpu_frac(arch: &str, is_moe: bool, prefill_cpu: bool) -> bool {
-    if !is_moe { return false; }
-    if !rusting_strata::qwen::runs(arch) {
-        matches!(arch,
-            "deepseek41"
-            | rusting_strata::nemochonk::ARCH
-            | rusting_strata::hy4::ARCH
-            | rusting_strata::kolibri::ARCH
-            | rusting_strata::gigachat4::ARCH
-            | rusting_strata::inkling2::ARCH
-            | rusting_strata::inkling2::ARCH_RUNS
-        )
-    } else {
-        prefill_cpu
-    }
-}
-
-/// Candidate `cpu_frac` values to search: `auto` (`CPU_FRAC_AUTO`) first as the baseline, followed by the
-/// deduplicated sorted `0..=1` fractions from `s.cpu_frac_values`. `None` when pinned or unsupported.
-fn cpu_frac_candidates(arch: &str, s: &CalibSettings, is_moe: bool) -> Option<Vec<f64>> {
-    if s.cpu_frac_pinned || !arch_supports_cpu_frac(arch, is_moe, s.prefill_cpu) { return None; }
-    let mut vals: Vec<f64> = s.cpu_frac_values.iter().copied()
-        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-        .map(|v| (v * 100.0).round() / 100.0)
-        .collect();
-    vals.sort_by(|a, b| a.total_cmp(b));
-    vals.dedup();
-    if vals.is_empty() { return None; }
-    let mut out = Vec::with_capacity(vals.len() + 1);
-    out.push(CPU_FRAC_AUTO);
-    out.extend(vals);
-    Some(out)
-}
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
@@ -2379,15 +2311,6 @@ fn set_calibrated_threads(v: &mut serde_json::Value, knobs: &Knobs) {
     }
 }
 
-/// The `cpu_frac` of a calibration file: the winning fixed split in `0..=1`, or absent when `auto` won or the run
-/// did not search it. A stale value from an earlier run must not outlive an `auto` win or a pinned `--cpu-frac`.
-fn set_calibrated_cpu_frac(v: &mut serde_json::Value, knobs: &Knobs) {
-    match knobs.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
-        Some(f) => v["cpu_frac"] = json!((f * 100.0).round() / 100.0),
-        None => { if let Some(o) = v.as_object_mut() { o.remove("cpu_frac"); } }
-    }
-}
-
 /// The thread count the pass after the search picks: the best candidate other than `all` (every physical core, the
 /// engine's own default), when its score beats that of `all` by [`calibrate::MIN_GAIN`]. Else none: all cores stay.
 fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
@@ -2429,10 +2352,9 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
 }
 
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
-/// speed knobs to be silently changed by a calibration. Own-arch models search their chunk (when supported) and
-/// CPU/GPU expert split (on hybrid MoE models); main-engine models also search MTP drafts and the short-prompt
-/// threshold, plus `cpu_frac` when `--prefill-cpu` is enabled on an MoE model.
-fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool, is_moe: bool) -> Vec<KnobSpec> {
+/// speed knobs to be silently changed by a calibration. The other models search their chunk (when supported); main-engine models also search MTP drafts and the short-prompt
+/// threshold. The CPU's share of the experts finds its value by itself while the model runs.
+fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = !rusting_strata::qwen::runs(arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
@@ -2450,9 +2372,6 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool, is_moe: bool) -> Ve
         debug_assert!(short.contains(&32.0));
         space.push(KnobSpec::new("mtp", mtp, false));
         space.push(KnobSpec::new("short", short, false));
-    }
-    if let Some(fracs) = cpu_frac_candidates(arch, s, is_moe) {
-        space.push(KnobSpec::new("cpu_frac", fracs, false));
     }
     space
 }
@@ -2501,7 +2420,6 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
             "chunk" => default_chunk,
             "short" => 32.0,
             "mtp" => 0.0,
-            "cpu_frac" => CPU_FRAC_AUTO,
             _ => s.values.first().copied().unwrap_or(0.0),
         };
         k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
@@ -2582,7 +2500,6 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["arch"] = json!(arch);
     for k in ["chunk", "mtp", "short"] { set_calibrated_int(&mut v, &best.knobs, k); }
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
-    set_calibrated_cpu_frac(&mut v, &best.knobs); // read back by `serve`/`bench`/`chat`/`generate` for --cpu-frac
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -2642,10 +2559,8 @@ fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Opti
     (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
 }
 
-fn format_knob_value(name: &str, v: f64) -> String {
-    if name == "cpu_frac" {
-        if v < 0.0 { "auto".into() } else { format_cpu_frac(v) }
-    } else if v.fract() == 0.0 {
+fn format_knob_value(v: f64) -> String {
+    if v.fract() == 0.0 {
         format!("{v:.0}")
     } else {
         format!("{v:.2}")
@@ -2664,8 +2579,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         None => s,
     };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
-    let is_moe = model_is_moe(&g);
-    let mut space = build_space(&arch, s, has_mtp, is_moe);
+    let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
@@ -2674,7 +2588,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
-    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format_knob_value(&k.name, *v)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format_knob_value(*v)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
@@ -2699,7 +2613,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
     if let Some(e) = &failed {
         say!("warning: baseline failed: {e}");
-        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp, is_moe);
+        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp);
         if wider.first().map(|k| &k.values) != space.first().map(|k| &k.values) {
             say!("the default chunk did not run, so the smaller chunks are searched too");
             space = wider;
@@ -2739,10 +2653,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let mut set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
-        if let Some(f) = k.get("cpu_frac").filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) {
-            set.push(("cpu_frac", format_cpu_frac(f)));
-        }
+        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
         if !set.is_empty() {
             std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
             say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
@@ -2840,8 +2751,6 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     s.ctx = engine.ctx;
     s.kv = engine.kv.clone();
     s.extra = calib_setup(&engine).args();
-    s.prefill_cpu = engine.prefill_cpu;
-    s.cpu_frac_pinned = engine.cpu_frac.is_some();
     s.backend = engine.backend.clone();
     s.device = engine.device.clone();
     s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
@@ -4244,27 +4153,14 @@ mod bench_tests {
     use std::path::Path;
 
     #[test]
-    fn cpu_inference_loader_selects_requested_numerics() {
-        use super::{Cmd, Gguf, ops};
+    fn the_cpu_backend_loads_the_cpu_model() {
+        use super::{Cmd, Gguf};
         use rusting_strata::model::{Model, State};
         let Some(path) = std::env::var_os("STRATA_CPU_PARITY_MODEL") else { return };
         let g = Gguf::open(Path::new(&path)).unwrap();
-        let reference = Model::load(&g).unwrap();
-        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["rustingstrata", "bench", "--model", "fixture", "--backend", "reference"]).cmd else { unreachable!() };
-        let model = engine.load_inference_model(&g, None).unwrap();
-        let mut a = State::new(&reference.cfg);
-        let mut b = State::new(&model.cfg);
-        let mut token = 42;
-        for _ in 0..4 {
-            let want = reference.step(&mut a, token);
-            let got = model.step(&mut b, token);
-            assert_eq!(got, want, "CPU generation logits changed at step {}", b.pos);
-            token = ops::argmax(&want) as u32;
-        }
-        engine.backend = Some("cpu".into());
-        let fast = engine.load_inference_model(&g, None).unwrap();
-        let expected = Model::load_with_matvec(&g, None, &[], true).unwrap();
-        assert_eq!(fast.step(&mut State::new(&fast.cfg), token), expected.step(&mut State::new(&expected.cfg), token));
+        let Some(Cmd::Bench { engine, .. }) = Cli::parse_from(["rustingstrata", "bench", "--model", "fixture", "--backend", "cpu"]).cmd else { unreachable!() };
+        let (got, want) = (engine.load_inference_model(&g, None).unwrap(), Model::load(&g, None, &[]).unwrap());
+        assert_eq!(got.step(&mut State::new(&got.cfg), 42), want.step(&mut State::new(&want.cfg), 42));
     }
 
     fn meta() -> BenchMeta<'static> {
@@ -4466,15 +4362,14 @@ mod calibrate_cli_tests {
     fn cli_parses_the_v2_calibration_flags() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--samples", "7", "--reps", "2",
-            "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048", "--cpu-frac-values", "0,0.5,1",
+            "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048",
             "--task", "user:prompts.txt", "--seed", "9", "--dry-run",
         ]).unwrap();
         match cli.cmd.unwrap() {
-            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, cpu_frac_values, task, seed, dry_run, sub, .. } => {
+            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, task, seed, dry_run, sub, .. } => {
                 assert_eq!((samples, reps, tg, seed), (7, 2, 16, 9));
                 assert_eq!(pp, vec![128, 512]);
                 assert_eq!(chunk_values, Some(vec![1024, 2048]));
-                assert_eq!(cpu_frac_values, Some(vec![0.0, 0.5, 1.0]));
                 assert_eq!(task, vec!["user:prompts.txt"]);
                 assert!(dry_run);
                 assert!(sub.is_none());
@@ -4482,7 +4377,6 @@ mod calibrate_cli_tests {
             _other => panic!("wrong command"),
         }
         assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
-        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--cpu-frac-values", "0.5,1.5"]).is_err(), "cpu_frac must stay in 0..=1");
     }
 
     #[test]
@@ -4523,7 +4417,7 @@ mod calibrate_cli_tests {
             "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
             "--ctx", "32768", "--kv", "turbo4-3", "--kv-host", "3",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
-            "--cpu-frac", "0.5", "--host-share", "4", "--arena", "off", "--pin", "--prefill-cpu",
+            "--cpu-frac", "0.5", "--host-share", "4", "--arena", "off", "--pin",
             "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
             "--mtp-model", "head.gguf",
         ]).unwrap();
@@ -4539,7 +4433,7 @@ mod calibrate_cli_tests {
         assert_eq!(s.extra, [
             "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
             "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
-            "--arena", "off", "--pin", "--prefill-cpu",
+            "--arena", "off", "--pin",
         ]);
 
         // Every forwarded flag must round-trip cleanly through `bench_sample_args` into `Cmd::Bench`.
@@ -4555,7 +4449,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.max_ram, 8192);
         assert_eq!(bench.cpu_frac, Some(0.5));
         assert_eq!(bench.host_share, 4);
-        assert!(!bench.arena && bench.pin && bench.prefill_cpu);
+        assert!(!bench.arena && bench.pin);
         assert_eq!(bench.backend.as_deref(), Some("vulkan"));
         assert_eq!(bench.device, vec![1, 0]);
         // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split`.
@@ -4752,7 +4646,7 @@ mod calibrate_cli_tests {
     fn threads_are_not_a_knob_of_the_search() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         s.threads_values = vec![3, 4, 5, 6];
-        let space = build_space("qwen35moe", &s, true, true);
+        let space = build_space("qwen35moe", &s, true);
         assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short"]);
         assert_eq!(baseline_knobs(&space, "qwen35moe").i("threads"), None);
     }
@@ -4793,105 +4687,45 @@ mod calibrate_cli_tests {
     #[test]
     fn knob_space_is_only_chunk_mtp_and_short() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let main = build_space("qwen35moe", &s, true, true);
+        let main = build_space("qwen35moe", &s, true);
         let names: Vec<_> = main.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(names, vec!["chunk", "mtp", "short"]);
         let base = baseline_knobs(&main, "qwen35moe");
         assert_eq!((base.i("chunk"), base.i("mtp"), base.i("short")), (Some(4096), Some(0), Some(32)));
 
         // No MTP head: don't spend samples on drafts that the engine cannot use.
-        let no_head = build_space("qwen35moe", &s, false, true);
+        let no_head = build_space("qwen35moe", &s, false);
         assert_eq!(no_head[1].values, vec![0.0]);
 
-        // Own-arch hybrid MoE models search chunk (when supported) and cpu_frac.
-        let own = build_space("inkling2_loop", &s, false, true);
-        assert_eq!(own.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["chunk", "cpu_frac"]);
-        // Own-arch models without a hybrid CPU/GPU split keep chunk only.
-        let gemma = build_space("gemma4", &s, false, true);
+        // The other models search their chunk only.
+        let gemma = build_space("gemma4", &s, false);
         assert_eq!(gemma.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["chunk"]);
-    }
-
-    #[test]
-    fn cpu_frac_knob_covers_hybrid_moe_and_respects_pinning() {
-        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
-        // Main-engine MoE adds cpu_frac only when --prefill-cpu is enabled.
-        assert!(!build_space("qwen35moe", &s, true, true).iter().any(|k| k.name == "cpu_frac"));
-        s.prefill_cpu = true;
-        let qwen = build_space("qwen35moe", &s, true, true);
-        assert_eq!(qwen.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short", "cpu_frac"]);
-        assert_eq!(qwen.last().unwrap().values, [CPU_FRAC_AUTO, 0.0, 0.25, 0.5, 0.75, 1.0]);
-        let base = baseline_knobs(&qwen, "qwen35moe");
-        assert_eq!(base.get("cpu_frac"), Some(CPU_FRAC_AUTO));
-        assert!(base.label().contains("cpu_frac=auto"), "{}", base.label());
-        // Dense main-engine model never searches cpu_frac even with --prefill-cpu.
-        assert!(!build_space("qwen3", &s, false, false).iter().any(|k| k.name == "cpu_frac"));
-
-        // NemoChonk and DeepSeek have no chunk knob, so cpu_frac is their search knob.
-        for arch in ["deepseek41", rusting_strata::nemochonk::ARCH] {
-            let space = build_space(arch, &s, false, true);
-            assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["cpu_frac"], "{arch}");
-            assert_eq!(baseline_knobs(&space, arch).get("cpu_frac"), Some(CPU_FRAC_AUTO));
-        }
-
-        // Pinning --cpu-frac removes cpu_frac from the search space.
-        s.cpu_frac_pinned = true;
-        assert!(!build_space("qwen35moe", &s, true, true).iter().any(|k| k.name == "cpu_frac"));
-        assert!(build_space("deepseek41", &s, false, true).is_empty());
-        assert!(build_space(rusting_strata::nemochonk::ARCH, &s, false, true).is_empty());
-
-        // Custom --cpu-frac-values deduplicates, sorts, and keeps auto as baseline.
-        s.cpu_frac_pinned = false;
-        s.cpu_frac_values = vec![0.8, 0.2, 0.8, 0.5];
-        assert_eq!(cpu_frac_candidates(rusting_strata::nemochonk::ARCH, &s, true), Some(vec![CPU_FRAC_AUTO, 0.2, 0.5, 0.8]));
-    }
-
-    #[test]
-    fn cpu_frac_args_json_and_env_helpers_handle_auto_and_fixed() {
-        let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let mut k = Knobs::default();
-        k.set("cpu_frac", CPU_FRAC_AUTO);
-        let auto_args = bench_sample_args(&s, &k, &[128], 1, Path::new("out.json"), None);
-        assert!(!auto_args.iter().any(|a| a == "--cpu-frac"), "auto must omit --cpu-frac");
-
-        k.set("cpu_frac", 0.5);
-        let fixed_args = bench_sample_args(&s, &k, &[128], 1, Path::new("out.json"), None);
-        let pos = fixed_args.iter().position(|a| a == "--cpu-frac").expect("fixed must emit --cpu-frac");
-        assert_eq!(fixed_args[pos + 1], "0.5");
-
-        // JSON persistence: fixed values are written; auto/absent removes stale values.
-        let mut v = json!({"chunk": 2048, "cpu_frac": 0.75});
-        k.set("cpu_frac", CPU_FRAC_AUTO);
-        set_calibrated_cpu_frac(&mut v, &k);
-        assert!(v.get("cpu_frac").is_none());
-        k.set("cpu_frac", 0.25);
-        set_calibrated_cpu_frac(&mut v, &k);
-        assert_eq!(v["cpu_frac"], 0.25);
     }
 
     #[test]
     fn chunks_larger_than_the_context_are_dropped() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         s.ctx = 2048;
-        let space = build_space("qwen35moe", &s, true, true);
+        let space = build_space("qwen35moe", &s, true);
         let chunks = &space[0].values;
         assert!(chunks.iter().all(|&c| c <= 2048.0), "{chunks:?}");
         assert!(!chunks.contains(&4096.0));
         assert!(!chunks.is_empty());
         s.ctx = 4096;
-        assert!(build_space("qwen35moe", &s, true, true)[0].values.contains(&4096.0));
+        assert!(build_space("qwen35moe", &s, true)[0].values.contains(&4096.0));
     }
 
     #[test]
     fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         (s.pp, s.ctx) = (vec![512], 8192);
-        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
         (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
-        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
-        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
         (s.pp, s.small_chunks) = (vec![512], true);
-        assert_eq!(build_space("qwen35moe", &s, true, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
     }
 
     #[test]
@@ -4921,21 +4755,20 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
                              ("inkling2_loop", 256), ("inkling2", 256), ("qwen35moe", 4096)] {
-            let space = build_space(arch, &s, true, true);
+            let space = build_space(arch, &s, true);
             let base = baseline_knobs(&space, arch);
             assert_eq!(base.i("chunk"), Some(want), "{arch}");
             assert!(space[0].values.contains(&(want as f64)), "{arch} baseline must be searchable");
         }
-        // DeepSeek has no chunk knob; its only knob is cpu_frac (empty when pinned or non-MoE).
-        assert_eq!(build_space("deepseek41", &s, true, true).iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["cpu_frac"]);
-        assert!(build_space("deepseek41", &s, true, false).is_empty());
+        // DeepSeek sizes its chunks itself: nothing to search.
+        assert!(build_space("deepseek41", &s, true).is_empty());
         assert_eq!(arch_default_chunk("deepseek41"), None);
     }
 
     #[test]
     fn inkling_chunks_larger_than_its_gpu_cap_are_not_searched() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let space = build_space("inkling2_loop", &s, false, true);
+        let space = build_space("inkling2_loop", &s, false);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
@@ -4997,14 +4830,14 @@ mod calibrate_cli_tests {
     #[test]
     fn short_candidates_cross_the_workload_depths() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
-        let space = build_space("qwen35moe", &s, true, true);
+        let space = build_space("qwen35moe", &s, true);
         let short = &space.last().unwrap().values;
         assert_eq!(short, &vec![32.0, 129.0, 513.0, 2049.0]);
         // Every threshold above its depth makes that workload take the short path; none is inert.
         for &pp in &s.pp { assert!(short.iter().any(|&t| t > pp as f64 && t <= (pp + 1) as f64)); }
         let mut deep = CalibSettings::new(PathBuf::from("m.gguf"));
         deep.pp = vec![512, 4096, 16384];
-        assert_eq!(build_space("qwen35moe", &deep, true, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
+        assert_eq!(build_space("qwen35moe", &deep, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
     }
 
     #[test]

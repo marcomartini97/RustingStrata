@@ -7,7 +7,7 @@ fn gpu_forward_matches_cpu_reference() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is").unwrap();
     let mut st = State::new(&m.cfg);
@@ -54,7 +54,7 @@ fn prefill_matches_reference() {
     rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type safety, \
                 and concurrency. It enforces memory safety, meaning that all references point to valid memory, without \
@@ -118,7 +118,7 @@ fn mtp_draft_matches_reference() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
     draft_matches_reference(&m, &Tokenizer::from_gguf(&g).unwrap());
 }
@@ -155,7 +155,7 @@ fn mtp_draft_after_prefill_matches_reference() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
     let ids = Tokenizer::from_gguf(&g).unwrap().encode("The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is").unwrap();
     for (bk, gpu) in common::backends() {
@@ -184,7 +184,7 @@ fn verify_matches_steps() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
@@ -226,7 +226,7 @@ fn verify_rows_any_chunking() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is Paris, the capital of Spain is Madrid, and the capital of Italy is Rome.").unwrap();
     for (bk, gpu) in common::backends() {
@@ -250,7 +250,7 @@ fn mtp_spec_matches_greedy() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
     spec_matches_greedy(&m, &Tokenizer::from_gguf(&g).unwrap());
 }
@@ -265,7 +265,7 @@ fn qwen4exp_mtp_matches() {
     let (p, a) = (d.join("Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf"), d.join("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"));
     if !p.exists() || !a.exists() { return }
     let (g, ag) = (Gguf::open(&p).unwrap(), Gguf::open(&a).unwrap());
-    let mut m = Model::load_with_aux(&g, Some(&ag), &[]).unwrap();
+    let mut m = Model::exact_with(&g, Some(&ag), &[]).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     draft_matches_reference(&m, &tok);
@@ -277,9 +277,11 @@ fn qwen4exp_mtp_matches() {
 #[test]
 fn qwen4_gpu_matches_cpu() {
     let _gpu = common::gpu_lock();
+    // Where an expert runs changes its rounding.
+    rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
     let mut st = State::new(&m.cfg);
@@ -312,7 +314,7 @@ fn qwen4_image_prompt_after_cached_system_prompts() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let enc = |s: &str| tok.encode(s).unwrap();
     let (a, b) = (enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n"), enc("<|im_start|>system\nYou are a pirate.<|im_end|>\n"));
@@ -348,7 +350,7 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let enc = |s: &str| tok.encode(s).unwrap();
     let sys = enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n");
@@ -384,9 +386,11 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
 #[test]
 fn qwen4_slots_match_single() {
     let _gpu = common::gpu_lock();
+    // Where an expert runs changes its rounding.
+    rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let long = "The river bends twice before the old mill, where the miller keeps a ledger of every sack of grain. ".repeat(110);
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", long.as_str()].iter().map(|s| tok.encode(s).unwrap()).collect();
@@ -448,7 +452,7 @@ fn qwen4_max_rows_match_single() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let n = rusting_strata::gpu_model::step_rows_max();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village", "2 + 2 =",
@@ -545,7 +549,7 @@ fn hybrid_spec_matches_greedy() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
@@ -596,7 +600,7 @@ fn rollback_matches_step() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
@@ -625,7 +629,7 @@ fn prefill_cached_reuses_history() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
@@ -735,7 +739,7 @@ fn reply_kept_for_next_turn() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
@@ -841,7 +845,7 @@ fn prompt_cache_file_survives_a_reload() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let enc = |s: &str| tok.encode(s).unwrap();
     let a = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
@@ -889,7 +893,7 @@ fn qwen4exp_gpu_matches_cpu() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf");
     if !p.exists() { return }
     let g = Gguf::open(p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
     let mut st = State::new(&m.cfg);
@@ -928,7 +932,7 @@ fn split_matches_single() {
     rusting_strata::settings::update(|s| s.expert_mb = Some(0));
     for p in models.into_iter().flatten().filter(|p: &std::path::PathBuf| p.exists()) {
         let g = Gguf::open(&p).unwrap();
-        let m = Model::load(&g).unwrap();
+        let m = Model::exact(&g).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
         for bk in ["cuda", "vulkan"] {
@@ -993,7 +997,7 @@ fn qwen4exp_qsa_gpu_matches_cpu() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf");
     if !p.exists() { return }
     let g = Gguf::open(p).unwrap();
-    let mut m = Model::load(&g).unwrap();
+    let mut m = Model::exact(&g).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \
@@ -1034,7 +1038,7 @@ fn slots_match_single() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there"]
         .iter().map(|s| tok.encode(s).unwrap()).collect();
@@ -1164,7 +1168,7 @@ fn gpu_image_prefill_matches_cpu() {
     // measured 4.9% or 7.25% of the range). Put back when the test ends, so later tests keep their own placement.
     let _fixed = common::Set::new(&_gpu, |s| s.fixed_experts = true);
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let proj = rusting_strata::vision::VisionProjector::open(&mm).unwrap();
     let img = image::RgbImage::from_pixel(128, 128, image::Rgb([200, 0, 0]));
@@ -1248,7 +1252,7 @@ fn batch_matches_single() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
@@ -1305,7 +1309,7 @@ fn batch_speed() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     for (bk, gpu) in common::backends() {
         let mut gm = GpuModel::load_slots(&m, gpu, 4096, 128, 512 << 20, 128).unwrap();
         if gm.batch_cap() == 0 { continue; }
@@ -1338,7 +1342,7 @@ fn slot_kv_grows() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if m.cfg.is_moe() { return eprintln!("SKIP: MoE slots keep the whole context"); }
     // Slot 0 grows to 1024 in its prefill and to 2048 while decoding; slot 1 grows to 1024 while decoding.
     let ids = |n: usize, k: u32| -> Vec<u32> { (0..n as u32).map(|i| 100 + (i * 7919 + k) % 20000).collect() };
@@ -1378,7 +1382,7 @@ fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
@@ -1433,7 +1437,7 @@ fn prefill_slots_matches_single() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there lived",
                                   "2 + 2 ="].iter().map(|s| tok.encode(s).unwrap()).collect();
@@ -1483,7 +1487,7 @@ fn vram_reserve_shrinks_and_regrows_the_expert_cache() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     if !m.cfg.is_moe() { return eprintln!("SKIP: not a MoE model"); }
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("The capital of France is").unwrap();
@@ -1552,14 +1556,14 @@ fn gpu_lora_matches_cpu_reference() {
     rusting_strata::settings::update(|s| s.fixed_experts = true);
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load(&g).unwrap();
+    let m = Model::exact(&g).unwrap();
     let c = &m.cfg;
     let Some(name) = (0..c.n_layer).rev().map(|i| format!("blk.{i}.ffn_down_exps.weight")).find(|n| m.w.get(n).is_ok()) else {
         eprintln!("SKIP: no routed experts");
         return;
     };
     let lp = lora_file(&[(name, c.n_ff_exp, c.n_embd, c.n_expert)], 4, 0.05, 3.0);
-    let ml = Model::load_with_lora(&g, &[(lp.to_str().unwrap().to_string(), 1.0)]);
+    let ml = Model::exact_with(&g, None, &[(lp.to_str().unwrap().to_string(), 1.0)]);
     std::fs::remove_file(&lp).ok();
     let ml = ml.unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -1608,7 +1612,7 @@ fn qwen4_dflash2_matches_greedy() {
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let aux = Gguf::open(std::path::Path::new(&path)).unwrap();
-    let m = Model::load_with_aux(&g, Some(&aux), &[]).unwrap();
+    let m = Model::exact_with(&g, Some(&aux), &[]).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode("Write a Rust function that sorts an array of integers.\n```rust\nfn sort").unwrap();
     for (bk, gpu) in common::backends() {
