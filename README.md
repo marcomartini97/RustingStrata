@@ -127,6 +127,7 @@ know. The ones that matter most:
 | `--kv q8` | K/V cache format: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo3`, `turbo2`, or a pair such as `f16-q8`. |
 | `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |
 | `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM, from `0` (all on the GPU) to `1`. Without it, the share is timed during warm-up and now and then while running, and the fastest one is kept. A changed share changes rounding, so fix it for repeatable replies. |
+| `--dense-quant q4_k` | Convert the 8-bit dense weights to `q6_k`, `q5_k` or `q4_k` while loading: faster replies and more VRAM for experts, for a little quality. |
 | `--mtp N`, `--mtp-model FILE`, `--draft-model FILE`, `--spec-type` | Speculative decoding. |
 | `--vram-margin MB`, `--expert-mb MB`, `--cache-ram MB` | VRAM left free; most VRAM for experts (all that is free by default; the Qwen family needs a fixed `--chunk` with it); RAM for parked conversations. |
 | `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |

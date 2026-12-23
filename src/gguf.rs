@@ -463,6 +463,37 @@ impl Gguf {
         Ok(())
     }
 
+    /// Converts the Q8_0 matrices a token reads in full (not the routed experts, nor the embedding tables, which are read
+    /// by the row) to a smaller format, `id` as in a GGUF. The bytes of the file are not needed after that.
+    pub fn shrink_dense(&mut self, id: u32) -> anyhow::Result<()> {
+        let (from, ty) = (GgmlType::Q8_0, GgmlType::from_u32(id)?);
+        let names: Vec<String> = self.tensors.values().filter(|t| {
+            GgmlType::from_u32(t.ty).is_ok_and(|t| t == from) && t.name.ends_with(".weight") && !t.name.contains("_exps") && !t.name.contains("embd")
+                && t.dims.len() >= 2 && t.dims[2..].iter().all(|&d| d == 1) && t.dims[0] % 256 == 0 && t.dims[1] > 1
+        }).map(|t| t.name.clone()).collect();
+        let (t0, mut old, mut data) = (std::time::Instant::now(), 0, Vec::new());
+        let mut at = Vec::with_capacity(names.len());
+        for n in &names {
+            let t = &self.tensors[n];
+            let (cols, rows, bytes) = (t.dims[0] as usize, t.dims[1] as usize, self.bytes(t));
+            let stride = from.row_bytes(cols as u64);
+            at.push(data.len() as u64);
+            data.extend(crate::quant::kquant::encode(ty, rows, cols, |r, x| crate::quant::dequant_row(from, &bytes[r * stride..][..stride], x)));
+            data.resize(data.len().next_multiple_of(64), 0);
+            old += bytes.len();
+            crate::weights::give_back(bytes);
+        }
+        if names.is_empty() { crate::say!("--dense-quant: this model has no 8-bit (Q8_0) dense weights to convert"); return Ok(()); }
+        crate::say!("dense weights: {} matrices from Q8_0 to {ty:?}, {} -> {} MiB, in {:.1} s", names.len(), old >> 20, data.len() >> 20, t0.elapsed().as_secs_f64());
+        for (n, at) in names.iter().zip(at) {
+            let t = self.tensors.get_mut(n).unwrap();
+            (t.ty, t.offset, t.file) = (id, at, self.files.len());
+        }
+        let path = self.files[0].0.1.clone();
+        self.files.push((Map(Bytes::Owned(data), path, false), 0));
+        Ok(())
+    }
+
     /// The file a tensor's data is in and the offset of the data in it.
     pub fn file_of(&self, t: &TensorInfo) -> (&Path, u64) {
         let (m, o) = &self.files[t.file];
@@ -1591,6 +1622,29 @@ mod tests {
     }
 
     /// A GGUF v3 file of F32 tensors of `bytes` bytes each, laid out in `order`, as `(name, bytes)`.
+    #[test]
+    fn shrink_dense_converts_only_full_reads() {
+        let (cols, rows) = (512, 6);
+        let x: Vec<f32> = (0..cols * rows).map(|i| ((i * 7919 % 1009) as f32 - 504.0) * 1e-3).collect();
+        let mut q8 = vec![0u8; rows * GgmlType::Q8_0.row_bytes(cols as u64)];
+        crate::strata_fmt::sk::quantize_q8_0(&x, &mut q8);
+        let t = |n: &str| (n.to_string(), vec![cols as u64, rows as u64], 8, std::borrow::Cow::Borrowed(&q8[..]));
+        let kept = ["token_embd.weight", "blk.0.ffn_up_exps.weight"];
+        let path = std::env::temp_dir().join(format!("strata-shrink-{}.gguf", std::process::id()));
+        write_gguf_file(&path, &[], 0, &[t(kept[0]), t(kept[1]), t("blk.0.attn_q.weight"), t("output.weight")]).unwrap();
+        let mut g = Gguf::open(&path).unwrap();
+        g.shrink_dense(12).unwrap();
+        for n in kept { assert!(g.tensors[n].ty == 8 && g.bytes(&g.tensors[n]) == &q8[..], "{n}"); }
+        for n in ["blk.0.attn_q.weight", "output.weight"] {
+            let (t, mut y) = (&g.tensors[n], vec![0f32; cols * rows]);
+            assert_eq!(t.ty, 12, "{n}");
+            for (y, b) in y.chunks_exact_mut(cols).zip(g.bytes(t).chunks_exact(GgmlType::Q4K.row_bytes(cols as u64))) { crate::quant::dequant_row(GgmlType::Q4K, b, y); }
+            assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 0.05), "{n}");
+        }
+        drop(g);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn write_gguf(path: &Path, tensors: &[(&str, usize)]) {
         let mut b = Vec::new();
         b.extend(b"GGUF");

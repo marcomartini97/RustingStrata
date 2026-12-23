@@ -196,6 +196,10 @@ pub struct Engine {
     /// (less VRAM; CUDA or CPU), `q8_0` converts them at load (faster decode) [default: native on CUDA, otherwise q8_0]
     #[arg(long, value_name = "native|q8_0", hide_possible_values = true, value_parser = ["native", "q8_0"])]
     pub exl3_dense: Option<String>,
+    /// Convert the model's 8-bit (Q8_0) dense weights to a smaller format at load: faster decode where VRAM bandwidth is
+    /// the limit, and more VRAM for experts, for some quality. Experts and embeddings keep their format [default: off]
+    #[arg(long, value_name = "q6_k|q5_k|q4_k", hide_possible_values = true, value_parser = ["q6_k", "q5_k", "q4_k"])]
+    pub dense_quant: Option<String>,
     /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
     /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
     /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
@@ -355,6 +359,9 @@ impl Engine {
             nemo_drafts: if self.parallel > 1 { 0 } else { self.mtp.unwrap_or(0).min(3) },
             exl3_dense: self.exl3_native()?,
         })?;
+        if let Some(q) = &self.dense_quant {
+            g.shrink_dense(match q.as_str() { "q6_k" => 14, "q5_k" => 13, _ => 12 })?;
+        }
         if kazet::is(&g) {
             self.ctx = crate::ctx_limit(kazet::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()

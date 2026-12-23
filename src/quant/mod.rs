@@ -1,6 +1,7 @@
 //! GGML block layouts and scalar reference dequantization.
 //! Ported from llama.cpp `ggml-quants.c` `dequantize_row_*` (MIT License, ggml authors).
 
+pub mod kquant;
 pub mod tables;
 pub mod tq_lut;
 
