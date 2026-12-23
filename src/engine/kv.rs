@@ -193,6 +193,38 @@ pub trait Sequence {
     }
 }
 
+/// The first rows of `N` host stores that only grow, copied to a GPU: the K, the V and what else an attention layer keeps
+/// a row of for each token. The host's rows stay the original. When a launch writes a token's rows on the card (`room`,
+/// `wrote`), the host has to get them too before the next `sync`.
+#[derive(Default)]
+pub(crate) struct CardRows<const N: usize> {
+    rows: usize,
+    /// There was no room: this text goes on without.
+    full: bool,
+}
+impl<const N: usize> CardRows<N> {
+    /// Upload the rows from `from` on of `stores`, which hold `n` each. `key`: `N` numbers from there on are this
+    /// layer's own. Returns where the stores are, None without room.
+    pub fn sync(&mut self, dev: &mut crate::deepseek::mat::dev::Dev, card: usize, key: usize, stores: [&[u8]; N], from: usize, n: usize) -> Option<[u64; N]> {
+        let from = self.rows.min(from);
+        let mut at = [0; N];
+        let placed = !self.full && (0..N).all(|i| dev.rows_on(card, key + i, from, stores[i], stores[i].len() / n).map(|a| at[i] = a).is_some());
+        (self.rows, self.full) = (if placed { n } else { 0 }, !placed);
+        placed.then_some(at)
+    }
+    /// Where the stores are when the card has all `n` rows and room for one more, of `row` bytes each.
+    pub fn room(&self, dev: &crate::deepseek::mat::dev::Dev, key: usize, row: [usize; N], n: usize) -> Option<[u64; N]> {
+        if self.full || self.rows != n { return None; }
+        let mut at = [0; N];
+        (0..N).all(|i| dev.rows_room(key + i, (n + 1) * row[i]).map(|a| at[i] = a).is_some()).then_some(at)
+    }
+    /// Launches have written `n` more rows on the card.
+    pub fn wrote(&mut self, n: usize) { self.rows += n; }
+    /// Only the first `n` rows are still right.
+    pub fn cut(&mut self, n: usize) { self.rows = self.rows.min(n); }
+    pub fn full(&self) -> bool { self.full }
+}
+
 /// A copy on a device of something the sequence holds. A forked sequence makes its own.
 pub struct OnCard<T>(Option<T>);
 impl<T> Default for OnCard<T> { fn default() -> Self { OnCard(None) } }

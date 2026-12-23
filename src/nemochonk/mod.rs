@@ -72,7 +72,8 @@ struct Delta<'a> {
 #[derive(Clone)]
 struct Attention<'a> {
     prefix: OnCard<device::Prefix>,
-    mirror: OnCard<device::Mirror>,
+    /// Of a long text: the index, K and V rows.
+    mirror: OnCard<crate::engine::kv::CardRows<3>>,
     ik: Mat<'a>,
     iq: Mat<'a>,
     proj: Mat<'a>,
@@ -580,6 +581,28 @@ fn rms(x: &mut [f32], w: &[f32]) {
     let scale = (dot(x, x) / x.len() as f32 + EPS).sqrt().recip();
     for (a, b) in x.iter_mut().zip(w) {
         *a *= scale * b;
+    }
+}
+/// The layers of a decoded token that `experts::ahead` queues.
+struct Queue<'q, 'a> {
+    pipe: &'q device::GpuPipe,
+    dev: &'q std::sync::Mutex<mat::dev::Dev>,
+    layers: &'q mut [Layer<'a>],
+    cfg: &'q Config,
+    host: Option<&'q HostCache>,
+    lookup: Option<&'q Cache>,
+    out: &'q mut Vec<f32>,
+}
+impl crate::experts::ahead::Layers for Queue<'_, '_> {
+    fn queue(&mut self, a: &mut crate::experts::ahead::Ahead, il: usize) -> Result<bool> {
+        self.pipe.queue_layer(&self.dev.lock().unwrap(), a, il, &mut self.layers[il], self.cfg)
+    }
+    fn picked(&mut self, il: usize, picks: &[(usize, f32)]) {
+        if let Some(t) = self.lookup { t.routed(il, 1, picks.iter().map(|p| p.0)); }
+    }
+    fn missed(&mut self, q: crate::experts::ahead::Ask) -> Vec<f32> {
+        let m = self.layers[q.layer].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+        m.cpu_rows(q.input, q.picks, q.missed, self.cfg, self.host, self.lookup, q.layer, self.out).to_vec()
     }
 }
 fn layer_norm(x: &mut [f32], w: &[f32], b: &[f32]) {
@@ -2511,29 +2534,21 @@ impl<'a> Model<'a> {
         let mut ahead = if n == 1 && self.overlap && share > 0.0 && crate::settings::get().gpu_picks {
             pipe.ahead(&dev_mtx.lock().unwrap(), &self.layers, &self.cfg)?
         } else { None };
-        macro_rules! serve { ($all:expr) => { if let Some(a) = &mut ahead {
-            let (host, lookup) = (self.host.as_deref(), self.experts.as_deref());
-            a.serve($all, |il, picks| if let Some(t) = lookup { t.routed(il, 1, picks.iter().map(|p| p.0)); }, |q| {
-                let m = self.layers[q.layer].ffn.as_ref().unwrap().moe.as_ref().unwrap();
-                m.cpu_rows(q.input, q.picks, q.missed, &self.cfg, host, lookup, q.layer, &mut self.expert_out).to_vec()
-            })?;
+        macro_rules! queue { () => { Queue {
+            pipe: &*pipe, dev: dev_mtx, layers: &mut self.layers, cfg: &self.cfg,
+            host: self.host.as_deref(), lookup: self.experts.as_deref(), out: &mut self.expert_out,
         } } }
         for il in 0..self.layers.len() {
             let card = pipe.card_of(il);
-            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| pipe.queues(a, il, &self.layers[il])) {
-                let t0 = prof.then(std::time::Instant::now);
-                let mut queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
-                if let Some(t) = t0 { p_prep += t.elapsed().as_secs_f64() * 1e3; }
-                // After an error the GPU may still wait for the layers before.
-                serve!(!matches!(queued, Ok(true)));
-                if let (Ok(false), Some(a)) = (&queued, &mut ahead) {
-                    queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
-                }
-                ensure!(queued.context("NemoChonk queued layer")?, "NemoChonk: layer {il} was not queued");
+            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| pipe.queues(&dev_mtx.lock().unwrap(), a, il, &self.layers[il], self.cfg.top)) {
+                a.layer(il, &mut queue!()).context("NemoChonk queued layer")?;
                 continue;
             }
             let t0 = prof.then(std::time::Instant::now);
-            serve!(true);
+            // A layer that only launches need not wait for the ones before.
+            let l = &self.layers[il];
+            let waits = card != prev_card || l.ffn.as_ref().is_some_and(|f| f.moe.is_some()) || !pipe.flows(il, l);
+            if let Some(a) = &mut ahead { a.serve(waits, &mut queue!())?; }
             if let Some(t) = t0 { p_moe_wall += t.elapsed().as_secs_f64() * 1e3; }
             let l = &mut self.layers[il];
             if card != prev_card {
@@ -2967,13 +2982,13 @@ impl<'a> Model<'a> {
             }
         }
         let t0 = prof.then(std::time::Instant::now);
-        serve!(true);
+        if let Some(a) = &mut ahead { a.serve(true, &mut queue!())?; }
         if let Some(t) = t0 { p_moe_wall += t.elapsed().as_secs_f64() * 1e3; }
-        if let Some(a) = ahead {
+        if let Some(a) = &ahead {
             p_gpu_hits += a.hits;
             p_cpu_misses += a.misses;
             p_moe_cpu += a.cpu_ms;
-            pipe.keep_ahead(a);
+            p_prep += a.queue_ms;
         }
         let dev = dev_mtx.lock().unwrap();
         let last = if all {
@@ -2981,6 +2996,10 @@ impl<'a> Model<'a> {
         } else {
             pipe.finish_last(&dev, n)
         }.context("NemoChonk GPU head")?;
+        if let Some(mut a) = ahead {
+            a.rows(&dev, |il, row| if let Mixer::Attention(t) = &mut self.layers[il].mixer { t.keep_queued(row); }).context("NemoChonk K/V rows")?;
+            pipe.keep_ahead(a);
+        }
         if !timers.is_empty() {
             let mut ran = Vec::with_capacity(timers.len());
             for (t, r) in timers { ran.push(tune::Ran { gpu_secs: t.elapsed()?.as_secs_f32(), ..r }); }
@@ -3262,22 +3281,40 @@ mod tests {
         for i in 0..160 { m.try_step((i * 31 + 7) * 97 % 60_000)?; }
         assert!(vram.lock().unwrap().swaps > before, "no expert moved");
         crate::settings::update(|s| s.fixed_experts = true);
-        let mut runs = vec![];
-        for on in [true, true, false] {
-            crate::settings::update(|s| s.gpu_picks = on);
+        let moe = m.layers.iter().filter(|l| l.ffn.as_ref().is_some_and(|f| f.moe.is_some())).count();
+        let long: Vec<u32> = ids.iter().cycle().enumerate().map(|(i, &t)| if i % 7 == 3 { (i as u32 * 97 + 13) % 60_000 } else { t }).take(m.cfg.top - 8).chain(ids[..40].iter().copied()).collect();
+        // The second text passes the length from which attention picks its rows.
+        for (what, ids, start) in [("short", &ids, 40), ("long", &long, m.cfg.top - 8)] {
+            // The first long text takes VRAM from the experts for its K/V rows; those that leave round differently.
             m.clear();
-            m.prefill(&ids[..40]);
-            runs.push(ids[40..].iter().map(|&t| m.step(t)).collect::<Vec<_>>());
-            let (hits, misses) = m.pipe.as_ref().unwrap().lock().unwrap().queued().context("no layer was queued")?;
-            assert!(hits > 0 && misses > 0, "{hits} hits, {misses} misses");
+            m.prefill(&ids[..start]);
+            for &t in &ids[start..] { m.step(t); }
+            let mut runs = vec![];
+            for on in [true, true, false, false] {
+                crate::settings::update(|s| s.gpu_picks = on);
+                m.clear();
+                m.prefill(&ids[..start]);
+                let mut all = 0;
+                runs.push(ids[start..].iter().map(|&t| {
+                    let y = m.step(t);
+                    let (hits, misses) = m.pipe.as_ref().unwrap().lock().unwrap().queued().unwrap();
+                    all += (hits + misses == moe * m.cfg.n_used) as usize;
+                    y
+                }).collect::<Vec<_>>());
+                // The first token of a text and the first long one still take the CPU's path in places.
+                assert!(!on || all + 2 >= ids.len() - start, "{what}: every layer was queued for only {all} tokens");
+            }
+            // Activations are rounded to 8 bits in every layer: weights off by a millionth already move the logits by 1% to 4%.
+            let rel = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / dot(a, a)).sqrt();
+            let pairs = || runs[2].iter().zip(&runs[1]);
+            let mean = pairs().map(|(c, g)| rel(c, g)).sum::<f32>() / runs[2].len() as f32;
+            let same = pairs().filter(|(c, g)| ops::argmax(c) == ops::argmax(g)).count();
+            eprintln!("{what}: mean difference {mean}, {same} of {} tokens the same", runs[2].len());
+            assert!(mean < 0.05 && same * 10 >= runs[2].len() * 9, "{what}: mean difference {mean}, {same} of {} tokens the same", runs[2].len());
+            let first = |a: &[Vec<f32>], b: &[Vec<f32>]| a.iter().zip(b).position(|(a, b)| a != b);
+            eprintln!("{what}: repeats differ from token {:?} (GPU picks), {:?} (CPU picks)", first(&runs[0], &runs[1]), first(&runs[2], &runs[3]));
+            assert!(runs[0] == runs[1], "{what}: queued layers repeat exactly");
         }
-        // Activations are rounded to 8 bits in every layer: weights off by a millionth already move the logits by 1% to 4%.
-        let rel = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / dot(a, a)).sqrt();
-        let pairs = || runs[2].iter().zip(&runs[1]);
-        let mean = pairs().map(|(c, g)| rel(c, g)).sum::<f32>() / runs[2].len() as f32;
-        let same = pairs().filter(|(c, g)| ops::argmax(c) == ops::argmax(g)).count();
-        assert!(mean < 0.05 && same * 10 >= runs[2].len() * 9, "mean difference {mean}, {same} of {} tokens the same", runs[2].len());
-        assert!(runs[0] == runs[1], "queued layers repeat exactly");
         Ok(())
     }
 

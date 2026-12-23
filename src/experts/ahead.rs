@@ -30,6 +30,16 @@ pub(crate) struct Layer<'a> { pub card: usize, pub bias: &'a [f32], pub table: A
 /// What a layer asks of the CPU: `missed` are the ranks in `picks` (expert, weight) that are not in VRAM.
 pub(crate) struct Ask<'a> { pub layer: usize, pub input: &'a [f32], pub picks: &'a [(usize, f32)], pub missed: &'a [usize] }
 
+/// What a model does for its layers to be queued ahead.
+pub(crate) trait Layers {
+    /// Launch all of layer `il` through `Ahead::queue` or `Ahead::launch`, and pass on what that returns.
+    fn queue(&mut self, a: &mut Ahead, il: usize) -> Result<bool>;
+    /// The experts (and weights) the GPU picked in layer `il`.
+    fn picked(&mut self, il: usize, picks: &[(usize, f32)]);
+    /// The outputs of the experts missing from VRAM, a row each.
+    fn missed(&mut self, ask: Ask) -> Vec<f32>;
+}
+
 /// Recordings kept for a layer: both directions of a recurrent state, for two sequences that take turns.
 const KEPT: usize = 4;
 
@@ -37,8 +47,13 @@ const KEPT: usize = 4;
 #[derive(Default)]
 struct Slots { version: u64, up: u64, down: u64, types: Option<[GgmlType; 2]> }
 
-/// The buffers of one card. `step`: the token's number; `picks`: ids, weights, slots and weights of the hits.
-struct Card { step: Buf, picks: Buf, table: Buf, bias: Buf, work: Buf }
+/// Layers that may be due at once. CUDA lets a launch wait once about a thousand are queued, and the GPU may wait for the CPU.
+const DEPTH: usize = 16;
+/// Words of `begin` that launches can read from the GPU.
+pub(crate) const WORDS: usize = 4;
+
+/// The buffers of one card. `rows`: by layer, what a token leaves for the host. `step`: 0, the token's number and the model's words; `picks`: ids, weights, slots and weights of the hits.
+struct Card { rows: Buf, step: Buf, picks: Buf, table: Buf, bias: Buf, work: Buf }
 
 struct Queued {
     card: usize,
@@ -57,9 +72,13 @@ pub(crate) struct Ahead {
     _mem: Vec<Buf>,
     seq: u32,
     waiting: VecDeque<usize>,
+    /// Floats a layer leaves for the host, and the layers that did.
+    row: usize,
+    left: Vec<usize>,
     pub hits: usize,
     pub misses: usize,
     pub cpu_ms: f64,
+    pub queue_ms: f64,
 }
 // SAFETY: the mailboxes live as long as `_mem`, and only the owner touches them.
 unsafe impl Send for Ahead {}
@@ -81,8 +100,8 @@ impl Shape {
 }
 
 impl Ahead {
-    /// None when the picks have to stay on the CPU.
-    pub fn new(dev: &dev::Dev, shape: Shape, layers: Vec<Option<Layer>>) -> Result<Option<Self>> {
+    /// None when the picks have to stay on the CPU. `row`: the most floats a layer leaves for the host after a token.
+    pub fn new(dev: &dev::Dev, shape: Shape, row: usize, layers: Vec<Option<Layer>>) -> Result<Option<Self>> {
         let n = shape.n_expert;
         // `--profile-kernels` waits after each launch, also for the CPU's answer.
         if shape.n_used > 32 || n > 512 || crate::settings::get().profile_kernels || layers.iter().all(Option::is_none) { return Ok(None); }
@@ -96,7 +115,7 @@ impl Ahead {
             if be.name() != "cuda" { return Ok(None); }
             let (buf, host) = be.host_mailbox(words * here.len())?;
             let card = Card {
-                step: be.alloc(16)?, picks: be.alloc(16 * shape.n_used)?, table: be.alloc(4 * n * layers.len())?,
+                rows: be.alloc((4 * row * layers.len()).max(4))?, step: be.alloc(4 * (2 + WORDS))?, picks: be.alloc(16 * shape.n_used)?, table: be.alloc(4 * n * layers.len())?,
                 bias: be.alloc(4 * n * layers.len())?, work: be.alloc(4 * shape.work().1)?,
             };
             for (i, &(il, l)) in here.iter().enumerate() {
@@ -109,16 +128,20 @@ impl Ahead {
             mem.push(buf);
             cards.push(Some(card));
         }
-        Ok(Some(Self { shape, cards, layers: queued, _mem: mem, seq: 0, waiting: VecDeque::new(), hits: 0, misses: 0, cpu_ms: 0.0 }))
+        Ok(Some(Self { shape, cards, layers: queued, _mem: mem, seq: 0, waiting: VecDeque::new(), row, left: vec![], hits: 0, misses: 0, cpu_ms: 0.0, queue_ms: 0.0 }))
     }
 
-    /// Before a token: the number its mailboxes answer to, and the experts that moved since the last one.
-    pub fn begin(&mut self, dev: &dev::Dev) -> Result<()> {
+    /// Before a token: the number its mailboxes answer to, the experts that moved since the last one, and what changes
+    /// from token to token in the model's launches (`word`).
+    pub fn begin(&mut self, dev: &dev::Dev, words: [i32; WORDS]) -> Result<()> {
         ensure!(self.waiting.is_empty(), "experts of the last token are still due");
         self.seq = self.seq.wrapping_add(1).max(1);
-        (self.hits, self.misses, self.cpu_ms) = (0, 0, 0.0);
+        (self.hits, self.misses, self.cpu_ms, self.queue_ms) = (0, 0, 0.0, 0.0);
+        self.left.clear();
         for (c, card) in self.cards.iter().enumerate() {
-            if let Some(card) = card { dev.parts[c].be.put(&[0, self.seq], &card.step, 0)?; }
+            if let Some(card) = card { let mut step = vec![0, self.seq as i32];
+                step.extend(words);
+                dev.parts[c].be.put(&step, &card.step, 0)?; }
         }
         for (il, l) in self.layers.iter_mut().enumerate() {
             let Some(l) = l else { continue };
@@ -141,6 +164,38 @@ impl Ahead {
         Ok(())
     }
 
+    /// The address of word `i` of `begin`, on the card of layer `il`.
+    pub fn word(&self, il: usize, i: usize) -> u64 { self.at(il).1.step.addr() + 4 * (2 + i) as u64 }
+
+    /// Where layer `il` leaves its row for the host.
+    pub fn row(&self, il: usize) -> u64 { self.at(il).1.rows.addr() + (4 * il * self.row) as u64 }
+    /// Layer `il`, queued just now, leaves a row.
+    pub fn leaves_row(&mut self, il: usize) { self.left.push(il); }
+    /// After the last layer: the rows of this token, by layer. Waits for the GPU.
+    pub fn rows(&mut self, dev: &dev::Dev, mut each: impl FnMut(usize, &[f32])) -> Result<()> {
+        ensure!(self.waiting.is_empty(), "layers are still due");
+        for (c, card) in self.cards.iter().enumerate() {
+            let here: Vec<usize> = self.left.iter().copied().filter(|&il| self.at(il).0.card == c).collect();
+            let (Some(card), Some(&first), Some(&last)) = (card, here.first(), here.last()) else { continue };
+            let rows = dev.parts[c].be.get::<f32>(&card.rows, first * self.row, (last - first + 1) * self.row)?;
+            for il in here { each(il, &rows[(il - first) * self.row..][..self.row]); }
+        }
+        self.left.clear();
+        Ok(())
+    }
+
+    /// Queue layer `il` of `m`, after answering the ones before where that is needed.
+    pub fn layer(&mut self, il: usize, m: &mut impl Layers) -> Result<()> {
+        let t = Instant::now();
+        let mut queued = m.queue(self, il);
+        self.queue_ms += t.elapsed().as_secs_f64() * 1e3;
+        // After an error the GPU may still wait for the layers before.
+        self.serve(!matches!(queued, Ok(true)), m)?;
+        if matches!(queued, Ok(false)) { queued = m.queue(self, il); }
+        ensure!(queued?, "layer {il} was not queued");
+        Ok(())
+    }
+
     /// Whether layer `il` can be queued without the CPU.
     pub fn takes(&self, il: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.slots.types.is_some()) }
 
@@ -151,9 +206,10 @@ impl Ahead {
 
     /// Queue what `f` launches for layer `il`, with `route` and `experts` among it, as one recorded graph. The launches
     /// may differ only in the addresses `at`: a recording holds for as long as these and the layer's slots stay.
-    /// False, with nothing queued, when it has to record while layers are due: CUDA then waits for the GPU, which waits
-    /// for the CPU. `serve` all of them and call again.
+    /// False, with nothing queued, when it has to record while layers are due, or when too many are: CUDA then waits for
+    /// the GPU, which waits for the CPU. `serve` all of them and call again.
     pub fn queue(&mut self, be: &dyn Backend, il: usize, at: &[u64], f: impl Fn(&Self) -> Result<()>) -> Result<bool> {
+        if self.waiting.len() >= DEPTH { return Ok(false); }
         let due = !self.waiting.is_empty();
         let l = self.layers[il].as_mut().unwrap();
         let mut h = std::hash::DefaultHasher::new();
@@ -165,6 +221,14 @@ impl Ahead {
             l.recorded.push_back(key);
         }
         be.graph(key, &mut || f(self))?;
+        self.waiting.push_back(il);
+        Ok(true)
+    }
+
+    /// `queue` without a recording, for launches that differ from token to token.
+    pub fn launch(&mut self, il: usize, f: impl Fn(&Self) -> Result<()>) -> Result<bool> {
+        if self.waiting.len() >= DEPTH { return Ok(false); }
+        f(self)?;
         self.waiting.push_back(il);
         Ok(true)
     }
@@ -195,8 +259,7 @@ impl Ahead {
     }
 
     /// Answer the layers that have asked, in order: all that are queued with `all`, else until one has not run yet.
-    /// `picked` gets the experts of each layer, and `run` returns the outputs of the missed ones, a row each.
-    pub fn serve(&mut self, all: bool, mut picked: impl FnMut(usize, &[(usize, f32)]), mut run: impl FnMut(Ask) -> Vec<f32>) -> Result<()> {
+    pub fn serve(&mut self, all: bool, m: &mut impl Layers) -> Result<()> {
         let (s, k) = (self.shape, self.shape.n_used);
         let [x, y, _] = s.mailbox();
         while let Some(&il) = self.waiting.front() {
@@ -216,14 +279,14 @@ impl Ahead {
             // SAFETY: the words before the CPU's sum, written before the flag of a miss.
             let word = |i: usize| unsafe { std::ptr::read_volatile(mail.add(i)) };
             let picks: Vec<(usize, f32)> = (0..k).map(|j| (word(IDS + j) as usize % s.n_expert, f32::from_bits(word(IDS + k + j)))).collect();
-            picked(il, &picks);
+            m.picked(il, &picks);
             let missed: Vec<usize> = if now == Some(true) { (0..k).filter(|&j| (word(IDS + 2 * k + j) as i32) < 0).collect() } else { vec![] };
             self.hits += k - missed.len();
             self.misses += missed.len();
             if !missed.is_empty() {
                 let t0 = Instant::now();
                 let input: Vec<f32> = (0..s.input).map(|i| f32::from_bits(word(x + i))).collect();
-                let rows = run(Ask { layer: il, input: &input, picks: &picks, missed: &missed });
+                let rows = m.missed(Ask { layer: il, input: &input, picks: &picks, missed: &missed });
                 let mut sum = vec![0f32; s.output];
                 for (&j, row) in missed.iter().zip(rows.chunks_exact(s.output)) {
                     for (v, a) in sum.iter_mut().zip(row) { *v += picks[j].1 * a; }

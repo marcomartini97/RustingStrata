@@ -21,8 +21,8 @@ pub(crate) const QTYPES: [GgmlType; 32] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, MXFP8, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, MXFP4, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 109] = [
-    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next", "nemo_attn_sel_tc", "tq_wht_128",
+pub(crate) const KERNELS: [&str; 110] = [
+    "nemo_delta", "nemo_norm", "nemo_act", "nemo_hc_init", "nemo_hc_read", "nemo_hc_add", "nemo_hc_pair", "nemo_hc_add_read", "nemo_conv_next", "nemo_attn_sel_tc", "kv_rows_pack", "tq_wht_128",
     "lora_a", "lora_b", "ds_rope", "ds_turbo4_gather", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -2496,6 +2496,11 @@ impl Backend for Gpu {
         }
         launch!(self, "attn_sel", cfg((nt as u32, 1), 512, scalar),
             q, k, v, ids, counts, out, 16i32, 1i32, 256i32, ns as i32, 0.0625f32, mode, 0i32);
+        Ok(())
+    }
+
+    fn kv_rows_pack(&self, x: u64, k: u64, v: u64, n: usize, mode: i32) -> anyhow::Result<()> {
+        launch!(self, "kv_rows_pack", cfg(((2 * n).div_ceil(512) as u32, 1), 512, 0), x, k, v, n as i32, mode);
         Ok(())
     }
 

@@ -4226,6 +4226,25 @@ __device__ __forceinline__ float nemo_row_at(int mode, const u16* cache, size_t 
     return (float)(signed char)block[i & 31] * *(const float*)(block + 32);
 }
 
+#if !STRATA_HIP
+// A token's K and V rows (x: n values of K, then n of V) as the host stores them: mode 0 f16, 2 q8 (36-byte blocks of
+// 32 values: codes, scale). One warp for each 32 values.
+extern "C" __global__ void kv_rows_pack(const float* x, unsigned char* k, unsigned char* v, int n, int mode) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, l = i & 31;
+    if ((i & ~31) >= 2 * n) return;
+    const float a = x[i];
+    unsigned char* row = i < n ? k : v;
+    const int c = i < n ? i : i - n;
+    if (mode == 0) { ((u16*)row)[c] = f2h(a); return; }
+    float m = fabsf(a);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+    const float scale = m / 127.0f;
+    unsigned char* block = row + (c >> 5) * 36;
+    block[l] = (unsigned char)(signed char)(scale == 0.0f ? 0.0f : rintf(a * (1.0f / scale)));
+    if (l == 0) *(float*)(block + 32) = scale;
+}
+#endif
+
 // Tensor-core sparse MQA for NemoChonk (16 query heads, 1 KV head, hd=256, scale=1/16), `mode` as in nemo_row_at.
 // 4 warps (128 threads), 32-key tiles, K and V share a single 16.5 KiB fp16 buffer (28.1 KiB total -> 2 blocks/SM).
 extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_sel_tc(

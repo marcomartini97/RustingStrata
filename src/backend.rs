@@ -795,6 +795,11 @@ pub trait Backend: Send {
     fn nemo_attn_sel(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _counts: u64, _out: u64, _part: u64, _nt: usize, _ns: usize, _mode: i32) -> anyhow::Result<()> {
         anyhow::bail!("{}: NemoChonk sparse attention unavailable", self.name())
     }
+    /// A token's K and V rows (`x`: `n` floats each, a multiple of 32) as the host stores them: `mode` 0 f16, 2 q8 in
+    /// blocks of 32 codes and their f32 scale.
+    fn kv_rows_pack(&self, _x: u64, _k: u64, _v: u64, _n: usize, _mode: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: kv_rows_pack unavailable", self.name())
+    }
     /// In-place 128-element signed Walsh-Hadamard rotation (`inv == false`: forward, `true`: inverse).
     fn tq_wht_128(&self, _x: u64, _n_vecs: usize, _inv: bool) -> anyhow::Result<()> {
         anyhow::bail!("{}: tq_wht_128 unavailable", self.name())
