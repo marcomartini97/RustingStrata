@@ -391,6 +391,7 @@ impl Delta<'_> {
 #[ignore = "run alone with CUDA, HIP or Vulkan"]
 fn gpu_chain_matches_host_recurrence() -> Result<()> {
     use crate::quant::GgmlType;
+    crate::engine::use_gpu();
     let dev = dev::get().context("GPU unavailable")?;
     let mut data = vec![0u8; GgmlType::Q8_0.row_bytes(D as u64) * 3 * H * K];
     let mut seed = 43u32;
@@ -485,6 +486,7 @@ fn gpu_chain_matches_host_recurrence() -> Result<()> {
 #[test]
 #[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_first_recurrent_layer() -> Result<()> {
+    crate::engine::use_gpu();
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
     let mut m = Model::new(&g)?;
@@ -2026,6 +2028,7 @@ fn cuda_expert_formats_match_cpu() -> Result<()> {
 #[test]
 #[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_ffn_matches_host_activation() -> Result<()> {
+    crate::engine::use_gpu();
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
     let m = Model::new(&g)?;
@@ -2177,6 +2180,7 @@ fn packed_turbo4_attention_matches_host() {
 #[test]
 #[ignore = "run alone with CUDA"]
 fn four_head_decode_scores_match_prefill() -> Result<()> {
+    crate::engine::use_gpu();
     let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
     let be = &*dev.parts[0].be;
     ensure!(be.name() == "cuda", "CUDA only");
@@ -2216,6 +2220,7 @@ fn four_head_decode_scores_match_prefill() -> Result<()> {
 #[test]
 #[ignore = "run alone with CUDA, HIP or Vulkan"]
 fn fused_streams_and_conv_match_separate_kernels() -> Result<()> {
+    crate::engine::use_gpu();
     let dev = dev::get().context("GPU unavailable")?.lock().unwrap();
     let be = &*dev.parts[0].be;
     let input = |n: usize, seed: usize| -> Result<Buf> {

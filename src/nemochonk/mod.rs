@@ -2006,6 +2006,7 @@ mod tests {
     #[test]
     #[ignore = "set STRATA_NEMO_MODEL to a complete two-shard Nano checkpoint"]
     fn checkpoint_overlap_matches_serial() -> Result<()> {
+        crate::engine::use_gpu();
         let path = std::env::var("STRATA_NEMO_MODEL")?;
         let g = Gguf::open(path.as_ref())?;
         let mut m = Model::new(&g)?;
@@ -2026,6 +2027,7 @@ mod tests {
     #[test]
     #[ignore = "set STRATA_NEMO_MODEL to a complete two-shard Nano checkpoint"]
     fn checkpoint_prefill_matches_steps() -> Result<()> {
+        crate::engine::use_gpu();
         let path = std::env::var("STRATA_NEMO_MODEL")?;
         let g = Gguf::open(path.as_ref())?;
         let mut m = Model::new(&g)?;
@@ -2038,12 +2040,22 @@ mod tests {
         }
         assert!(batch.iter().chain(&single).all(|x| x.is_finite()));
         assert_eq!(ops::argmax(&batch), ops::argmax(&single));
-        let err = batch
-            .iter()
-            .zip(single)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0., f32::max);
-        assert!(err < 0.05, "max logit difference {err}");
+        let err = batch.iter().zip(&single).map(|(x, y)| (x - y).abs()).fold(0., f32::max);
+        if mat::dev_info().is_none() {
+            assert!(err < 0.05, "max logit difference {err}");
+            return Ok(());
+        }
+        // On a GPU, attention reads several tokens with another kernel than one (f16 inputs on tensor cores), and the int8
+        // inputs of later layers amplify that. An RTX 2080 gives a divergence of 0.0075 here, and 0.008 between steps whose
+        // embeddings differ by one part in a million.
+        let log_p = |l: &[f32]| -> Vec<f64> {
+            let top = l.iter().copied().fold(f32::MIN, f32::max) as f64;
+            let sum = l.iter().map(|&x| (x as f64 - top).exp()).sum::<f64>().ln();
+            l.iter().map(|&x| x as f64 - top - sum).collect()
+        };
+        let kl: f64 = log_p(&single).iter().zip(log_p(&batch)).map(|(p, q)| p.exp() * (p - q)).sum();
+        eprintln!("max logit difference {err}, KL divergence {kl:.4}");
+        assert!(kl < 0.02, "KL divergence {kl}, max logit difference {err}");
         Ok(())
     }
 
