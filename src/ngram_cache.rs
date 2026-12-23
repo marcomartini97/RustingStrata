@@ -26,6 +26,7 @@ const KEEP: f32 = 0.97;
 /// 64.5 tok/s without this cache); 14 GiB decoded at 67.4-67.9.
 const RESERVE: usize = 14 << 30;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Inner {
     /// Mapped address of the table's first byte, and the table's length.
     base: usize,
@@ -81,8 +82,9 @@ impl Drop for NgramCache {
 
 impl NgramCache {
     /// For the mapped table `data`, which starts at byte `at` of `path`. None with too little RAM left over to be of
-    /// use (under 1 GiB).
+    /// use (under 1 GiB), and on Windows, which does not say what its file cache holds: idle time would read it all again.
     pub fn new(data: &[u8], path: &std::path::Path, at: u64, lut: Option<PathBuf>) -> Option<Self> {
+        if !cfg!(unix) { return None; }
         let room = (crate::memory::available_ram()? as usize).saturating_sub(RESERVE + crate::experts::host::live());
         if data.is_empty() || room < 1 << 30 { return None; }
         Self::with_reserve(data, path, at, lut, RESERVE)
@@ -180,6 +182,7 @@ impl Inner {
     }
 
     /// Whether every page of chunk `c` (within the table) is in the file cache.
+    #[cfg(unix)]
     fn cached(&self, c: usize) -> bool {
         unsafe extern "C" { fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32; }
         let a = (self.start + c * CHUNK).max(self.base);
@@ -190,6 +193,8 @@ impl Inner {
         // SAFETY: mincore only reads page metadata of the mapped table.
         unsafe { mincore(a0 as *mut _, e - a0, flags.as_mut_ptr()) == 0 && flags[..n].iter().all(|&f| f & 1 == 1) }
     }
+    #[cfg(not(unix))]
+    fn cached(&self, _: usize) -> bool { false }
 
     /// Read the chunks the LUT ranks highest, as many as fit, the least used first. Only chunks not cached already are
     /// read, in parallel batches (a compressed extent is decompressed by the reading thread).
@@ -212,14 +217,13 @@ impl Inner {
                 for part in batch.chunks(batch.len().div_ceil(8).max(1)) {
                     let ok = &ok;
                     sc.spawn(move || {
-                        use std::os::unix::fs::FileExt;
                         // A read, not a populate: pages mapped into this process are harder for the kernel to
                         // reclaim, and with them mapped the system swapped (176-301 MiB a run against 12-14).
                         let mut buf = vec![0u8; CHUNK];
                         for &c in part {
                             if self.cached(c as usize) { continue; }
                             let off = self.origin + (c as usize * CHUNK) as u64;
-                            if self.file.read_at(&mut buf, off).is_ok() { ok.fetch_add(1, Relaxed); }
+                            if crate::gguf::read_at(&self.file, &mut buf, off).is_ok() { ok.fetch_add(1, Relaxed); }
                         }
                     });
                 }

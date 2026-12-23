@@ -1476,6 +1476,19 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// One read at `off`, which may give less than `dst` holds. On Windows it moves the file's cursor.
+pub(crate) fn read_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    { std::os::unix::fs::FileExt::read_at(f, dst, off) }
+    #[cfg(windows)]
+    { std::os::windows::fs::FileExt::seek_read(f, dst, off) }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (f, dst, off);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 pub(crate) fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
