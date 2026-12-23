@@ -121,6 +121,8 @@ struct Layer<'a> {
 pub struct Model<'a> {
     mtp: Option<mtp::Drafter<'a>>,
     /// Drafts from the text itself, for a lone sequence without the MTP head.
+    /// What drafts with `mtp`, or without a model.
+    pub(super) heads: Option<crate::engine::draft::Heads>,
     pub(super) ngrams: Option<crate::engine::draft::Ngrams>,
     pub cfg: Config,
     pub kv: Kv,
@@ -151,8 +153,6 @@ impl Sequence for Model<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
     fn holds(&mut self, p: &mut Parts) {
-        // Drafts that are not decided yet are in the states.
-        if self.mtp.as_ref().is_some_and(|d| d.pending()) { p.fail(); }
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Delta(d) => {
@@ -170,7 +170,7 @@ impl Sequence for Model<'_> {
         for l in &mut self.layers {
             match &mut l.mixer { Mixer::Delta(d) => *d.resident = None, Mixer::Attention(a) => a.cut_prefix(n) }
         }
-        if let Some(d) = &mut self.mtp { d.moved(n); }
+        if let Some(d) = &mut self.mtp { d.moved(); }
     }
 }
 
@@ -487,6 +487,7 @@ impl<'a> Model<'a> {
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or(crate::settings::get().cpu_frac);
         Ok(Self {
+            heads: mtp.as_ref().map(|d: &mtp::Drafter| crate::engine::draft::Heads::new(d.depth)),
             ngrams: None,
             mtp,
             pool,
@@ -583,8 +584,9 @@ fn rms(x: &mut [f32], w: &[f32]) {
         *a *= scale * b;
     }
 }
-/// The layers of a decoded token that `experts::ahead` queues.
+/// The layers of `n` tokens that `experts::ahead` queues.
 struct Queue<'q, 'a> {
+    n: usize,
     pipe: &'q device::GpuPipe,
     dev: &'q std::sync::Mutex<mat::dev::Dev>,
     layers: &'q mut [Layer<'a>],
@@ -595,7 +597,7 @@ struct Queue<'q, 'a> {
 }
 impl crate::experts::ahead::Layers for Queue<'_, '_> {
     fn queue(&mut self, a: &mut crate::experts::ahead::Ahead, il: usize) -> Result<bool> {
-        self.pipe.queue_layer(&self.dev.lock().unwrap(), a, il, &mut self.layers[il], self.cfg)
+        self.pipe.queue_layer(&self.dev.lock().unwrap(), a, il, &mut self.layers[il], self.cfg, self.n)
     }
     fn picked(&mut self, il: usize, picks: &[(usize, f32)]) {
         if let Some(t) = self.lookup { t.routed(il, 1, picks.iter().map(|p| p.0)); }
@@ -1739,6 +1741,7 @@ impl<'a> Model<'a> {
             gpu_guard: std::sync::Arc::clone(&self.gpu_guard),
             expert_out: Vec::new(),
             mtp: None,
+            heads: None,
             ngrams: None,
             cpu_frac: self.cpu_frac,
             shares: self.shares.clone(),
@@ -1780,6 +1783,12 @@ impl<'a> Model<'a> {
         &self.layer_card
     }
 
+    /// VRAM for the states that wrong drafts go back to.
+    fn step_bytes(&self) -> usize {
+        let Some(h) = self.heads.as_ref().filter(|_| self.pipe.is_some()) else { return 0 };
+        self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count() * h.most() * device::STEP_BYTES
+    }
+
     /// Routed experts take the VRAM that is left (CUDA only) and, in a model larger than RAM, the host cache.
     fn cache_experts(&mut self, g: &Gguf) {
         let fits = |m: &Moe| gpu_expert_ty(m.up.ty) && gpu_expert_ty(m.down.ty) && m.up.scale == 1.0 && m.down.scale == 1.0
@@ -1796,7 +1805,7 @@ impl<'a> Model<'a> {
             if self.locked.is_some() { crate::say!("NemoChonk: RAM locked for direct copies to the GPU in {:.1} s", t.elapsed().as_secs_f32()); }
         }
         // The drafter reads the target's experts on the CPU, and locked pages cannot be freed.
-        let plan = Plan { name: "NemoChonk", vram, host: true, free_ram: self.mtp.is_none() && self.locked.is_none(), state: 0, remember: true };
+        let plan = Plan { name: "NemoChonk", vram, host: true, free_ram: self.mtp.is_none() && self.locked.is_none(), state: self.step_bytes(), remember: true };
         self.experts = Cache::with_host(Some(g), plan, self.layers.len(), self.cfg.n_expert, stacks, self.gpu_guard.clone(), self.host.clone());
         let Some(cache) = &self.experts else { return };
         // The scratch of a full prompt chunk comes first.
@@ -1828,13 +1837,6 @@ impl<'a> Model<'a> {
     }
 
     fn step_inner(&mut self, id: u32) -> Result<Vec<f32>> {
-        if self.mtp.is_some() {
-            return if let Some(pool) = self.pool.clone() {
-                pool.install(|| self.speculative_step(id))
-            } else {
-                self.speculative_step(id)
-            };
-        }
         self.kv.toks.push(id);
         if let Some(pool) = self.pool.clone() {
             pool.install(|| self.forward(&[id], &[], false))
@@ -2298,7 +2300,6 @@ impl<'a> Model<'a> {
             return Ok(vec![]);
         }
         let run = |m: &mut Self| -> Result<Vec<f32>> {
-            m.settle()?;
             m.kv.toks.extend_from_slice(ids);
             m.forward(ids, images, true)
         };
@@ -2531,16 +2532,16 @@ impl<'a> Model<'a> {
         let mut inverse_buf: Vec<usize> = Vec::new();
         let mut prev_card = pipe.first_card();
         // With a share of 0 the experts that VRAM lacks are copied to the GPU, which takes the CPU's picks.
-        let mut ahead = if n == 1 && self.overlap && share > 0.0 && crate::settings::get().gpu_picks {
-            pipe.ahead(&dev_mtx.lock().unwrap(), &self.layers, &self.cfg)?
+        let mut ahead = if n <= crate::experts::ahead::TOKENS && self.overlap && share > 0.0 && crate::settings::get().gpu_picks {
+            pipe.ahead(&dev_mtx.lock().unwrap(), &self.layers, &self.cfg, n)?
         } else { None };
         macro_rules! queue { () => { Queue {
-            pipe: &*pipe, dev: dev_mtx, layers: &mut self.layers, cfg: &self.cfg,
+            n, pipe: &*pipe, dev: dev_mtx, layers: &mut self.layers, cfg: &self.cfg,
             host: self.host.as_deref(), lookup: self.experts.as_deref(), out: &mut self.expert_out,
         } } }
         for il in 0..self.layers.len() {
             let card = pipe.card_of(il);
-            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| pipe.queues(&dev_mtx.lock().unwrap(), a, il, &self.layers[il], self.cfg.top)) {
+            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| pipe.queues(&dev_mtx.lock().unwrap(), a, il, &self.layers[il], self.cfg.top, n)) {
                 a.layer(il, &mut queue!()).context("NemoChonk queued layer")?;
                 continue;
             }
@@ -2997,7 +2998,7 @@ impl<'a> Model<'a> {
             pipe.finish_last(&dev, n)
         }.context("NemoChonk GPU head")?;
         if let Some(mut a) = ahead {
-            a.rows(&dev, |il, row| if let Mixer::Attention(t) = &mut self.layers[il].mixer { t.keep_queued(row); }).context("NemoChonk K/V rows")?;
+            a.rows(&dev, |il, row| if let Mixer::Attention(t) = &mut self.layers[il].mixer { t.keep_queued(row, n); }).context("NemoChonk K/V rows")?;
             pipe.keep_ahead(a);
         }
         if !timers.is_empty() {
@@ -3636,6 +3637,7 @@ mod tests {
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: vec![5.; 16],
             mtp: None,
+            heads: None,
             ngrams: None,
             shares: tune::Shares::new(0.62),
             rates: Default::default(),

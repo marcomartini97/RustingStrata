@@ -2,7 +2,7 @@
 //! Only the normalized input and projected output cross PCIe per layer.
 use crate::cuda::exl3::experts;
 use super::*;
-use crate::experts::ahead::{Ahead, Shape};
+use crate::experts::ahead::{self, Ahead, Shape};
 use crate::{
     backend::{Backend, Buf},
     deepseek::mat::dev,
@@ -20,6 +20,10 @@ pub(super) struct Resident {
     current: Buf,
     next: Buf,
     weights: Buf,
+    /// The states after each token but the last of a short pass, to go back to when drafts are wrong, and how many tokens
+    /// the pass had that left them.
+    steps: Vec<Buf>,
+    stepped: usize,
 }
 
 fn transpose(src: &[f32], dst: &mut [f32], to_gpu: bool) {
@@ -42,6 +46,9 @@ fn is_quant_gemv_ty(ty: crate::quant::GgmlType) -> bool {
     !ty.float_x() && !matches!(ty, crate::quant::GgmlType::F16 | crate::quant::GgmlType::EXL3)
 }
 
+/// VRAM on a Delta layer for each draft that is checked.
+pub(super) const STEP_BYTES: usize = 4 * (STATE + HISTORY);
+
 /// VRAM of one slot's `Resident` on a Delta layer.
 pub(super) const SLOT_LAYER_BYTES: usize = 4 * (2 * (STATE + HISTORY) + NORM + H * V);
 
@@ -51,9 +58,22 @@ fn delta_scratch(n: usize) -> [usize; 6] {
 
 impl Resident {
     // One projection window swaps these buffers exactly once, including
-    // the convolution history. No additional recurrent checkpoint is needed.
+    // the convolution history.
     pub(super) fn undo_window(&mut self) {
         std::mem::swap(&mut self.current, &mut self.next);
+        self.stepped = 0;
+    }
+    /// Room to go back into a pass of `n` tokens.
+    pub(super) fn keep_steps(&mut self, dev: &dev::Dev, n: usize) -> Result<()> {
+        while self.steps.len() + 1 < n { self.steps.push(dev.parts[self.part].be.alloc(STEP_BYTES)?); }
+        Ok(())
+    }
+    /// Whether the last pass had `n` tokens and left the states between them.
+    pub(super) fn stepped(&self, n: usize) -> bool { self.stepped == n }
+    /// Go back to the state after the first `n` tokens of the last pass.
+    pub(super) fn back_to(&mut self, dev: &dev::Dev, n: usize) -> Result<()> {
+        self.stepped = 0;
+        dev.parts[self.part].be.dtod(&self.steps[n - 1], 0, &self.current, 0, STEP_BYTES)
     }
 
     fn new(part: usize, be: &dyn Backend, d: &Delta) -> Result<Self> {
@@ -72,6 +92,8 @@ impl Resident {
             current,
             next,
             weights,
+            steps: vec![],
+            stepped: 0,
         })
     }
     fn restore(&self, be: &dyn Backend, state: &mut [f32], history: &mut [f32]) -> Result<()> {
@@ -93,7 +115,7 @@ impl Resident {
         be.put(x, &b, o[6] / 4)?;
         self.project_chunk(dev, ms, io, io, n, &b, &o)?;
         let y = be.get(&b, o[6] / 4, n * D)?;
-        std::mem::swap(&mut self.current, &mut self.next);
+        self.turn(n);
         Ok(y)
     }
 
@@ -107,11 +129,15 @@ impl Resident {
     ) -> Result<()> {
         let (b, o) = dev::sections(&dev.parts[self.part], &delta_scratch(n)).context("Nano GPU scratch")?;
         self.project_chunk(dev, ms, x_addr, y_addr, n, &b, &o)?;
-        self.turn();
+        self.turn(n);
         Ok(())
     }
-    /// What `next` was computed into is the state.
-    fn turn(&mut self) { std::mem::swap(&mut self.current, &mut self.next); }
+    /// What `next` was computed into is the state, after a pass of `n` tokens.
+    fn turn(&mut self, n: usize) {
+        std::mem::swap(&mut self.current, &mut self.next);
+        self.stepped = if self.steps_through(n) { n } else { 0 };
+    }
+    fn steps_through(&self, n: usize) -> bool { n > 1 && n <= self.steps.len() + 1 }
 
     fn project_chunk(
         &self,
@@ -170,6 +196,17 @@ impl Resident {
                 };
                 dev::project(be, dev.tensor(m.gpu.unwrap()), n, x_addr, D, addr, stride)?;
             }
+        }
+        if self.steps_through(n) && matches!(be.name(), "cuda" | "hip" | "vulkan") {
+            let mut from = &self.current;
+            for t in 0..n {
+                let to = self.steps.get(t).filter(|_| t + 1 < n).unwrap_or(&self.next);
+                let row = |i: usize, w: usize| at(i) + (4 * t * w) as u64;
+                be.nemo_conv_next(row(0, C), from.addr() + (4 * STATE) as u64, to.addr() + (4 * STATE) as u64, weight(0), row(1, C), 1)?;
+                be.nemo_delta(row(1, C), from.addr(), to.addr(), row(3, H), row(4, 3 * H), weight(DT), weight(A), row(2, H * V), weight(NORM), row(5, H * V), 1)?;
+                from = to;
+            }
+            return dev::project(be, dev.tensor(ms[6].gpu.unwrap()), n, at(5), H * V, y_addr, D);
         }
         let next_history = self.next.addr() + (4 * STATE) as u64;
         // The fused kernel maps tokens to grid.y (at most 65,535).
@@ -575,34 +612,34 @@ impl Attention<'_> {
         Ok(())
     }
 
-    /// Where the index, K and V rows of a long text are in VRAM, when they are all there and one more has room.
-    fn sparse_rows(&self, dev: &dev::Dev, card: usize, top: usize) -> Option<[u64; 3]> {
+    /// Where the index, K and V rows of a long text are in VRAM, when they are all there and `n` more have room.
+    fn sparse_rows(&self, dev: &dev::Dev, card: usize, top: usize, n: usize) -> Option<[u64; 3]> {
         let base = self.index.len() / K;
         let mode = self.keys.rows().1;
         // The kernel that packs a row does f16 and q8.
         if base < top || mode == 1 || mode != self.values.rows().1 || ![self.iq, self.proj, self.ik].iter().all(|m| dev.resident_on(m, card)) { return None; }
         let row = self.keys.rows().0.len() / base;
-        self.mirror.as_ref()?.room(dev, self as *const Self as usize, [4 * K, row, row], base)
+        self.mirror.as_ref()?.room(dev, self as *const Self as usize, [4 * K, row, row], base, n)
     }
 
-    /// `GpuPipe::attend_on` for one token without the host, which gets the new rows from `rows` later. `norms`: `qn`,
-    /// `qb`, `kn` and `kb`; `count`: `top`, on the card.
+    /// `GpuPipe::attend_on` for a few tokens without the host, which gets the new rows from `rows` later. `norms`: `qn`,
+    /// `qb`, `kn` and `kb`; `count`: the rows each token attends to, on the card.
     #[allow(clippy::too_many_arguments)]
-    fn sparse_pass(&self, dev: &dev::Dev, card: usize, qkv: [Mat; 3], out: Mat, [x, y, q]: [u64; 3], rows: u64, norms: u64, count: u64, top: usize) -> Result<()> {
-        let [index, k, v] = self.sparse_rows(dev, card, top).context("the K/V rows are not in VRAM")?;
+    fn sparse_pass(&self, dev: &dev::Dev, card: usize, qkv: [Mat; 3], out: Mat, [x, y, q]: [u64; 3], rows: u64, norms: u64, count: u64, top: usize, n: usize) -> Result<()> {
+        let [index, k, v] = self.sparse_rows(dev, card, top, n).context("the K/V rows are not in VRAM")?;
         let part = &dev.parts[card];
         let be = &*part.be;
-        let (b, o) = dev::sections(part, &sparse_scratch(1, top)).context("sparse attention scratch")?;
+        let (b, o) = dev::sections(part, &sparse_scratch(n, top)).context("sparse attention scratch")?;
         let at = |i: usize| b.addr() + o[i] as u64;
         let (base, (host, mode)) = (self.index.len() / K, self.keys.rows());
         let f = |v: usize| 4 * v as u64;
-        let ik = rows + f(512);
-        self.sparse_inputs(dev, be, qkv, x, q, [rows, rows + f(256), ik], norms, &at, 1)?;
-        be.kv_rows_pack(rows, k + host.len() as u64, v + host.len() as u64, 256, mode)?;
-        be.vit_norm(ik, index + f(base * K), norms + f(2 * D), norms + f(2 * D + K), 1, K, 1e-6)?;
-        dev.idx_topk_dev(card, index, base + 1, at(2), at(3), 4, K, base, 1, top, at(5)).context("picking the rows to attend to")?;
-        be.nemo_attn_sel(q, k, v, at(5), count, at(7), at(8), 1, top, mode)?;
-        dev::project(be, dev.tensor(out.gpu.unwrap()), 1, at(7), 4096, y, D)
+        let ik = rows + f(n * 512);
+        self.sparse_inputs(dev, be, qkv, x, q, [rows, rows + f(n * 256), ik], norms, &at, n)?;
+        be.kv_rows_pack(rows, k + host.len() as u64, v + host.len() as u64, n * 256, mode)?;
+        be.vit_norm(ik, index + f(base * K), norms + f(2 * D), norms + f(2 * D + K), n, K, 1e-6)?;
+        dev.idx_topk_dev(card, index, base + n, at(2), at(3), 4, K, base, n, top, at(5)).context("picking the rows to attend to")?;
+        be.nemo_attn_sel(q, k, v, at(5), count, at(7), if n == 1 { at(8) } else { 0 }, n, top, mode)?;
+        dev::project(be, dev.tensor(out.gpu.unwrap()), n, at(7), 4096, y, D)
     }
 
     pub(super) fn truncate(&mut self, tokens: usize) {
@@ -880,11 +917,11 @@ impl Attention<'_> {
         self.keep_rows(be.get::<f32>(kvi, 0, n * (512 + K))?, n);
         Ok(())
     }
-    /// The rows of a token that was queued ahead, to the host. The card has them already, in the prefix of a short text or
+    /// The rows of `n` tokens that were queued ahead, to the host. The card has them already, in the prefix of a short text or
     /// the mirror of a long one.
-    pub(super) fn keep_queued(&mut self, row: &[f32]) {
-        if self.prefix.is_none() && let Some(m) = self.mirror.as_mut() { m.wrote(1); }
-        self.keep_rows(row.to_vec(), 1);
+    pub(super) fn keep_queued(&mut self, rows: &[f32], n: usize) {
+        if self.prefix.is_none() && let Some(m) = self.mirror.as_mut() { m.wrote(n); }
+        self.keep_rows(rows.to_vec(), n);
     }
     /// The new K, V and index rows of `n` tokens, which `prefix_pass` left in `kvi`, to the host.
     fn keep_rows(&mut self, mut data: Vec<f32>, n: usize) {
@@ -1345,8 +1382,8 @@ impl GpuPipe {
         dev.parts[to].be.put(&host, &dst.s, 0)
     }
 
-    /// The state for `queue_layer`, ready for a token.
-    pub(super) fn ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<Ahead>> {
+    /// The state for `queue_layer`, ready for `n` tokens.
+    pub(super) fn ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config, n: usize) -> Result<Option<Ahead>> {
         let ahead = match self.ahead.take() {
             Some(a) => a,
             None => self.new_ahead(dev, layers, cfg).unwrap_or_else(|e| {
@@ -1356,9 +1393,13 @@ impl GpuPipe {
         };
         let Some(mut a) = ahead else { self.ahead = Some(None); return Ok(None) };
         // Growing the scratch waits for the GPU, so that has to happen before anything is queued.
-        for part in &dev.parts { for s in [&prefix_scratch(1)[..], &sparse_scratch(1, cfg.top)] { dev::sections(part, s).context("attention scratch")?; } }
+        for part in &dev.parts { for s in [&prefix_scratch(n)[..], &sparse_scratch(n, cfg.top), &delta_scratch(n)] { dev::sections(part, s).context("scratch of the queued layers")?; } }
         let base = layers.iter().find_map(|l| match &l.mixer { Mixer::Attention(a) => Some(a.index.len() / K), _ => None }).unwrap_or(0);
-        a.begin(dev, [base as i32, cfg.top as i32, 0, 0])?;
+        // The first position, 0, and how many rows each token of a long text attends to.
+        let mut words = [0; ahead::WORDS];
+        words[0] = base as i32;
+        for (t, w) in words[2..].iter_mut().enumerate() { *w = (base + t + 1).min(cfg.top) as i32; }
+        a.begin(dev, n, words)?;
         Ok(Some(a))
     }
     fn new_ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<Ahead>> {
@@ -1379,14 +1420,14 @@ impl GpuPipe {
         }).collect())
     }
     /// Whether all of layer `il` can be queued: its state is on the card already.
-    pub(super) fn queues(&self, dev: &dev::Dev, a: &Ahead, il: usize, l: &Layer, top: usize) -> bool {
+    pub(super) fn queues(&self, dev: &dev::Dev, a: &Ahead, il: usize, l: &Layer, top: usize, n: usize) -> bool {
         let card = self.layer_card[il];
         a.takes(il) && match &l.mixer {
             Mixer::Delta(_) => self.flows(il, l),
             Mixer::Attention(at) => {
                 let base = at.index.len() / K;
-                if at.staged(1, top) { return at.prefix.is_none() && self.parts[card].as_ref().unwrap().attn_q.len() >= 4 * 4096 && at.sparse_rows(dev, card, top).is_some(); }
-                at.prefix.as_ref().is_some_and(|p| p.part == card && p.len == base && base < p.capacity)
+                if at.staged(n, top) { return at.prefix.is_none() && self.parts[card].as_ref().unwrap().attn_q.len() >= 4 * n * 4096 && at.sparse_rows(dev, card, top, n).is_some(); }
+                at.prefix.as_ref().is_some_and(|p| p.part == card && p.len == base && base + n <= p.capacity)
             }
         }
     }
@@ -1399,41 +1440,41 @@ impl GpuPipe {
     pub(super) fn queued(&self) -> Option<(usize, usize)> { self.ahead.as_ref()?.as_ref().map(|a| (a.hits, a.misses)) }
     pub(super) fn keep_ahead(&mut self, a: Ahead) { self.ahead = Some(Some(a)); }
 
-    /// Queue all of a layer with experts for one token, without waiting for anything. False when all queued ones have to
+    /// Queue all of a layer with experts for `n` tokens, without waiting for anything. False when all queued ones have to
     /// be served first (see `Ahead::queue`).
-    pub(super) fn queue_layer(&self, dev: &dev::Dev, a: &mut Ahead, il: usize, l: &mut Layer, cfg: &Config) -> Result<bool> {
+    pub(super) fn queue_layer(&self, dev: &dev::Dev, a: &mut Ahead, il: usize, l: &mut Layer, cfg: &Config, n: usize) -> Result<bool> {
         let card = self.layer_card[il];
         let (pp, be, hc) = (self.parts[card].as_ref().unwrap(), &*dev.parts[card].be, self.layers[il]);
         let ffn = l.ffn.as_ref();
         let m = ffn.unwrap().moe.as_ref().unwrap();
-        let (logits, latent) = (pp.io.addr(), pp.io.addr() + (4 * cfg.n_expert) as u64);
+        let (logits, latent) = (pp.io.addr(), pp.io.addr() + (4 * n * cfg.n_expert) as u64);
         let mut at: Vec<u64> = [&pp.hc, &pp.s, &pp.x, &pp.y, &pp.io].map(|b| b.addr()).to_vec();
         let layer = |a: &Ahead, mix: &dyn Fn() -> Result<()>| -> Result<()> {
-            self.router_input(dev, il, m, 1, cfg.n_expert)?;
+            self.router_input(dev, il, m, n, cfg.n_expert)?;
             a.route(be, il, logits, latent)?;
             mix()?;
-            pp.add_mixer(dev, be, hc, ffn, false, 1)?;
-            let sum = a.experts(be, il, latent, |h, n| be.nemo_act(h, n))?;
-            be.rms_norm_q(sum, LAT, pp.hc_addr(hc.moe_norm.unwrap()), pp.io.addr(), LAT, LAT, 1, EPS, 0, 0)?;
-            self.add_moe(dev, il, m, 1)
+            pp.add_mixer(dev, be, hc, ffn, false, n)?;
+            let sum = a.experts(be, il, latent, |h, len| be.nemo_act(h, len))?;
+            be.rms_norm_q(sum, LAT, pp.hc_addr(hc.moe_norm.unwrap()), pp.io.addr(), LAT, LAT, n, EPS, 0, 0)?;
+            self.add_moe(dev, il, m, n)
         };
         let (x, y) = (pp.x.addr(), pp.y.addr());
         let d = match &mut l.mixer {
             Mixer::Delta(d) => d,
-            Mixer::Attention(t) if t.staged(1, cfg.top) => {
+            Mixer::Attention(t) if t.staged(n, cfg.top) => {
                 // The kernels take the number of rows as an argument, so there is nothing to record.
                 let (rows, norms) = (a.row(il), pp.norms.addr() + (4 * il * NORMS) as u64);
                 let io = [x, y, pp.attn_q.addr()];
-                let queued = a.launch(il, |a| layer(a, &|| t.sparse_pass(dev, card, l.qkv, l.output, io, rows, norms, a.word(il, 1), cfg.top)))?;
+                let queued = a.launch(il, |a| layer(a, &|| t.sparse_pass(dev, card, l.qkv, l.output, io, rows, norms, a.word(il, 2), cfg.top, n)))?;
                 if queued { a.leaves_row(il); }
                 return Ok(queued);
             }
             Mixer::Attention(t) => {
                 let p = t.prefix.as_ref().context("no attention prefix")?;
-                let scratch = dev::sections(&dev.parts[card], &prefix_scratch(1)).context("attn dev scratch")?.0;
+                let scratch = dev::sections(&dev.parts[card], &prefix_scratch(n)).context("attn dev scratch")?.0;
                 at.extend([p.k.addr(), p.v.addr(), scratch.addr()]);
                 let rows = a.row(il);
-                let queued = a.queue(be, il, &at, |a| layer(a, &|| t.prefix_pass(dev, l.qkv, l.output, x, y, rows, a.word(il, 0), 1)))?;
+                let queued = a.queue(be, il, &at, |a| layer(a, &|| t.prefix_pass(dev, l.qkv, l.output, x, y, rows, a.word(il, 0), n)))?;
                 if queued { a.leaves_row(il); }
                 return Ok(queued);
             }
@@ -1441,10 +1482,11 @@ impl GpuPipe {
         let ms = [l.qkv[0], l.qkv[1], l.qkv[2], d.gate, d.alpha, d.beta, l.output];
         ensure!(ms.iter().all(|m| dev.resident_on(m, card)), "delta weights split across GPUs");
         let r = d.resident.as_mut().context("no recurrent state on the GPU")?;
-        let (scratch, o) = dev::sections(&dev.parts[card], &delta_scratch(1)).context("Nano GPU scratch")?;
+        let (scratch, o) = dev::sections(&dev.parts[card], &delta_scratch(n)).context("Nano GPU scratch")?;
         at.extend([&r.weights, &r.current, &r.next, &scratch].map(|b| b.addr()));
-        let queued = a.queue(be, il, &at, |a| layer(a, &|| r.project_chunk(dev, ms, x, y, 1, &scratch, &o)))?;
-        if queued { r.turn(); }
+        at.extend(r.steps.iter().take(n - 1).map(|b| b.addr()));
+        let queued = a.queue(be, il, &at, |a| layer(a, &|| r.project_chunk(dev, ms, x, y, n, &scratch, &o)))?;
+        if queued { r.turn(n); }
         Ok(queued)
     }
 

@@ -88,8 +88,9 @@ impl Steer {
     }
 
     /// How many tokens may come at once without a look at each, now in `part`.
-    fn free(&self, part: Part) -> usize {
-        if !self.queue.is_empty() || self.call.is_some() || self.args.is_some() || self.ban.is_some() { return 0; }
+    /// `bans`: the ban is seen to elsewhere.
+    fn free(&self, part: Part, bans: bool) -> usize {
+        if !self.queue.is_empty() || self.call.is_some() || self.args.is_some() || self.ban.is_some() && !bans { return 0; }
         if self.budget > 0 && part == Part::Think { self.budget.saturating_sub(self.think_n) } else { usize::MAX }
     }
 }
@@ -144,15 +145,16 @@ impl Decoder {
     /// The next token is simply the likeliest one.
     pub fn greedy(&self) -> bool {
         let s = &self.smp;
-        s.temp <= 0.0 && s.limit.is_none() && s.think_temp.is_none() && s.answer_temp.is_none() && self.steer.free(self.reply.part()) > 0 && !s.penalizes()
+        s.temp <= 0.0 && s.limit.is_none() && s.think_temp.is_none() && s.answer_temp.is_none() && self.steer.free(self.reply.part(), false) > 0 && !s.penalizes()
     }
 
     pub fn finish(&mut self, tok: &Tokenizer, out: &mut Sink) { self.reply.finish(tok, out); }
 
     /// Reads `id` with drafts, when the model has some and nothing checks every token.
     pub fn draft<M: super::Model>(&mut self, m: &mut M, id: u32, room: usize) -> Result<Option<super::Drafted>> {
-        let room = room.min(self.steer.free(self.reply.part()));
+        let room = room.min(self.steer.free(self.reply.part(), M::BANS));
         if room < 2 || self.smp.limit.is_some() || self.smp.think_temp.is_some() || self.smp.answer_temp.is_some() { return Ok(None); }
+        self.smp.ban = self.steer.ban;
         m.draft(id, room, &self.eos, &mut self.smp)
     }
 

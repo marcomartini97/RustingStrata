@@ -35,8 +35,9 @@ fn mtp_decode_matches_plain_steps() {
         plain.push(t);
         if i + 1 < n { l = m.step(t); }
     }
-    eprintln!("drafts accepted {}/{}", m.drafts.1, m.drafts.0);
-    assert!(m.drafts.1 > 0, "no draft accepted");
+    let (drafted, kept) = m.heads.as_ref().unwrap().drafts;
+    eprintln!("drafts accepted {kept}/{drafted}");
+    assert!(kept > 0, "no draft accepted");
     // The two-token check rounds differently from one token; allow a near-tie split late in the text.
     let same = with.iter().zip(&plain).take_while(|(a, b)| a == b).count();
     assert!(same >= 32, "MTP tokens differ from plain steps at {same}:\n{}\n---\n{}", tok.decode(&with).unwrap(), tok.decode(&plain).unwrap());

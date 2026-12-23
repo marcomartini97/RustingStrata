@@ -212,11 +212,11 @@ impl<const N: usize> CardRows<N> {
         (self.rows, self.full) = (if placed { n } else { 0 }, !placed);
         placed.then_some(at)
     }
-    /// Where the stores are when the card has all `n` rows and room for one more, of `row` bytes each.
-    pub fn room(&self, dev: &crate::deepseek::mat::dev::Dev, key: usize, row: [usize; N], n: usize) -> Option<[u64; N]> {
+    /// Where the stores are when the card has all `n` rows and room for `more`, of `row` bytes each.
+    pub fn room(&self, dev: &crate::deepseek::mat::dev::Dev, key: usize, row: [usize; N], n: usize, more: usize) -> Option<[u64; N]> {
         if self.full || self.rows != n { return None; }
         let mut at = [0; N];
-        (0..N).all(|i| dev.rows_room(key + i, (n + 1) * row[i]).map(|a| at[i] = a).is_some()).then_some(at)
+        (0..N).all(|i| dev.rows_room(key + i, (n + more) * row[i]).map(|a| at[i] = a).is_some()).then_some(at)
     }
     /// Launches have written `n` more rows on the card.
     pub fn wrote(&mut self, n: usize) { self.rows += n; }

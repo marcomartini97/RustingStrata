@@ -235,6 +235,8 @@ pub struct Sampler {
     pub in_tool: bool,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
+    /// A token that drafts may not bring in (`engine::draft::run`).
+    pub ban: Option<u32>,
     /// Temperature while inside `<think>` and after `</think>`; `None` keeps `temp` for that phase.
     #[doc(hidden)]
     pub think_temp: Option<f32>,
@@ -273,7 +275,7 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None }
+            hist: Vec::new(), in_tool: false, limit: None, ban: None, think_temp: None, answer_temp: None }
     }
 
     /// The temperature for the current phase: the phase's own value, else `base` (the request's or the server's).

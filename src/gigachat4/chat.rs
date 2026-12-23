@@ -15,15 +15,16 @@ impl engine::Model for GigaChat4Model<'_> {
     engine::basics!("gigachat4", 1024);
     fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> { Ok(Self::prefill(self, ids)) }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    const BANS: bool = true;
     /// The MTP block drafts one token, and one trunk pass checks it with the step's own.
-    fn draft(&mut self, id: u32, _: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
-        if !smp.is_greedy() || !self.mtp_ready() { return Ok(None); }
-        let d = Self::draft(self, id);
-        if eos.contains(&d) { return Ok(None); }
-        let (ok, logits) = self.verify(id, d);
-        Ok(Some(Drafted { toks: if ok { vec![d] } else { vec![] }, logits: Some(logits) }))
+    fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
+        if !self.mtp_ready() { return Ok(None); }
+        let Some(mut h) = self.heads.take() else { return Ok(None) };
+        let r = h.draft(self, id, room, eos, smp);
+        self.heads = Some(h);
+        r
     }
-    fn drafts(&self) -> Drafts { Some(("MTP", self.drafts.0, self.drafts.1)) }
+    fn drafts(&self) -> Drafts { self.heads.as_ref().map(|h| ("MTP", h.drafts.0, h.drafts.1)) }
 }
 
 impl Arch for GigaChat4 {

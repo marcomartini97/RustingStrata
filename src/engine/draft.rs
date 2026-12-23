@@ -40,11 +40,88 @@ pub fn check(draft: &[u32], logits: &[Vec<f32>], eos: &[u32], smp: &mut Sampler)
 pub fn run(m: &mut impl Verify, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)> {
     let toks: Vec<u32> = std::iter::once(id).chain(draft.iter().copied()).collect();
     let mut logits = m.verify(&toks)?;
+    if let Some(b) = smp.ban { for l in &mut logits { l[b as usize] = f32::NEG_INFINITY; } }
     anyhow::ensure!((1..=toks.len()).contains(&logits.len()), "{} rows for {} tokens", logits.len(), toks.len());
     let read = &toks[..logits.len()];
     let (n, next) = check(&read[1..], &logits, eos, smp);
     m.keep(read, n + 1)?;
     Ok((n, Drafted { toks: read[1..=n].iter().copied().chain(next).collect(), logits: next.is_none().then(|| logits.swap_remove(n)) }))
+}
+
+/// A model with a head that guesses the tokens after the next one (MTP).
+pub trait Head: Verify {
+    /// At most `n` guesses at what follows `id`, which has not been read. A `verify` that starts with `id` comes next.
+    fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>>;
+}
+
+/// Drafts from a model's own head (`--mtp`), as many as pay off: none while plain steps are faster.
+#[derive(Clone)]
+pub struct Heads { most: usize, pace: Pace, pub drafts: (usize, usize) }
+
+impl Heads {
+    pub fn new(most: usize) -> Self { Heads { most, pace: Pace::default(), drafts: (0, 0) } }
+    pub fn most(&self) -> usize { self.most }
+
+    /// Reads `id`, with drafts when they pay off. `None`: nothing was read.
+    pub fn draft(&mut self, m: &mut impl Head, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
+        let most = self.most.min(room.min(m.most()).saturating_sub(1));
+        // The last token of a reply says nothing about the others.
+        if most == 0 { return Ok(None); }
+        let depth = if crate::settings::get().fixed_experts { most } else { self.pace.take(most) };
+        let t = std::time::Instant::now();
+        let mut draft = if depth > 0 { m.propose(id, depth)? } else { vec![] };
+        if let Some(p) = draft.iter().position(|t| eos.contains(t)) { draft.truncate(p); }
+        let (n, x) = run(m, id, &draft, eos, smp)?;
+        self.drafts.0 += draft.len();
+        self.drafts.1 += n;
+        self.pace.took(depth, t.elapsed().as_secs_f32(), n + 1);
+        Ok(Some(x))
+    }
+}
+
+/// Finds the draft length that takes the least time for a token, from 0 (no drafts): first it tries longer ones while
+/// they get faster, then it stays with the best and now and then looks at the ones beside it.
+#[derive(Clone, Default)]
+struct Pace {
+    /// By length: seconds and tokens, older steps weighing less.
+    cost: Vec<(f32, f32)>,
+    now: usize,
+    left: usize,
+    /// The first step of a new length also pays for what it sets up.
+    fresh: bool,
+    rounds: usize,
+}
+
+impl Pace {
+    const TRY: usize = 12;
+    const STAY: usize = 160;
+    const KEEP: f32 = 0.96;
+
+    fn take(&mut self, most: usize) -> usize {
+        if self.cost.len() <= most { self.cost.resize(most + 1, (0., 0.)); }
+        if self.left == 0 {
+            let new = (0..=most).find(|&d| self.cost[d].1 == 0.).filter(|&d| d < 2 || self.best(most) == d - 1);
+            let next = new.unwrap_or_else(|| {
+                let best = self.best(most);
+                self.rounds += 1;
+                match self.rounds % 4 { 1 if best < most => best + 1, 3 if best > 0 => best - 1, _ => best }
+            });
+            self.left = if new.is_some() || next != self.best(most) { Self::TRY } else { Self::STAY };
+            self.fresh = next != self.now;
+            self.now = next;
+        }
+        self.left -= 1;
+        self.now.min(most)
+    }
+    fn best(&self, most: usize) -> usize {
+        let per = |d: usize| if self.cost[d].1 > 0. { self.cost[d].0 / self.cost[d].1 } else { f32::MAX };
+        (0..=most).min_by(|&a, &b| per(a).total_cmp(&per(b))).unwrap()
+    }
+    fn took(&mut self, depth: usize, secs: f32, tokens: usize) {
+        if std::mem::take(&mut self.fresh) { return; }
+        let Some(c) = self.cost.get_mut(depth) else { return };
+        *c = (c.0 * Self::KEEP + secs, c.1 * Self::KEEP + tokens as f32);
+    }
 }
 
 /// Drafts from what followed the same tokens earlier in the text (`--spec-type`).
@@ -123,6 +200,9 @@ mod tests {
         // The end token is left for the next pick, or comes back as picked, but is never read.
         let (n, x) = run(&mut m, 8, &[9, 0], &[9], &mut g()).unwrap();
         assert!(n == 0 && x.toks.is_empty() && crate::ops::argmax(&x.logits.unwrap()) == 9);
+        // A token that may not come: neither from a draft nor as the next one.
+        let (n, x) = run(&mut m, 1, &[2, 3], &[9], &mut Sampler { ban: Some(3), ..g() }).unwrap();
+        assert!(n == 1 && x.logits.unwrap()[3] == f32::NEG_INFINITY && m.toks.ends_with(&[1, 2]));
         let mut warm = Sampler { temp: 0.01, ..Sampler::greedy() };
         let (n, x) = run(&mut m, 7, &[8, 9, 0], &[9], &mut warm).unwrap();
         assert_eq!((n, x.toks, x.logits.is_none()), (1, vec![8, 9], true));
@@ -140,6 +220,44 @@ mod tests {
         // Another text in the same sequence.
         m.toks = vec![5, 1, 7];
         assert!(ng.draft(&mut m, 2, 100, &[], &mut Sampler::greedy()).unwrap().is_none());
+    }
+
+    impl Head for Counter {
+        /// Right, but for the token after a 5.
+        fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>> { Ok((1..=n as u32).map(|i| if (id + i) % 10 == 6 { 0 } else { (id + i) % 10 }).collect()) }
+    }
+
+    #[test]
+    fn a_head_gives_the_text_of_plain_steps() {
+        let mut m = Counter::default();
+        let mut h = Heads::new(3);
+        let mut text = vec![1u32];
+        while text.len() < 400 {
+            let x = h.draft(&mut m, *text.last().unwrap(), 100, &[], &mut Sampler::greedy()).unwrap().unwrap();
+            text.extend(&x.toks);
+            text.push(crate::ops::argmax(&x.logits.unwrap()) as u32);
+        }
+        assert!(text.iter().enumerate().all(|(i, &t)| t == (i as u32 + 1) % 10));
+        assert_eq!(m.toks, text[..text.len() - 1]);
+        assert!(h.drafts.1 > 0 && h.drafts.1 < h.drafts.0, "{:?}", h.drafts);
+        // No room for a draft: the plain step is the caller's.
+        assert!(h.draft(&mut m, 1, 1, &[], &mut Sampler::greedy()).unwrap().is_none());
+    }
+
+    #[test]
+    fn pace_settles_on_the_fastest_length() {
+        // Seconds a step and tokens it gives, by length: drafts lose, then a text comes where two win.
+        let mut p = Pace::default();
+        let count = |p: &mut Pace, step: [(f32, usize); 4], n: usize| {
+            let mut used = [0; 4];
+            for _ in 0..n { let d = p.take(3); used[d] += 1; p.took(d, step[d].0, step[d].1); }
+            used
+        };
+        let used = count(&mut p, [(1., 1), (2.5, 2), (4., 2), (5., 2)], 2000);
+        assert!(used[0] > 1850, "{used:?}");
+        count(&mut p, [(1., 1), (1.5, 2), (1.8, 3), (3., 3)], 2000);
+        let used = count(&mut p, [(1., 1), (1.5, 2), (1.8, 3), (3., 3)], 2000);
+        assert!(used[2] > 1700, "{used:?}");
     }
 
     #[test]

@@ -151,6 +151,8 @@ pub trait Model: Send + Sized {
     fn prepare(&mut self) -> Result<bool> { Ok(true) }
     /// `chunk` while other replies wait for their next token.
     fn chunk_shared(&self) -> usize { self.chunk().min(512) }
+    /// `draft` never takes `Sampler::ban`, as `draft::run` sees to. Without it such a reply gets no drafts.
+    const BANS: bool = false;
     /// Reads `id` and drafts after it, at most `room` tokens in all. `None`: nothing to draft, nothing was read.
     fn draft(&mut self, _id: u32, _room: usize, _eos: &[u32], _smp: &mut Sampler) -> Result<Option<Drafted>> { Ok(None) }
     fn drafts(&self) -> Drafts { None }

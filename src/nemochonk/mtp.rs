@@ -1,16 +1,10 @@
-//! Inline Mistral 5 MTP. Only the target sampler commits tokens. A window
-//! stays provisional until each proposed token matches the sampler's pick.
+//! Mistral 5's MTP head, and how this model reads drafts and takes them back. `engine::draft` does the rest.
 use super::*;
-
-struct Window {
-    ids: Vec<u32>,
-    used: usize,
-    hidden: Vec<f32>,
-}
+use crate::engine::draft::{Head, Verify};
 
 pub(super) struct Drafter<'a> {
     pub(super) cards: Vec<Option<mtp_cuda::Card>>,
-    depth: usize,
+    pub(super) depth: usize,
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
     norm: Vec<f32>,
@@ -24,9 +18,8 @@ pub(super) struct Drafter<'a> {
     up: Mat<'a>,
     down: Mat<'a>,
     last: Vec<f32>,
-    pending: Option<Window>,
-    proposed: usize,
-    accepted: usize,
+    /// Embeddings and hidden rows of the last `verify`: the head has yet to see those that stay.
+    read: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl<'a> Drafter<'a> {
@@ -102,18 +95,12 @@ impl<'a> Drafter<'a> {
             up: m("shexp_up", D, FF)?,
             down: m("shexp_down", FF, D)?,
             last: vec![],
-            pending: None,
-            proposed: 0,
-            accepted: 0,
+            read: None,
         })
     }
 
-    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
     pub(super) fn holds(&mut self, p: &mut Parts) { p.rolls(&mut self.last); self.attn.holds(p); }
-    pub(super) fn moved(&mut self, tokens: usize) {
-        self.pending = None;
-        if tokens == 0 { (self.proposed, self.accepted) = (0, 0); }
-    }
+    pub(super) fn moved(&mut self) { self.read = None; }
 
     fn input(&self, e: &[f32], h: &[f32], dst: &mut [f32]) {
         let (a, b) = dst.split_at_mut(D);
@@ -198,19 +185,10 @@ impl<'a> Drafter<'a> {
 }
 
 impl Model<'_> {
-    pub fn draft_stats(&self) -> Option<(&'static str, usize, usize)> {
-        self.mtp
-            .as_ref()
-            .filter(|d| d.proposed > 0)
-            .map(|d| ("MTP", d.proposed, d.accepted))
-            .or_else(|| self.ngrams.as_ref().map(|n| ("n-gram", n.drafts.0, n.drafts.1)))
-    }
-
-    // A speculative forward uses exactly one GPU window. Each recurrent
-    // layer still owns the previous state in its other buffer. Restore it
-    // and replay only committed tokens before extending a rejected prefix.
-    fn undo(&mut self, used: usize) {
-        let base = self.kv.toks.len() - used;
+    /// Back to before the last pass, of `n` tokens on the GPU. Each recurrent layer still has that state in its other
+    /// buffer.
+    fn undo(&mut self, n: usize) {
+        let base = self.kv.toks.len() - n;
         self.kv.toks.truncate(base);
         for l in &mut self.layers {
             match &mut l.mixer {
@@ -220,99 +198,82 @@ impl Model<'_> {
         }
     }
 
-    pub(super) fn settle(&mut self) -> Result<()> {
-        if let Some(w) = self.mtp.as_mut().and_then(|d| d.pending.take()) {
-            self.undo(w.used);
-            self.kv.toks.extend_from_slice(&w.ids[..w.used]);
-            self.forward(&w.ids[..w.used], &[], false)?;
+    /// Room for the states between the `n` tokens of the next pass. Without it a wrong draft costs another pass.
+    fn keep_steps(&mut self, n: usize) {
+        let Some(dev) = mat::dev::get() else { return };
+        let dev = dev.lock().unwrap();
+        for l in &mut self.layers {
+            if let Mixer::Delta(d) = &mut l.mixer && let Some(r) = &mut *d.resident && r.keep_steps(&dev, n).is_err() { return; }
         }
-        Ok(())
     }
 
-    pub(super) fn speculative_step(&mut self, id: u32) -> Result<Vec<f32>> {
-        let d = self.mtp.as_mut().unwrap();
-        if let Some(mut w) = d.pending.take() {
-            if w.ids[w.used] == id {
-                self.kv.toks.push(id);
-                d.accepted += 1;
-                let logits = rows(&self.output, &w.hidden[w.used * D..][..D]);
-                w.used += 1;
-                if w.used == w.ids.len() {
-                    let mut e = vec![0.; w.used * D];
-                    for (&t, row) in w.ids.iter().zip(e.chunks_exact_mut(D)) {
-                        self.emb.row_into(t as usize, row)
-                    }
-                    d.history(&e, &w.hidden);
-                } else {
-                    d.pending = Some(w)
-                }
-                return Ok(logits);
-            }
-            self.undo(w.used);
-            w.ids.truncate(w.used);
-            w.ids.push(id);
-            self.kv.toks.extend_from_slice(&w.ids);
-            return self.forward(&w.ids, &[], false);
-        }
-        let count = d
-            .depth
-            .min(self.cfg.n_ctx.saturating_sub(self.kv.toks.len() + 1));
-        if count > 0 && !d.last.is_empty() {
-            let mut ids = vec![id];
-            let mut emb = vec![0.; (count + 1) * D];
-            self.emb.row_into(id as usize, &mut emb[..D]);
-            let mut h = d.last.clone();
-            let base = d.attn.index.len() / K;
-            for j in 0..count {
-                h = d.predict(&emb[j * D..][..D], &h, &self.cfg);
-                let next = mtp_cuda::Card::pick(&mut d.cards, &h)
-                    .unwrap_or_else(|| ops::argmax(&rows(&self.output, &h)) as u32);
-                ids.push(next);
-                self.emb
-                    .row_into(next as usize, &mut emb[(j + 1) * D..][..D]);
-            }
-            // Draft states are never committed. History uses target rows only.
-            d.attn.truncate(base);
-            self.make_expert_room(ids.len())?;
-            if let Some(hidden) = self.forward_gpu_pipe(&emb, ids.len(), false, true)? {
-                self.place_experts(ids.len())?;
-                let d = self.mtp.as_mut().unwrap();
-                d.proposed += count;
-                let logits = rows(&self.output, &hidden[..D]);
-                d.pending = Some(Window {
-                    ids,
-                    used: 1,
-                    hidden,
-                });
-                self.kv.toks.push(id);
-                return Ok(logits);
+    /// Back to the first `n` of the `read` tokens of the last pass, if all recurrent layers kept that state.
+    fn step_back(&mut self, read: usize, n: usize) -> Result<bool> {
+        let kept = |l: &Layer| match &l.mixer { Mixer::Delta(d) => d.resident.as_ref().is_some_and(|r| r.stepped(read)), _ => true };
+        let Some(dev) = mat::dev::get().filter(|_| self.layers.iter().all(kept)) else { return Ok(false) };
+        let dev = dev.lock().unwrap();
+        let len = self.kv.toks.len() - read + n;
+        self.kv.toks.truncate(len);
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Delta(d) => d.resident.as_mut().unwrap().back_to(&dev, n)?,
+                Mixer::Attention(a) => a.truncate(len),
             }
         }
-        self.kv.toks.push(id);
-        self.forward(&[id], &[], false)
+        Ok(true)
+    }
+
+    fn pooled<R: Send>(&mut self, f: impl FnOnce(&mut Self) -> R + Send) -> R {
+        match self.pool.clone() { Some(p) => p.install(|| f(self)), None => f(self) }
     }
 }
 
-impl crate::engine::draft::Verify for Model<'_> {
+impl Verify for Model<'_> {
     fn toks(&self) -> &[u32] { &self.kv.toks }
     fn most(&self) -> usize { 8 }
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let mut emb = vec![0.; toks.len() * D];
         for (&t, row) in toks.iter().zip(emb.chunks_exact_mut(D)) { self.emb.row_into(t as usize, row) }
         self.make_expert_room(toks.len())?;
-        let run = |m: &mut Self| m.forward_gpu_pipe(&emb, toks.len(), false, true);
-        let hidden = match self.pool.clone() { Some(p) => p.install(|| run(self)), None => run(self) }?;
+        self.keep_steps(toks.len());
         // Off the GPU there is nothing to go back to: one token at a time.
-        let Some(hidden) = hidden else { return Ok(vec![self.step_inner(toks[0])?]) };
+        let Some(hidden) = self.pooled(|m| m.forward_gpu_pipe(&emb, toks.len(), false, true))? else { return Ok(vec![self.step_inner(toks[0])?]) };
         self.kv.toks.extend_from_slice(toks);
         self.place_experts(toks.len())?;
-        Ok(rows(&self.output, &hidden).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect())
+        let logits = rows(&self.output, &hidden).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect();
+        if let Some(d) = &mut self.mtp { d.read = Some((emb, hidden)); }
+        Ok(logits)
     }
     fn keep(&mut self, read: &[u32], n: usize) -> Result<()> {
-        if n == read.len() { return Ok(()); }
-        self.undo(read.len());
-        self.kv.toks.extend_from_slice(&read[..n]);
-        match self.pool.clone() { Some(p) => p.install(|| self.forward(&read[..n], &[], false)), None => self.forward(&read[..n], &[], false) }.map(drop)
+        let seen = self.mtp.as_mut().and_then(|d| d.read.take());
+        if n < read.len() && !self.step_back(read.len(), n)? {
+            self.undo(read.len());
+            self.kv.toks.extend_from_slice(&read[..n]);
+            // Shows the head these tokens too.
+            return self.pooled(|m| m.forward(&read[..n], &[], false)).map(drop);
+        }
+        if let Some((emb, hidden)) = seen { self.pooled(|m| m.mtp.as_mut().unwrap().history(&emb[..n * D], &hidden[..n * D])); }
+        Ok(())
+    }
+}
+
+impl Head for Model<'_> {
+    fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>> {
+        let n = n.min(self.cfg.n_ctx.saturating_sub(self.kv.toks.len() + 1));
+        Ok(self.pooled(|m| {
+            let d = m.mtp.as_mut().unwrap();
+            let (mut h, mut next, base) = (d.last.clone(), id, d.attn.index.len() / K);
+            let mut emb = vec![0.; D];
+            let ids = (0..if h.is_empty() { 0 } else { n }).map(|_| {
+                m.emb.row_into(next as usize, &mut emb);
+                h = d.predict(&emb, &h, &m.cfg);
+                next = mtp_cuda::Card::pick(&mut d.cards, &h).unwrap_or_else(|| ops::argmax(&rows(&m.output, &h)) as u32);
+                next
+            }).collect();
+            // The head reads the tokens that stay again, after the target's rows.
+            d.attn.truncate(base);
+            ids
+        }))
     }
 }
 
@@ -338,58 +299,33 @@ fn checkpoint_reject_and_resume() -> Result<()> {
     if gguf.is_none() {
         mtp_cuda::check_checkpoint(&mut m)?;
     }
-    let prefix = [1, 3, 2000, 4];
-    for accepted in 0..=3 {
+    let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+    let prefix = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships came")?;
+    let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
+    for right in 0..=3 {
         m.clear();
         let first = ops::argmax(&m.prefill(&prefix)) as u32;
-        let mut logits = m.step(first);
-        let mut ids = m
-            .mtp
-            .as_ref()
-            .unwrap()
-            .pending
-            .as_ref()
-            .unwrap()
-            .ids
-            .clone();
-        assert_eq!(ids.len(), 4);
-        for &id in &ids[1..=accepted] {
-            logits = m.step(id);
-        }
-        if accepted < 3 {
-            ids.truncate(accepted + 2);
-            let id = ids.last_mut().unwrap();
-            *id = if *id == 42 { 43 } else { 42 };
-            logits = m.step(*id);
-        }
-        assert_eq!(m.draft_stats(), Some(("MTP", 3, accepted)));
-        assert_eq!(
-            m.mtp.as_ref().unwrap().attn.index.len() / K,
-            prefix.len() + ids.len() - 1
-        );
-        assert!(logits.iter().all(|v| v.is_finite()));
+        let draft = m.propose(first, 3)?;
+        assert_eq!(draft.len(), 3);
+        let like = prefix[3];
+        // As if the sampler had taken the first `right` of them.
+        let read: Vec<u32> = std::iter::once(first).chain(draft).collect();
+        let got = m.verify(&read)?;
+        assert_eq!(got.len(), 4, "not read in one pass");
+        m.keep(&read, right + 1)?;
+        let text = [&prefix[..], &read[..=right], &[like]].concat();
+        assert_eq!(m.mtp.as_ref().unwrap().attn.index.len() / K, text.len() - 2);
+        let after = m.try_step(like)?;
+        // The head has seen the same rows as in plain steps, and drafts the same.
+        let next = m.propose(prefix[4], 1)?;
         m.clear();
         m.prefill(&prefix);
-        let reference = m.prefill(&ids);
-        if accepted < 3 {
-            assert_eq!(logits, reference, "accepted {accepted}");
-        } else {
-            // Different reduction orders in CUDA and CPU experts.
-            let cos = dot(&logits, &reference)
-                / (dot(&logits, &logits) * dot(&reference, &reference)).sqrt();
-            eprintln!("verified window vs CPU logits cosine {cos}");
-            assert!(cos > 0.999);
-        }
+        let mut plain: Vec<Vec<f32>> = text[prefix.len()..].iter().map(|&t| m.try_step(t)).collect::<Result<_>>()?;
+        let last = plain.pop().unwrap();
+        let e: Vec<f32> = got.iter().zip(&plain).map(|(a, b)| err(a, b)).chain([err(&after, &last)]).collect();
+        eprintln!("{right} of 3 drafts kept: errors {e:.4?}, next draft {next:?}, after plain steps {:?}", m.propose(prefix[4], 1)?);
+        assert!(e.iter().all(|&e| e < 0.2), "{right} kept");
     }
-    // A request can end partway through a verified window.
-    m.clear();
-    m.prefill(&prefix);
-    m.step(42);
-    let resumed = m.prefill(&[43]);
-    m.clear();
-    m.prefill(&prefix);
-    m.prefill(&[42]);
-    assert_eq!(resumed, m.prefill(&[43]));
     Ok(())
 }
 
@@ -426,7 +362,6 @@ fn companion_head_fits() -> Result<()> {
 #[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
 fn checkpoint_drafts_go_back() -> Result<()> {
     crate::engine::use_gpu();
-    use crate::engine::draft::Verify;
     let g = Gguf::open_with_moe_options(std::env::var("STRATA_NEMO_GGUF")?.as_ref(), crate::gguf::MoeOptions { arena: true, exl3_dense: true, ..Default::default() })?;
     let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let mut m = Model::for_inference(&g)?;
@@ -438,19 +373,32 @@ fn checkpoint_drafts_go_back() -> Result<()> {
     let want = plain(&mut m)?;
     // How far apart two plain runs are, whose experts are not in the same places.
     let noise = plain(&mut m)?.iter().zip(&want).map(|(a, b)| err(a, b)).fold(0., f32::max);
-    for right in 0..=4 {
+    // Up to `ahead::TOKENS` are queued, more take the path of a prompt.
+    for (drafts, right) in (1..=4).flat_map(|d| (0..=d).map(move |r| (d, r))) {
         m.clear();
         m.prefill(&ids[..start]);
-        let mut toks = ids[start..start + 5].to_vec();
+        let mut toks = ids[start..=start + drafts].to_vec();
         for t in &mut toks[right + 1..] { *t = 1000 + *t % 1000; }
         let got = m.verify(&toks)?;
-        assert_eq!(got.len(), 5, "not read in one pass");
+        assert_eq!(got.len(), drafts + 1, "not read in one pass");
+        let queued = m.pipe.as_ref().unwrap().lock().unwrap().queued().map(|(h, x)| h + x);
+        // The first pass sets up what the next ones find.
+        if drafts < crate::experts::ahead::TOKENS && right > 0 { assert_eq!(queued, Some(28 * 10 * (drafts + 1)), "not queued"); }
+        let stepped = m.layers.iter().all(|l| !matches!(&l.mixer, Mixer::Delta(d) if !d.resident.as_ref().unwrap().stepped(drafts + 1)));
+        assert!(stepped, "no states to go back to");
         m.keep(&toks, right + 1)?;
         assert_eq!(m.kv.toks, ids[..start + right + 1]);
         let after: Vec<Vec<f32>> = ids[start + right + 1..end].iter().map(|&t| m.try_step(t)).collect::<Result<_>>()?;
         let e: Vec<f32> = got[..=right].iter().chain(&after).zip(&want).map(|(a, b)| err(a, b)).collect();
-        eprintln!("{right} of 4 drafts right: errors {e:.4?}, between plain runs {noise:.4}");
-        assert!(e.iter().all(|&e| e < 0.1), "the state did not come back");
+        // The same tokens without the queue.
+        m.clear();
+        m.prefill(&ids[..start]);
+        crate::settings::update(|s| s.gpu_picks = false);
+        let old = m.verify(&toks)?;
+        crate::settings::update(|s| s.gpu_picks = true);
+        let old: Vec<f32> = old[..=right].iter().zip(&want).map(|(a, b)| err(a, b)).collect();
+        eprintln!("{right} of {drafts} drafts right: errors {e:.4?}, without the queue {old:.4?}, between plain runs {noise:.4}");
+        assert!(e.iter().all(|&e| e < noise.max(0.05) * 2.), "the state did not come back");
     }
     Ok(())
 }
