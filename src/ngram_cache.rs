@@ -212,14 +212,13 @@ impl Inner {
                 for part in batch.chunks(batch.len().div_ceil(8).max(1)) {
                     let ok = &ok;
                     sc.spawn(move || {
-                        use std::os::unix::fs::FileExt;
                         // A read, not a populate: pages mapped into this process are harder for the kernel to
                         // reclaim, and with them mapped the system swapped (176-301 MiB a run against 12-14).
                         let mut buf = vec![0u8; CHUNK];
                         for &c in part {
                             if self.cached(c as usize) { continue; }
                             let off = self.origin + (c as usize * CHUNK) as u64;
-                            if self.file.read_at(&mut buf, off).is_ok() { ok.fetch_add(1, Relaxed); }
+                            if crate::gguf::read_at(&self.file, &mut buf, off).is_ok() { ok.fetch_add(1, Relaxed); }
                         }
                     });
                 }
