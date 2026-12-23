@@ -1,6 +1,7 @@
 //! One token sequence: a slot of a `GpuModel` that all sequences share, or the state of the CPU model.
-use super::{cpu::Cache, load::Loaded};
-use crate::{engine::{Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, gguf::Gguf, gpu_model::{Ahead, GpuModel, KvNoRoom, step_rows_max}, model::{self, State}, ops::Sampler, tokenizer::Tokenizer, vision};
+use crate::engine::kv::Sequence as _;
+use super::{cpu::Text, load::Loaded};
+use crate::{engine::{Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, gguf::Gguf, gpu_model::{Ahead, GpuModel, KvNoRoom, step_rows_max}, model, ops::Sampler, tokenizer::Tokenizer, vision};
 use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -9,7 +10,7 @@ struct Parked { slot: usize, since: u64, kv: Vec<Vec<u8>> }
 
 struct Gpu<'a> { g: Box<GpuModel<'a>>, parked: Vec<Parked>, busy: Vec<Option<u64>>, clock: u64 }
 
-enum Run<'a> { Gpu(Mutex<Gpu<'a>>), Cpu(Mutex<(Box<State>, Cache)>) }
+enum Run<'a> { Gpu(Mutex<Gpu<'a>>), Cpu(Mutex<Box<Text>>) }
 
 /// The weights and what runs on them. `run` borrows `model`, so it is dropped first.
 struct Core<'a> { run: std::mem::ManuallyDrop<Run<'a>>, model: *mut model::Model<'a>, slots: usize, multi: bool, mtp: bool }
@@ -91,7 +92,7 @@ impl<'a> Seq<'a> {
             Ok(Loaded::Gpu(g)) => {
                 Run::Gpu(Mutex::new(Gpu::new(g)))
             }
-            Ok(Loaded::Cpu(st, c)) => Run::Cpu(Mutex::new((st, c))),
+            Ok(Loaded::Cpu(t)) => Run::Cpu(Mutex::new(t)),
             // SAFETY: nothing borrows it any more.
             Err(e) => { drop(unsafe { Box::from_raw(model) }); return Err(e); }
         };
@@ -129,7 +130,7 @@ impl<'a> Seq<'a> {
         Some(g)
     }
 
-    fn cpu(&self) -> MutexGuard<'_, (Box<State>, Cache)> {
+    fn cpu(&self) -> MutexGuard<'_, Box<Text>> {
         let Run::Cpu(c) = &*self.core.run else { unreachable!("asked for the CPU state of a GPU model") };
         c.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -150,12 +151,14 @@ impl<'a> Seq<'a> {
             else if !ahead { g.stretch_steps(ids)? }
             else { g.stretch_read(ids)?; if ends { g.stretch_close()? } else { vec![] } }
         } else {
-            let (st, _) = &mut *self.cpu();
-            let m = self.model();
-            match &self.image {
+            let (mut t, m) = (self.cpu(), self.model());
+            let st = &mut t.st;
+            let l = match &self.image {
                 Some(v) => vision::feed_prompt_part(m, st, v, &embs, a..b)?,
                 None => rayon::scope(|_| m.prefill(st, ids, &mut crate::term::prefilled)),
-            }
+            };
+            t.fed(if self.want.is_empty() { ids } else { &self.want[a..b] });
+            l
         };
         if self.want.is_empty() { self.keys.extend(ids); } else { self.keys.extend(&self.want[a..b]); }
         if ends { self.ahead = None; }
@@ -256,9 +259,7 @@ impl<'a> Model for Seq<'a> {
             g.set_busy(self.slot, None);
             return;
         }
-        let (st, cache) = &mut *self.cpu();
-        cache.clear();
-        **st = State::new(&self.model().cfg);
+        self.cpu().clear();
     }
     fn chunk(&self) -> usize {
         if self.core.multi { return usize::MAX; }
@@ -288,9 +289,7 @@ impl<'a> Model for Seq<'a> {
             g.set_busy(self.slot, Some(false));
             (g.g.prompt_open(&self.want, w.keep, self.image.is_some())?, None)
         } else {
-            let (st, cache) = &mut *self.cpu();
-            cache.set_owner(w.owner);
-            cache.open(self.model(), st, &self.want)
+            self.cpu().open(w.owner, &self.want)
         };
         self.keys = self.want[..n].to_vec();
         Ok((n, ready))
@@ -324,8 +323,7 @@ impl<'a> Model for Seq<'a> {
                 Mark::End(_) => { g.g.prompt_done(&self.keys, next)?; g.set_busy(self.slot, Some(true)); }
             }
         } else {
-            let (st, cache) = &mut *self.cpu();
-            match at { Mark::System => cache.system(self.model(), st), Mark::End(l) => cache.prompt(self.model(), st, &self.keys, l), _ => {} }
+            match at { Mark::System => self.cpu().mark(None), Mark::End(l) => self.cpu().mark(Some(l)), _ => {} }
         }
         Ok(())
     }
@@ -338,11 +336,12 @@ impl<'a> Model for Seq<'a> {
         }
         let mut row = self.row;
         let logits = if let Some(mut g) = self.gpu() { g.g.force_tokens(&[id], &mut row)? } else {
-            let (st, cache) = &mut *self.cpu();
+            let mut t = self.cpu();
             // Stay on the Rayon pool across layers: submitting each matrix from here would park and wake this thread
             // hundreds of times a token.
-            let l = rayon::scope(|_| self.model().step(st, id));
-            cache.fed(id);
+            let (m, st) = (self.model(), &mut t.st);
+            let l = rayon::scope(|_| m.step(st, id));
+            t.fed(&[id]);
             l
         };
         self.row = row;

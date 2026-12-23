@@ -27,7 +27,7 @@ impl<'a> DsModel<'a> {
         self.tr("ffn_moe_logits", il as i32, &logits);
         let mut sel = route(logits, self.router_bias(il, token), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         if let Some(dir) = &crate::settings::get().testing.routes {
-            let at = self.toks.len().saturating_sub(1) * cfg.n_used;
+            let at = self.kv.toks.len().saturating_sub(1) * cfg.n_used;
             if let Some(b) = std::fs::read(dir.join(format!("ffn_moe_topk-{il}.f32"))).ok().as_deref().and_then(|b| b.get(at * 4..(at + cfg.n_used) * 4)) {
                 let ids: Vec<usize> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize).collect();
                 let p = |i: usize| { let l = logits[i]; (if l > 20.0 { l } else { l.exp().ln_1p() }).sqrt() };

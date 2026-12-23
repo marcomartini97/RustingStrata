@@ -132,7 +132,7 @@ fn speculative_ngram_and_dspark_match_greedy() {
 
     let Ok(dspark) = std::env::var("STRATA_INKLING2_DSPARK") else { return };
     let opts = rusting_strata::engine::Opts { ctx: 2048, draft_model: Some(dspark.into()), ..Default::default() };
-    let mut m = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::load(&g, &tok, &opts).unwrap().m;
+    let mut m = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::load(&g, &tok, &opts).unwrap();
     let got = spec_run(&mut m, &ids, n_gen, &eos);
     eprintln!("DSpark drafts: accepted {}/{}", m.drafts.1, m.drafts.0);
     assert!(m.drafts.0 > 0, "DSpark proposed no drafts");

@@ -6,24 +6,16 @@ use crate::{chat::{Json, Template, IMAGE_MARK}, engine::{self, Arch, Calls, Imag
 pub struct DeepSeek;
 
 impl engine::Model for DsModel<'_> {
-    fn toks(&self) -> &[u32] { &self.toks }
+    engine::sequence!(self);
     fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
-    fn reset(&mut self) { Self::reset(self) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> {
         let r = self.prefill_images(ids, rows.list());
-        if r.is_err() { Self::reset(self); }
+        if r.is_err() { self.reset(); }
         r
     }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
-    fn chunk(&self) -> usize { self.chunk_limit(self.toks.len()) }
-    // Snapshots at the turns: a regenerated or edited reply continues from the last one its prompt shares.
-    fn reusable(&self, ids: &[u32]) -> usize { Self::reusable(self, ids) }
-    fn resume(&mut self, ids: &[u32]) -> (usize, Option<Vec<f32>>) { Self::resume(self, ids) }
-    fn mark(&mut self, at: engine::Mark) -> anyhow::Result<()> {
-        match at { engine::Mark::Start => Self::mark(self, None), engine::Mark::End(l) => Self::mark(self, Some(l)), _ => {} }
-        Ok(())
-    }
+    fn chunk(&self) -> usize { self.chunk_limit(self.kv.toks.len()) }
     fn slots(&mut self, n: usize) -> Vec<Self> { (0..n).map(|_| self.new_slot()).collect() }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
     fn describe(&self) -> String { describe(&self.cfg) }

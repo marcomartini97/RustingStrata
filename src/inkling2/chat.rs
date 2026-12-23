@@ -1,60 +1,39 @@
 //! Inkling 2 on the shared engine. A reply is a list of blocks, each `<|message_model|>`, a content token, the body and
 //! `<|end_message|>`; the model writes the block headers itself, so the prompt has no generation prefix.
-use super::forward::{Checkpoint, Inkling2Model};
+use super::forward::Inkling2Model;
 use crate::{chat::{IMAGE_MARK, Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Place, Reply, Rows, Sink, Turn}, gguf::Gguf, ops::Sampler, serve::DraftModel, tokenizer::Tokenizer};
 use anyhow::{Context, bail};
 
 #[derive(Default)]
 pub struct Inkling2;
 
-/// The model with its state at the end of the last prompt, to which a regenerated or edited reply goes back.
-pub struct Seq<'a> { pub m: Inkling2Model<'a>, turn: Option<(Checkpoint, Vec<f32>)> }
-
-impl engine::Model for Seq<'_> {
-    fn toks(&self) -> &[u32] { &self.m.toks }
-    fn ctx(&self) -> usize { self.m.max_ctx }
-    fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
+impl engine::Model for Inkling2Model<'_> {
+    engine::sequence!(self);
+    fn ctx(&self) -> usize { self.max_ctx }
+    fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Inkling2::CHUNK) }
-    fn reset(&mut self) { self.m.reset(); self.turn = None; }
-    fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.m.prefill_embds(&rows.seq(ids))) }
-    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(self.m.step(id)) }
-    fn reusable(&self, ids: &[u32]) -> usize {
-        let t = &self.m.toks;
-        if t.len() < ids.len() && ids.starts_with(t) { return t.len(); }
-        self.turn.as_ref().filter(|(c, _)| ids.starts_with(&c.toks)).map_or(0, |(c, _)| c.toks.len())
-    }
-    fn resume(&mut self, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
-        let n = self.reusable(ids);
-        if n == 0 { self.reset(); }
-        if n == 0 || n == self.m.toks.len() && n < ids.len() && ids.starts_with(&self.m.toks) { return (n, None); }
-        let (c, l) = self.turn.as_ref().unwrap();
-        self.m.restore(c);
-        (n, (n == ids.len()).then(|| l.clone()))
-    }
-    fn mark(&mut self, at: engine::Mark) -> anyhow::Result<()> {
-        if let engine::Mark::End(l) = at { self.turn = Some((self.m.checkpoint(), l.to_vec())); }
-        Ok(())
-    }
+    fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.prefill_embds(&rows.seq(ids))) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
     fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
-        Ok(self.m.has_spec().then(|| Drafted { toks: self.m.spec_step(id, room, eos, smp), logits: None }))
+        Ok(self.has_spec().then(|| Drafted { toks: self.spec_step(id, room, eos, smp), logits: None }))
     }
     fn drafts(&self) -> Drafts {
-        let model = if self.m.dspark.is_some() { DraftModel::Dspark } else { DraftModel::None };
-        Some((crate::serve::draft_kind(model, crate::serve::ngram_enabled(self.m.ngram.as_ref())), self.m.drafts.0, self.m.drafts.1))
+        let model = if self.dspark.is_some() { DraftModel::Dspark } else { DraftModel::None };
+        Some((crate::serve::draft_kind(model, crate::serve::ngram_enabled(self.ngram.as_ref())), self.drafts.0, self.drafts.1))
     }
-    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.m.cfg.n_layer, self.m.cfg.n_expert, self.m.slab_layers())) }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, self.slab_layers())) }
     fn describe(&self) -> String {
-        let c = &self.m.cfg;
+        let c = &self.cfg;
         format!("inkling2: {} layers ({} layer runs a token), {} experts ({} used)", c.n_layer, c.n_slot(), c.n_expert, c.n_used)
     }
 }
 
 impl Arch for Inkling2 {
     fn efforts(&self, _g: &Gguf) -> Vec<String> { crate::engine::levels("none minimal low medium high xhigh") }
-    type Model<'a> = Seq<'a>;
+    type Model<'a> = Inkling2Model<'a>;
     const NAMES: &'static [&'static str] = &[super::ARCH, super::ARCH_RUNS];
     const CHUNK: usize = 2048;
-    fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> anyhow::Result<Seq<'a>> {
+    fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> anyhow::Result<Inkling2Model<'a>> {
         // With several GPUs the plain weights stay on GPU 0, where the device decode state lives.
         engine::place(Place { share: Some("0.6,0.9"), plain_first: true, ..Default::default() });
         // Before the model, so its weights count in the VRAM budget.
@@ -69,7 +48,7 @@ impl Arch for Inkling2 {
             cfg.n_vocab = m.cfg.n_vocab;
             m.ngram = Some(crate::ngram::NgramDrafter::new(cfg, Some(tok))?);
         }
-        Ok(Seq { m, turn: None })
+        Ok(m)
     }
     fn render(&self, t: &Turn) -> anyhow::Result<String> {
         Ok(render_with_effort(t.msgs, t.tools, &parse_effort(t.effort, t.think_set.then_some(t.think), t.think)?))

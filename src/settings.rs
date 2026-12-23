@@ -87,11 +87,8 @@ pub fn profile() -> bool { get().profile }
 /// The K and V cache formats.
 pub fn kv() -> (String, String) { get().kv.clone().unwrap_or_else(|| ("f16".into(), "f16".into())) }
 
-/// The CPU's share of the experts missing from VRAM when it is fixed; `--fixed-experts` keeps them all on the GPU.
-pub fn cpu_share() -> Option<f32> {
-    let s = get();
-    s.cpu_frac.map(|v| v as f32).or(s.fixed_experts.then_some(0.0))
-}
+/// `--cpu-frac`: the CPU's share of the experts missing from VRAM. With `--fixed-experts` alone it stays where it starts.
+pub fn cpu_share() -> Option<f32> { get().cpu_frac.map(|v| v as f32) }
 
 /// Whether layer outputs are recorded, which needs every token computed on its own.
 pub fn recording() -> bool { let s = get(); s.trace || s.dump.is_some() }

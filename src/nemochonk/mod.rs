@@ -8,6 +8,7 @@ pub mod forward {
 mod kv;
 mod mtp;
 mod mtp_cuda;
+use crate::engine::kv::{Kv, OnCard, Parts, Sequence};
 use crate::{
     deepseek::mat::{self, Mat},
     gguf::Gguf,
@@ -54,8 +55,9 @@ struct Residual {
     mix: Vec<f32>,
     write: Vec<f32>,
 }
+#[derive(Clone)]
 struct Delta<'a> {
-    resident: Option<device::Resident>,
+    resident: OnCard<device::Resident>,
     disabled: bool,
     gate: Mat<'a>,
     alpha: Mat<'a>,
@@ -67,8 +69,9 @@ struct Delta<'a> {
     history: Vec<f32>,
     state: Vec<f32>,
 }
+#[derive(Clone)]
 struct Attention<'a> {
-    prefix: Option<device::Prefix>,
+    prefix: OnCard<device::Prefix>,
     ik: Mat<'a>,
     iq: Mat<'a>,
     proj: Mat<'a>,
@@ -80,10 +83,12 @@ struct Attention<'a> {
     keys: kv::Cache,
     values: kv::Cache,
 }
+#[derive(Clone)]
 enum Mixer<'a> {
     Delta(Delta<'a>),
     Attention(Attention<'a>),
 }
+#[derive(Clone)]
 struct Moe<'a> {
     mapped: bool,
     read: Read,
@@ -96,12 +101,14 @@ struct Moe<'a> {
     down: Mat<'a>,
     gpu_exps: std::sync::Arc<std::sync::Mutex<Table>>,
 }
+#[derive(Clone)]
 struct Ffn<'a> {
     res: Residual,
     up: Mat<'a>,
     down: Mat<'a>,
     moe: Option<Moe<'a>>,
 }
+#[derive(Clone)]
 struct Layer<'a> {
     res: Residual,
     qkv: [Mat<'a>; 3],
@@ -114,7 +121,7 @@ pub struct Model<'a> {
     /// Drafts from the text itself, for a lone sequence without the MTP head.
     pub(super) ngrams: Option<crate::engine::draft::Ngrams>,
     pub cfg: Config,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     emb: Mat<'a>,
     head: Read,
     output: Mat<'a>,
@@ -132,6 +139,33 @@ pub struct Model<'a> {
     /// Seconds the GPU and the CPU spent on the experts of the last prompt chunk.
     sides: (f32, f32),
     cpu_frac: Option<f64>,
+}
+
+impl Sequence for Model<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        // Drafts that are not decided yet are in the states.
+        if self.mtp.as_ref().is_some_and(|d| d.pending()) { p.fail(); }
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Delta(d) => {
+                    if p.saving() && let Err(e) = d.fetch() { crate::say!("NemoChonk state: {e:#}"); p.fail(); }
+                    p.state(&mut d.state);
+                    p.state(&mut d.history);
+                }
+                Mixer::Attention(a) => a.holds(p),
+            }
+        }
+        if let Some(d) = &mut self.mtp { d.holds(p); }
+    }
+    fn moved(&mut self) {
+        let n = self.kv.toks.len();
+        for l in &mut self.layers {
+            match &mut l.mixer { Mixer::Delta(d) => *d.resident = None, Mixer::Attention(a) => a.cut_prefix(n) }
+        }
+        if let Some(d) = &mut self.mtp { d.moved(n); }
+    }
 }
 
 /// Slots of `each` bytes that fit in `free` bytes of VRAM after `first` bytes for everything else.
@@ -346,7 +380,7 @@ impl<'a> Model<'a> {
             let (mixer, q, k, val, out) = match at("attention.head_count_kv")? {
                 0 => (
                     Mixer::Delta(Delta {
-                        resident: None,
+                        resident: OnCard::default(),
                         disabled: false,
                         gate: m("attn_gate", D, H * V)?,
                         alpha: m("ssm_alpha", D, H)?,
@@ -369,7 +403,7 @@ impl<'a> Model<'a> {
                 ),
                 1 => (
                     Mixer::Attention(Attention {
-                        prefix: None,
+                        prefix: OnCard::default(),
                         ik: m("indexer.attn_k", D, K)?,
                         iq: m("indexer.attn_q_b", D, 4 * K)?,
                         proj: m("indexer.proj", D, 4)?,
@@ -494,7 +528,7 @@ impl<'a> Model<'a> {
             experts: None,
             overlap: crate::overlap::nemo_enabled(),
             cfg,
-            toks: Vec::new(),
+            kv: Kv::default(),
             emb,
             output,
             head,
@@ -1803,71 +1837,13 @@ impl<'a> Model<'a> {
     /// `GpuPipe` scratch, `HostCache`, and hot-expert residency table, with fresh recurrent Delta
     /// states and Attention KV caches for `--parallel` serving.
     pub fn new_slot(&self) -> Self {
-        let layers = self
-            .layers
-            .iter()
-            .map(|l| {
-                let mixer = match &l.mixer {
-                    Mixer::Delta(d) => Mixer::Delta(Delta {
-                        resident: None,
-                        disabled: d.disabled,
-                        gate: d.gate,
-                        alpha: d.alpha,
-                        beta: d.beta,
-                        a: d.a.clone(),
-                        dt: d.dt.clone(),
-                        norm: d.norm.clone(),
-                        conv: d.conv.clone(),
-                        history: vec![0.; 3 * C],
-                        state: vec![0.; H * K * V],
-                    }),
-                    Mixer::Attention(a) => Mixer::Attention(Attention {
-                        prefix: None,
-                        ik: a.ik,
-                        iq: a.iq,
-                        proj: a.proj,
-                        kn: a.kn.clone(),
-                        kb: a.kb.clone(),
-                        qn: a.qn.clone(),
-                        qb: a.qb.clone(),
-                        index: Vec::new(),
-                        keys: a.keys.new_empty(),
-                        values: a.values.new_empty(),
-                    }),
-                };
-                let ffn = l.ffn.as_ref().map(|f| Ffn {
-                    res: f.res.clone(),
-                    up: f.up,
-                    down: f.down,
-                    moe: f.moe.as_ref().map(|m| Moe {
-                        mapped: m.mapped,
-                        read: m.read.clone(),
-                        router: m.router,
-                        bias: m.bias.clone(),
-                        compress: m.compress,
-                        expand: m.expand,
-                        norm: m.norm.clone(),
-                        up: m.up,
-                        down: m.down,
-                        gpu_exps: std::sync::Arc::clone(&m.gpu_exps),
-                    }),
-                });
-                Layer {
-                    res: l.res.clone(),
-                    qkv: l.qkv,
-                    output: l.output,
-                    mixer,
-                    ffn,
-                }
-            })
-            .collect();
-        Self {
+        let mut s = Self {
             cfg: self.cfg.clone(),
-            toks: Vec::new(),
+            kv: Kv::default(),
             emb: self.emb,
             head: self.head.clone(),
             output: self.output,
-            layers,
+            layers: self.layers.clone(),
             layer_card: self.layer_card.clone(),
             host: self.host.clone(),
             experts: self.experts.clone(),
@@ -1881,7 +1857,9 @@ impl<'a> Model<'a> {
             cpu_frac: self.cpu_frac,
             shares: self.shares.clone(),
             sides: (0., 0.),
-        }
+        };
+        s.clear();
+        s
     }
 
     /// How many of `want` slots fit in VRAM. A slot keeps its recurrent state on the card of each Delta layer, outside
@@ -1932,16 +1910,6 @@ impl<'a> Model<'a> {
             takes a slower path. To avoid it, {hint}lower --vram-margin", off.len(), self.layers.len());
     }
 
-    /// Number of leading tokens of `ids` this sequence can reuse without resetting (recurrent state
-    /// cannot be rolled back mid-sequence, so reuse requires `self.toks` to be a strict prefix of `ids`).
-    pub fn reusable(&self, ids: &[u32]) -> usize {
-        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
-            self.toks.len()
-        } else {
-            0
-        }
-    }
-
     /// GPU index assigned to each layer (`0..n_layer`).
     pub fn layer_cards(&self) -> &[usize] {
         &self.layer_card
@@ -1975,25 +1943,6 @@ impl<'a> Model<'a> {
     fn place_experts(&self, n: usize) -> Result<()> { self.experts.as_ref().map_or(Ok(()), |c| c.after(n)) }
 
 
-    pub fn reset(&mut self) {
-        if let Some(d) = &mut self.mtp { d.reset(); }
-        self.toks.clear();
-        for l in &mut self.layers {
-            match &mut l.mixer {
-                Mixer::Delta(d) => {
-                    d.resident = None;
-                    d.history.fill(0.);
-                    d.state.fill(0.);
-                }
-                Mixer::Attention(a) => {
-                    a.prefix = None;
-                    a.index.clear();
-                    a.keys.clear();
-                    a.values.clear();
-                }
-            }
-        }
-    }
     pub fn step(&mut self, id: u32) -> Vec<f32> {
         self.try_step(id).expect("NemoChonk step")
     }
@@ -2002,7 +1951,7 @@ impl<'a> Model<'a> {
     /// is reset: its next prompt is read from the start.
     pub fn try_step(&mut self, id: u32) -> Result<Vec<f32>> {
         let r = self.step_inner(id);
-        if r.is_err() { self.reset(); }
+        if r.is_err() { self.clear(); }
         r
     }
 
@@ -2014,7 +1963,7 @@ impl<'a> Model<'a> {
                 self.speculative_step(id)
             };
         }
-        self.toks.push(id);
+        self.kv.toks.push(id);
         if let Some(pool) = self.pool.clone() {
             pool.install(|| self.forward(&[id], &[], false))
         } else {
@@ -2046,7 +1995,7 @@ impl<'a> Model<'a> {
             if slots[0].host.is_none() && slots[0].cpu_frac.is_none() { slots[0].shares.batch.took(tune::Cost { secs: t.elapsed().as_secs_f32(), units: n as f32, ..Default::default() }); }
             slots[0].place_experts(1)?;
             for (s, &id) in slots.iter_mut().zip(ids) {
-                s.toks.push(id);
+                s.kv.toks.push(id);
             }
             Ok(Some(got))
         };
@@ -2061,7 +2010,7 @@ impl<'a> Model<'a> {
             Err(e) => Err(e),
         };
         if out.is_err() {
-            for s in slots.iter_mut() { s.reset(); }
+            for s in slots.iter_mut() { s.clear(); }
         }
         out
     }
@@ -2478,7 +2427,7 @@ impl<'a> Model<'a> {
         }
         let run = |m: &mut Self| -> Result<Vec<f32>> {
             m.settle()?;
-            m.toks.extend_from_slice(ids);
+            m.kv.toks.extend_from_slice(ids);
             m.forward(ids, images, true)
         };
         let logits = if let Some(pool) = self.pool.clone() {
@@ -2486,7 +2435,7 @@ impl<'a> Model<'a> {
         } else {
             run(self)
         };
-        if logits.is_err() { self.reset(); }
+        if logits.is_err() { self.clear(); }
         logits
     }
     /// Limit simultaneous cold expert pins when the checkpoint exceeds host memory.
@@ -2533,7 +2482,7 @@ impl<'a> Model<'a> {
             let _slot_lock = shared_slots.then(|| gpu_guard.lock().unwrap());
             self.make_expert_room(n)?;
             // The first chunk of a text costs less than later ones: attention is still short.
-            let first = self.toks.len() <= ids.len() && t_chunks == 0;
+            let first = self.kv.toks.len() <= ids.len() && t_chunks == 0;
             t_chunks += 1;
             let t = std::time::Instant::now();
             if let Some(got) = self.forward_gpu_pipe(&emb_flat, n, first, self.mtp.is_some())? {
@@ -3284,7 +3233,7 @@ mod tests {
             nvfp4_scale_off: None,
         };
         let mut a = Attention {
-            prefix: None,
+            prefix: OnCard::default(),
             ik: mat(K),
             iq: mat(4 * K),
             proj: mat(4),
@@ -3354,7 +3303,7 @@ mod tests {
         let g = Gguf::open(path.as_ref())?;
         let mut m = Model::new(&g)?;
         let mut run = |overlap| {
-            m.reset();
+            m.clear();
             m.overlap = overlap;
             (m.prefill(&[1, 3, 2000]), m.step(42))
         };
@@ -3375,7 +3324,7 @@ mod tests {
         let mut m = Model::new(&g)?;
         let ids = [1, 3, 2000];
         let batch = m.prefill(&ids);
-        m.reset();
+        m.clear();
         let mut single = vec![];
         for id in ids {
             single = m.step(id);
@@ -3403,6 +3352,8 @@ mod tests {
     #[test]
     #[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
     fn checkpoint_step_batch_matches_solo() -> Result<()> {
+        // The CPU's share would change between the runs that are compared, and with it their rounding.
+        crate::settings::update(|s| s.fixed_experts = true);
         crate::engine::use_gpu();
         let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
@@ -3418,11 +3369,11 @@ mod tests {
         let (mut solo, mut noise) = (vec![], 0f32);
         for p in &ids {
             let at = p.len() - N;
-            a.reset();
+            a.clear();
             a.prefill(&p[..at]);
             let steps: Vec<_> = p[at..].iter().map(|&t| a.step(t)).collect();
             for (k, w) in steps.iter().enumerate() {
-                a.reset();
+                a.clear();
                 let e = err(&a.prefill(&p[..=at + k]), w);
                 eprintln!("prompt against steps: relative RMS {e}");
                 noise = noise.max(e);
@@ -3432,8 +3383,8 @@ mod tests {
         // Rows of the batch (x, y), step by step.
         let mut pair = |x: usize, y: usize| -> Result<Vec<Vec<Vec<f32>>>> {
             let at = [x, y].map(|i| ids[i].len() - N);
-            a.reset();
-            b.reset();
+            a.clear();
+            b.clear();
             a.prefill(&ids[x][..at[0]]);
             b.prefill(&ids[y][..at[1]]);
             (0..N).map(|k| Model::step_batch(&mut [&mut a, &mut b], &[ids[x][at[0] + k], ids[y][at[1] + k]])).collect()
@@ -3470,8 +3421,10 @@ mod tests {
             piove, e nessuno lo sveglia prima che la cena sia pronta in tavola.")?;
         let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
         const START: usize = 34;
+        // Another text in between, whose experts take the place of the first ones.
+        let other: Vec<u32> = ids.iter().rev().map(|&t| (t * 31 + 7) % 60_000).cycle().take(160).collect();
         let run = |m: &mut Model, checked: bool| -> Result<Vec<Vec<f32>>> {
-            m.reset();
+            m.clear();
             m.prefill(&ids[..START]);
             if checked { check(m)?; }
             ids[START..].iter().enumerate().map(|(i, &t)| {
@@ -3480,7 +3433,10 @@ mod tests {
                 Ok(y)
             }).collect()
         };
-        let hot = [run(&mut m, true)?, run(&mut m, true)?];
+        let first = run(&mut m, true)?;
+        m.clear();
+        for (i, &t) in other.iter().enumerate() { m.try_step(t)?; if i % 32 == 31 { check(&m)?; } }
+        let hot = [first, run(&mut m, true)?];
         let (count, bytes) = vram.lock().unwrap().usage();
         eprintln!("{count} experts in {} MiB, {} copies", bytes >> 20, vram.lock().unwrap().swaps);
         ensure!(count > 100 && vram.lock().unwrap().swaps > count + 100, "too few experts were replaced to test it");
@@ -3595,7 +3551,7 @@ mod tests {
         // How far rounding alone takes the logits: the same tokens read as a prompt.
         let mut noise = 0f32;
         for at in START..ids.len() {
-            m.reset();
+            m.clear();
             noise = noise.max(err(&m.prefill(&ids[..=at]), &cold[at - START]));
         }
         for h in &hot {
@@ -3671,7 +3627,7 @@ mod tests {
                 logit_bias: false,
                 top: 64,
             },
-            toks: vec![1, 2, 3],
+            kv: Kv::of(vec![1, 2, 3]),
             emb: dummy(4, D),
             head: Read { w: vec![1.; 3], norm: vec![1.; D] },
             output: dummy(4, D),
@@ -3681,7 +3637,7 @@ mod tests {
                     qkv: [dummy(4, 4), dummy(4, 4), dummy(4, 4)],
                     output: dummy(4, 4),
                     mixer: Mixer::Delta(Delta {
-                        resident: None,
+                        resident: OnCard::default(),
                         disabled: false,
                         gate: dummy(4, 4),
                         alpha: dummy(4, 4),
@@ -3700,7 +3656,7 @@ mod tests {
                     qkv: [dummy(4, 4), dummy(4, 4), dummy(4, 4)],
                     output: dummy(4, 4),
                     mixer: Mixer::Attention(Attention {
-                        prefix: None,
+                        prefix: OnCard::default(),
                         ik: dummy(4, 4),
                         iq: dummy(4, 4),
                         proj: dummy(4, 4),
@@ -3752,7 +3708,7 @@ mod tests {
         assert_eq!(m0.layer_cards(), &[0, 1]);
 
         let m1 = m0.new_slot();
-        assert!(m1.toks.is_empty());
+        assert!(m1.kv.toks.is_empty());
         assert!(m1.expert_out.is_empty());
         assert_eq!(m1.layer_cards(), &[0, 1]);
         assert_eq!(std::sync::Arc::strong_count(&m0.gpu_guard), 2);

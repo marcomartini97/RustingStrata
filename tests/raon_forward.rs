@@ -4,6 +4,8 @@
 //!    reasoning effort steering, and `reset()` determinism.
 //! 2. Serve and unload the synthetic model, checking its reported context limit.
 //! 3. Optional real-model test gated by `STRATA_RAON_MODEL`.
+mod common;
+use rusting_strata::engine::kv::Sequence as _;
 use rusting_strata::{gguf::Gguf, raon::forward::RaonModel, tokenizer::Tokenizer};
 use std::io::Write;
 
@@ -84,7 +86,7 @@ fn build_synthetic_raon_gguf(path: &std::path::Path) {
     add_kv!(kv_u32_arr, "tokenizer.ggml.token_type", &vec![1; n_vocab]);
     add_kv!(kv_u32, "tokenizer.ggml.eos_token_id", n_vocab as u32 - 1);
     add_kv!(kv_u32, "raon1.block_count", n_layer as u32);
-    add_kv!(kv_u32, "raon1.context_length", 128);
+    add_kv!(kv_u32, "raon1.context_length", 512);
     add_kv!(kv_u32, "raon1.embedding_length", n_embd as u32);
     add_kv!(kv_u32, "raon1.feed_forward_length", n_ff as u32);
     add_kv!(kv_u32, "raon1.attention.head_count", n_head as u32);
@@ -243,7 +245,7 @@ fn unloaded_raon_keeps_its_effective_context() {
         std::thread::sleep(Duration::from_millis(50));
     };
     // When --ctx is omitted, Raon takes its context limit from the GGUF.
-    assert_eq!(loaded["max_context"], 128);
+    assert_eq!(loaded["max_context"], 512);
     http.post(format!("http://{addr}/api/unload")).header("Content-Type", "application/json").send("{}").unwrap();
     let asleep = health().unwrap();
     assert_eq!(asleep["unloaded"], true);
@@ -269,7 +271,7 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
     assert!(logits_chunk.iter().all(|v| v.is_finite()));
 
     // 2. Reset + token-by-token step
-    m.reset();
+    m.clear();
     let mut logits_seq = Vec::new();
     for &t in &prompt {
         logits_seq = m.step(t);
@@ -277,18 +279,21 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
     let max_diff = logits_chunk.iter().zip(&logits_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_diff < 1e-4, "chunked prefill vs step max_diff={max_diff}");
 
+    common::goes_back_like_fresh(&mut m, 48, 1e-3, |m, ids| m.prefill(ids));
+    common::forks_are_apart(&m, 48, 1e-3, |m, ids| m.prefill(ids));
+
     // 3. Effort steering changes logits when alpha changes ("none" = 0.0 vs "low" = 0.3)
-    m.reset();
+    m.clear();
     m.set_effort(Some("none"), false);
     let logits_none = m.prefill(&prompt);
-    m.reset();
+    m.clear();
     m.set_effort(Some("low"), true);
     let logits_low = m.prefill(&prompt);
     let steer_diff = logits_none.iter().zip(&logits_low).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(steer_diff > 1e-3, "effort steering had no effect: diff={steer_diff}");
 
     // 4. Speculative verify_greedy with partial mismatch must match token-by-token step bit-for-bit.
-    m.reset();
+    m.clear();
     m.set_effort(Some("none"), false);
     let l_base = m.prefill(&prompt[..4]);
     let mut m_step = RaonModel::new(&g).unwrap();

@@ -6,6 +6,7 @@ use anyhow::{Context, ensure};
 
 pub mod forward;
 
+#[derive(Clone)]
 pub struct Gemma4Config {
     pub n_layer: usize,
     pub n_embd: usize,
@@ -123,11 +124,10 @@ fn strip_thinking(text: &str) -> String {
 pub struct Gemma4;
 
 impl engine::Model for forward::Gemma4Model<'_> {
-    fn toks(&self) -> &[u32] { &self.toks }
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Gemma4::CHUNK) }
-    fn reset(&mut self) { Self::reset(self) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.prefill_seq(&rows.seq(ids))) }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }

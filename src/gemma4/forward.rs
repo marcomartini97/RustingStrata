@@ -1,5 +1,6 @@
 //! Single-token CPU reference forward for Gemma 4 (26B-A4B, dense, and the E models with per-layer embeddings and
 //! shared-KV layers; mirrors llama.cpp gemma4.cpp). Matvecs use the GPU when enabled.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::Gemma4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
@@ -37,18 +38,20 @@ struct Layer<'a> {
 }
 
 /// The per-layer embeddings of the E models: a token table with a slice a layer, and a projection of the input row.
+#[derive(Clone)]
 struct Ple<'a> {
     embd: Mat<'a>,
     proj: Mat<'a>,
     norm: Vec<f32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cache {
     k: Vec<f32>,
     v: Vec<f32>,
 }
 
+#[derive(Clone)]
 pub struct Gemma4Model<'a> {
     pub cfg: Gemma4Config,
     tok_embd: Mat<'a>,
@@ -56,10 +59,10 @@ pub struct Gemma4Model<'a> {
     /// proportional-rope frequency factors of the full-attention layers
     rope_freqs: Vec<f32>,
     ple: Option<Ple<'a>>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     cache: Vec<Cache>,
     balance: crate::engine::moe::Balance,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
 }
 
@@ -96,6 +99,14 @@ fn rope_by(x: &mut [f32], table: &[(f32, f32)]) {
 
 pub static PROF: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 fn lap(i: usize, t: &mut std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); *t = std::time::Instant::now(); }
+
+impl Sequence for Gemma4Model<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for c in &mut self.cache { p.grows(&mut c.k); p.grows(&mut c.v); }
+    }
+}
 
 impl<'a> Gemma4Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
@@ -147,18 +158,14 @@ impl<'a> Gemma4Model<'a> {
                 proj: Mat::load(g, "per_layer_model_proj.weight")?,
                 norm: vec_f32(g, "per_layer_proj_norm.weight")?,
             }) } else { None },
-            layers,
+            layers: std::sync::Arc::new(layers),
             cache: (0..n).map(|_| Cache::default()).collect(),
-            toks: vec![],
+            kv: Kv::default(),
             trace: crate::settings::get().trace,
             cfg,
         })
     }
 
-    pub fn reset(&mut self) {
-        self.cache.iter_mut().for_each(|c| { c.k.clear(); c.v.clear(); });
-        self.toks.clear();
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -487,8 +494,8 @@ impl<'a> Gemma4Model<'a> {
     /// Layer-major pass over a chunk of prompt tokens (no logits). `x`: the input row of each token.
     /// `ple_ids`: the per-layer table row of each token (`ple_inputs`).
     fn prefill_chunk(&mut self, toks: &[u32], mut x: Vec<f32>, ple_ids: &[u32]) {
-        let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.toks.len(), self.cfg.eps);
-        self.toks.extend_from_slice(toks);
+        let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.kv.toks.len(), self.cfg.eps);
+        self.kv.toks.extend_from_slice(toks);
         let pl = self.ple_inputs(ple_ids, &x);
         for il in 0..self.cfg.n_layer {
             let mut nrm = vec![0f32; nt * n];
@@ -573,8 +580,8 @@ impl<'a> Gemma4Model<'a> {
 
     fn forward_in(&mut self, tok: u32, mut x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
         let n = self.cfg.n_embd;
-        let pos = self.toks.len();
-        self.toks.push(tok);
+        let pos = self.kv.toks.len();
+        self.kv.toks.push(tok);
         self.tr("inp_scaled", -1, &x);
         let pl = self.ple_inputs(&[ple_id], &x);
         let mut nrm = vec![0f32; n];

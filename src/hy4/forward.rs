@@ -3,6 +3,7 @@
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! ponytail: the attention scores and the Engram projection of a chunk still run on the CPU one position at a time;
 //! a GPU kernel for the scores is the next step when prompt speed matters more.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::Hy4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
 use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w};
@@ -16,6 +17,7 @@ use rayon::prelude::*;
 /// Epsilon of every Engram norm (FLT_EPSILON).
 const ENGRAM_EPS: f32 = 1.1920929e-7;
 
+#[derive(Clone)]
 struct Hcw<'a> {
     f: Mat<'a>,
     base: Vec<f32>,
@@ -76,6 +78,7 @@ struct Layer<'a> {
     swa: bool,
 }
 
+#[derive(Clone)]
 pub struct Hy4Model<'a> {
     pub cfg: Hy4Config,
     tok_embd: Mat<'a>,
@@ -83,7 +86,7 @@ pub struct Hy4Model<'a> {
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     engram_tab: Option<Mat<'a>>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     /// Per layer: one row of kv_rank + n_rot floats per position (normed compressed KV, then the rotated key part).
     keys: Vec<Vec<f32>>,
     /// Per indexer layer: value|gate rows of the open group, and the pooled keys of the complete groups.
@@ -91,7 +94,7 @@ pub struct Hy4Model<'a> {
     idx_pools: Vec<Vec<f32>>,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
     balance: Balance,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
 }
 
@@ -163,6 +166,16 @@ fn kpool_select(ix: &Indexer, rope: &Rope, cfg: &Hy4Config, open: &mut Vec<f32>,
     sel
 }
 
+impl Sequence for Hy4Model<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for k in &mut self.keys { p.grows(k); }
+        for o in &mut self.idx_open { p.rolls(o); }
+        for k in &mut self.idx_pools { p.grows(k); }
+    }
+}
+
 impl<'a> Hy4Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = Hy4Config::from_gguf(g)?;
@@ -229,17 +242,13 @@ impl<'a> Hy4Model<'a> {
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
             balance,
-            layers,
+            layers: std::sync::Arc::new(layers),
             cfg,
-            toks: vec![],
+            kv: Kv::default(),
             trace: crate::settings::get().trace,
         })
     }
 
-    pub fn reset(&mut self) {
-        for v in self.keys.iter_mut().chain(&mut self.idx_open).chain(&mut self.idx_pools) { v.clear(); }
-        self.toks.clear();
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -359,7 +368,7 @@ impl<'a> Hy4Model<'a> {
         let (en, l, tab) = (self.cfg.engram.as_ref().unwrap(), self.layers[il].engram.as_ref().unwrap(), self.engram_tab.as_ref().unwrap());
         let n = self.cfg.n_embd;
         let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
-        let c0 = cid(self.toks[pos]);
+        let c0 = cid(self.kv.toks[pos]);
         // A token without a compressed id gets no Engram signal at all.
         if c0 >= 0 {
             let (ng, nh, hd) = (en.ngram, en.heads_per_ngram, en.head_dim);
@@ -368,7 +377,7 @@ impl<'a> Hy4Model<'a> {
             let mut toks = vec![en.token_map[en.pad_id] as u64; ng];
             toks[0] = c0 as u64;
             for s in 1..ng.min(pos + 1) {
-                let c = cid(self.toks[pos - s]);
+                let c = cid(self.kv.toks[pos - s]);
                 if c >= 0 { toks[s] = c as u64; }
             }
             let mult = &en.multipliers[e * ng..];
@@ -498,8 +507,8 @@ impl<'a> Hy4Model<'a> {
     fn prefill_chunk(&mut self, toks: &[u32]) {
         let t0 = std::time::Instant::now();
         let n = self.cfg.n_embd;
-        let p0 = self.toks.len();
-        self.toks.extend_from_slice(toks);
+        let p0 = self.kv.toks.len();
+        self.kv.toks.extend_from_slice(toks);
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut emb = vec![0f32; n];
             self.tok_embd.row_into(t as usize, &mut emb);
@@ -549,8 +558,8 @@ impl<'a> Hy4Model<'a> {
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let n = self.cfg.n_embd;
-        let pos = self.toks.len();
-        self.toks.push(tok);
+        let pos = self.kv.toks.len();
+        self.kv.toks.push(tok);
         let mut emb = vec![0f32; n];
         self.tok_embd.row_into(tok as usize, &mut emb);
         let mut x = emb.repeat(4);

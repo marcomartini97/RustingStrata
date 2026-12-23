@@ -1,4 +1,5 @@
 //! KRAFTON Raon-1 mini on the shared engine: its template and tool calls, and its drafts.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::{ARCH, forward::RaonModel};
 use crate::{chat::{Json, Msg}, engine::{self, Arch, Calls, Drafted, Drafts, Opts, Rows, Turn, dflash::{Drafter, Target}}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 
@@ -22,12 +23,19 @@ impl Target for RaonModel<'_> {
     fn verify(&mut self, id: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>) { self.verify_greedy(id, draft, eos) }
 }
 
+/// What the drafter remembers goes back with the model.
+impl Sequence for Seq<'_> {
+    fn kv(&self) -> &Kv { &self.m.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.m.kv }
+    fn holds(&mut self, p: &mut Parts) { self.m.holds(p); if let Some(d) = &mut self.dflash { d.holds(p); } }
+    fn moved(&mut self) { self.m.moved(); }
+}
+
 impl engine::Model for Seq<'_> {
-    fn toks(&self) -> &[u32] { &self.m.toks }
+    engine::sequence!(self);
     fn ctx(&self) -> usize { self.m.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Raon::CHUNK) }
-    fn reset(&mut self) { self.m.reset(); if let Some(d) = &mut self.dflash { d.reset(); } }
     fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> {
         let l = self.m.prefill(ids);
         if let Some(d) = &mut self.dflash { d.follow(&mut self.m); }
@@ -37,7 +45,7 @@ impl engine::Model for Seq<'_> {
     fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
         if !smp.is_greedy() { return Ok(None); }
         if let Some(d) = &mut self.dflash { return Ok(d.draft(&mut self.m, id, room, eos)); }
-        let (draft, order) = crate::ngram::suffix_draft_with_order(&self.m.toks, id, room.min(3), eos);
+        let (draft, order) = crate::ngram::suffix_draft_with_order(&self.m.kv.toks, id, room.min(3), eos);
         if draft.len() < 2 || order < 3 { return Ok(None); }
         let (toks, logits) = self.m.verify_greedy(id, &draft, eos);
         self.suffix.0 += draft.len();
@@ -49,7 +57,7 @@ impl engine::Model for Seq<'_> {
     }
     fn set_effort(&mut self, effort: Option<&str>, think: bool) {
         self.m.set_effort(effort, think);
-        if self.m.toks.is_empty() && let Some(d) = &mut self.dflash { d.reset(); }
+        if self.m.kv.toks.is_empty() { self.clear(); }
     }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.m.cfg.n_layer, self.m.cfg.n_expert, 0)) }
     fn describe(&self) -> String { format!("raon1: {} layers, {} experts ({} used)", self.m.cfg.n_layer, self.m.cfg.n_expert, self.m.cfg.n_used) }

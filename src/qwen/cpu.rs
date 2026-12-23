@@ -1,200 +1,81 @@
-//! Text chat reuse for one fast CPU runner. Attention appends to the live KV vectors,
-//! so a checkpoint only needs their lengths. DeltaNet and PLE overwrite their state.
-use crate::{model::{LayerState, Model, State}, term};
+//! The one text that the CPU runs of the Qwen family. The marks are at the end of the system prompt and of the prompt:
+//! templates strip a reply's reasoning or trailing spaces, so the next turn often goes back to one of them.
+use crate::{engine::kv::{Kv, Parts, Sequence}, model::{LayerState, State}, term};
 
-enum Layer {
-    Delta { conv: Vec<f32>, s: Vec<f32> },
-    Attention { k: usize, v: usize, ik: usize },
-}
+pub struct Text { kv: Kv, pub st: State, owner: u64 }
 
-struct Checkpoint {
-    pos: usize,
-    rope_pos: [i32; 4],
-    ple_prev: [i64; 2],
-    ple_hist: Vec<f32>,
-    layers: Vec<Layer>,
-    logits: Vec<f32>,
-}
-
-impl Checkpoint {
-    fn bytes(st: &State, vocab: usize) -> usize {
-        let recurrent = st.layers.iter().map(|ls| match ls {
-            LayerState::Recurrent { conv, s } => conv.len() + s.len(),
-            LayerState::Attn { .. } => 0,
-        }).sum::<usize>();
-        size_of::<Self>() + st.layers.len() * size_of::<Layer>()
-            + (recurrent + st.ple_hist.len() + vocab) * size_of::<f32>()
-    }
-
-    fn save(st: &State, logits: &[f32]) -> Box<Self> {
-        let layers = st.layers.iter().map(|ls| match ls {
-            LayerState::Recurrent { conv, s } => Layer::Delta { conv: conv.clone(), s: s.clone() },
-            LayerState::Attn { k, v, ik } => Layer::Attention { k: k.len(), v: v.len(), ik: ik.len() },
-        }).collect();
-        Box::new(Self {
-            pos: st.pos, rope_pos: st.rope_pos, ple_prev: st.ple_prev, ple_hist: st.ple_hist.clone(),
-            layers, logits: logits.to_vec(),
-        })
-    }
-
-    fn restore(&self, st: &mut State) {
-        debug_assert!(self.pos <= st.pos);
-        for (src, dst) in self.layers.iter().zip(&mut st.layers) {
-            match (src, dst) {
-                (Layer::Delta { conv, s }, LayerState::Recurrent { conv: c, s: state }) => {
-                    c.copy_from_slice(conv);
-                    state.copy_from_slice(s);
-                }
-                (Layer::Attention { k, v, ik }, LayerState::Attn { k: keys, v: vals, ik: index }) => {
-                    keys.truncate(*k);
-                    vals.truncate(*v);
-                    index.truncate(*ik);
-                }
-                _ => unreachable!("a checkpoint belongs to a single model"),
+impl Sequence for Text {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        let st = &mut self.st;
+        p.rolls(&mut st.pos);
+        p.rolls(&mut st.rope_pos);
+        p.rolls(&mut st.ple_prev);
+        p.state(&mut st.ple_hist);
+        for l in &mut st.layers {
+            match l {
+                LayerState::Recurrent { conv, s } => { p.state(conv); p.state(s); }
+                LayerState::Attn { k, v, ik } => for rows in [k, v, ik] { p.grows(rows); },
             }
         }
-        st.pos = self.pos;
-        st.rope_pos = self.rope_pos;
-        st.ple_prev = self.ple_prev;
-        st.ple_hist.copy_from_slice(&self.ple_hist);
     }
+    fn moved(&mut self) { if self.kv.toks.is_empty() { self.st.ple_prev = [-1, -1]; } }
 }
 
-pub struct Cache {
-    budget: usize,
-    owner: u64,
-    tokens: Vec<u32>,
-    system: Option<Box<Checkpoint>>,
-    prompt: Option<Box<Checkpoint>>,
-}
-
-impl Cache {
-    pub fn new(budget: usize) -> Self {
-        Self { budget, owner: 0, tokens: Vec::new(), system: None, prompt: None }
-    }
-
-    pub fn clear(&mut self) { *self = Self { owner: self.owner, ..Self::new(self.budget) }; }
-
-    pub fn set_owner(&mut self, owner: u64) {
-        if self.owner != owner {
-            self.clear();
-            self.owner = owner;
-        }
-    }
-
-    /// Record only tokens actually fed to the model, including any forced thinking delimiters.
-    pub fn fed(&mut self, token: u32) {
-        if !self.tokens.is_empty() { self.tokens.push(token); }
-    }
-
-    fn resume(&self, st: &mut State, ids: &[u32]) -> usize {
-        if self.tokens.len() != st.pos || self.tokens.is_empty() { return 0; }
-        let common = ids.iter().zip(&self.tokens).take_while(|(a, b)| a == b).count();
-        if common == st.pos && common < ids.len() { return common; }
-        // The template can strip a reply's reasoning or trailing spaces. Rewind to an exact
-        // checkpoint in that case. An arbitrary common prefix has no matching DeltaNet state.
-        for saved in [self.prompt.as_ref(), self.system.as_ref()].into_iter().flatten() {
-            if saved.pos <= common && (saved.pos < ids.len() || !saved.logits.is_empty()) {
-                saved.restore(st);
-                return saved.pos;
-            }
-        }
-        0
-    }
+impl Text {
+    /// `budget`: bytes for the marks (`--cache-ram`); 0 reads every prompt from the start.
+    pub fn new(st: State, budget: usize) -> Self { Text { kv: Kv::limited(budget), st, owner: 0 } }
 
     /// Goes back to the longest state `ids` continues, whose length it returns; with the logits when that is all of it.
-    pub fn open(&mut self, m: &Model, st: &mut State, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
-        let n = self.resume(st, ids);
-        term::reused(n);
-        if n == 0 {
-            self.clear();
-            if st.pos != 0 { *st = State::new(&m.cfg); }
-        } else if n == ids.len() {
-            self.tokens.truncate(n);
-            return (n, Some(self.prompt.as_ref().unwrap().logits.clone()));
-        }
-        self.prompt = None;
-        self.system = self.system.take().filter(|s| s.pos <= n);
-        (n, None)
+    /// One client never continues the text of another.
+    pub fn open(&mut self, owner: u64, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
+        if self.owner != owner { self.clear(); self.owner = owner; }
+        let r = self.resume(ids);
+        term::reused(r.0);
+        r
     }
 
-    /// The end of the system prompt.
-    pub fn system(&mut self, m: &Model, st: &State) {
-        if Checkpoint::bytes(st, m.cfg.n_vocab) + Checkpoint::bytes(st, 0) <= self.budget { self.system = Some(Checkpoint::save(st, &[])); }
-    }
-
-    /// The end of the prompt `ids`.
-    pub fn prompt(&mut self, m: &Model, st: &State, ids: &[u32], logits: &[f32]) {
-        if self.budget == 0 { return; }
-        self.tokens = ids.to_vec();
-        if Checkpoint::bytes(st, m.cfg.n_vocab) <= self.budget { self.prompt = Some(Checkpoint::save(st, logits)); }
-    }
+    /// Tokens the model has read, including any forced thinking delimiters.
+    pub fn fed(&mut self, toks: &[u32]) { self.kv.toks.extend_from_slice(toks); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn state(n: usize) -> State {
-        let x = n as f32;
-        State {
-            pos: n, rope_pos: [n as i32; 4], ple_prev: [n as i64, n as i64 - 1], ple_hist: vec![x; 3],
-            layers: vec![
-                LayerState::Recurrent { conv: vec![x], s: vec![x; 2] },
-                LayerState::Attn { k: vec![1.; n * 2], v: vec![2.; n * 2], ik: vec![3.; n] },
-            ],
-        }
-    }
+    use crate::model::Model;
 
     #[test]
-    fn rewind_requires_exact_tokens_and_restores_all_state() {
-        let mut cache = Cache::new(1 << 20);
-        cache.system = Some(Checkpoint::save(&state(2), &[]));
-        cache.prompt = Some(Checkpoint::save(&state(4), &[0.25, 0.5]));
-        cache.tokens = vec![1, 2, 3, 4];
-        cache.fed(5);
-        cache.fed(6);
-        for (ids, expected) in [
-            (&[1, 2, 3, 4, 5, 6, 7][..], 6),
-            (&[1, 2, 3, 4, 5, 9], 4),
-            (&[1, 2, 3, 4], 4),
-            (&[1, 2, 3, 9], 2),
-            (&[1, 2], 0), // the system checkpoint has no logits
-            (&[1, 9, 3, 4, 5], 0),
-        ] {
-            let mut st = state(6);
-            assert_eq!(cache.resume(&mut st, ids), expected);
-            if expected == 0 { continue; }
-            assert_eq!(st.pos, expected);
-            assert_eq!(st.rope_pos, [expected as i32; 4]);
-            assert_eq!(st.ple_prev, [expected as i64, expected as i64 - 1]);
-            assert_eq!(st.ple_hist, [expected as f32; 3]);
-            let LayerState::Recurrent { conv, s } = &st.layers[0] else { panic!() };
-            assert_eq!(conv, &[expected as f32]);
-            assert_eq!(s, &[expected as f32; 2]);
-            let LayerState::Attn { k, v, ik } = &st.layers[1] else { panic!() };
-            assert_eq!((k.len(), v.len(), ik.len()), (2 * expected, 2 * expected, expected));
-        }
-        assert_eq!(Checkpoint::bytes(&state(6), 500), Checkpoint::bytes(&state(1), 500));
-        cache.clear();
-        cache.fed(1);
-        assert_eq!(cache.resume(&mut state(1), &[1, 2]), 0);
-    }
-
-    #[test]
-    fn another_client_cannot_reuse_live_tokens_or_checkpoints() {
-        let mut cache = Cache::new(1 << 20);
-        cache.set_owner(14);
-        cache.tokens = vec![1, 2, 3];
-        cache.system = Some(Checkpoint::save(&state(2), &[]));
-        cache.prompt = Some(Checkpoint::save(&state(3), &[1.0]));
-        cache.set_owner(14);
-        assert_eq!(cache.resume(&mut state(3), &[1, 2, 3, 4]), 3);
-        cache.set_owner(27);
-        assert_eq!(cache.resume(&mut state(3), &[1, 2, 3, 4]), 0);
-        assert!(cache.system.is_none() && cache.prompt.is_none());
-        cache.clear();
-        assert_eq!(cache.owner, 27);
+    fn a_text_goes_back_to_its_marks_for_the_same_client() {
+        let layers = vec![LayerState::Recurrent { conv: vec![0.], s: vec![0.; 2] }, LayerState::Attn { k: vec![], v: vec![], ik: vec![] }];
+        let mut t = Text::new(State { pos: 0, rope_pos: [0; 4], ple_prev: [-1; 2], ple_hist: vec![0.; 3], layers }, 1 << 20);
+        let read = |t: &mut Text, ids: &[u32]| for &id in ids {
+            t.fed(&[id]);
+            t.st.pos += 1;
+            let x = t.st.pos as f32;
+            t.st.rope_pos = [x as i32; 4];
+            t.st.ple_prev = [id as i64, t.st.ple_prev[0]];
+            t.st.ple_hist.fill(x);
+            for l in &mut t.st.layers {
+                match l { LayerState::Recurrent { conv, s } => { conv.fill(x); s.fill(x); } LayerState::Attn { k, v, ik } => { k.extend([x; 2]); v.extend([x; 2]); ik.push(x); } }
+            }
+        };
+        assert_eq!(t.open(14, &[1, 2, 3, 4]), (0, None));
+        read(&mut t, &[1, 2]);
+        t.mark(None);
+        read(&mut t, &[3, 4]);
+        t.mark(Some(&[0.25]));
+        read(&mut t, &[5, 6]);
+        assert_eq!(t.open(14, &[1, 2, 3, 4, 5, 9]), (4, None));
+        assert_eq!((t.st.pos, t.st.rope_pos, t.st.ple_prev, &t.st.ple_hist[..]), (4, [4; 4], [4, 3], &[4.; 3][..]));
+        let LayerState::Recurrent { conv, s } = &t.st.layers[0] else { panic!() };
+        assert_eq!((&conv[..], &s[..]), (&[4.][..], &[4.; 2][..]));
+        let LayerState::Attn { k, v, ik } = &t.st.layers[1] else { panic!() };
+        assert_eq!((k.len(), v.len(), ik.len()), (8, 8, 4));
+        assert_eq!(t.open(14, &[1, 2, 3, 4]), (4, Some(vec![0.25])));
+        assert_eq!(t.open(27, &[1, 2, 3, 4, 5]), (0, None));
+        assert_eq!((t.st.pos, t.st.ple_prev), (0, [-1; 2]));
+        assert_eq!(t.open(14, &[1, 2, 3]), (0, None), "the first client's text is gone");
     }
 
     #[test]
@@ -204,8 +85,7 @@ mod tests {
         let mut m = Model::load(&g, None, &[]).unwrap();
         // Exercise QSA in a short conversation, including rewind into a partial pool.
         m.cfg.idx_top_k = 4;
-        let mut cache = Cache::new(256 << 20);
-        let mut st = State::new(&m.cfg);
+        let mut t = Text::new(State::new(&m.cfg), 256 << 20);
         for (ids, expected) in [
             (&[1, 2, 3, 4, 5][..], 0),
             (&[1, 2, 3, 4, 5, 6, 7, 8], 7), // prompt plus reply
@@ -214,22 +94,23 @@ mod tests {
             (&[1, 2, 9, 8], 2), // system only
             (&[9, 8, 7, 6], 0),
         ] {
-            let (reused, ready) = cache.open(&m, &mut st, ids);
+            let (reused, ready) = t.open(0, ids);
             let got = ready.unwrap_or_else(|| {
-                if reused < 2 { m.prefill_prefix(&mut st, &ids[reused..2], &mut |_| {}); cache.system(&m, &st); }
-                let at = st.pos;
-                let l = m.prefill(&mut st, &ids[at..], &mut |_| {});
-                cache.prompt(&m, &st, ids, &l);
+                if reused < 2 { m.prefill_prefix(&mut t.st, &ids[reused..2], &mut |_| {}); t.fed(&ids[reused..2]); t.mark(None); }
+                let at = t.st.pos;
+                let l = m.prefill(&mut t.st, &ids[at..], &mut |_| {});
+                t.fed(&ids[at..]);
+                t.mark(Some(&l));
                 l
             });
             assert_eq!(reused, expected);
             let mut fresh = State::new(&m.cfg);
             let want = m.prefill(&mut fresh, ids, &mut |_| {});
             assert!(got.iter().map(|x| x.to_bits()).eq(want.iter().map(|x| x.to_bits())));
-            for t in [6, 7] {
-                let got = m.step(&mut st, t);
-                cache.fed(t);
-                let want = m.step(&mut fresh, t);
+            for id in [6, 7] {
+                let got = m.step(&mut t.st, id);
+                t.fed(&[id]);
+                let want = m.step(&mut fresh, id);
                 assert!(got.iter().map(|x| x.to_bits()).eq(want.iter().map(|x| x.to_bits())));
             }
         }

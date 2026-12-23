@@ -201,7 +201,7 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, with: Attached,
                     let k = s.matches(crate::chat::IMAGE_MARK).count();
                     Ok(if s.is_empty() { 0 } else { p.starts_with(&enc.ids(&a, &tok, s, &sources[..k], usize::MAX / 2)?) })
                 };
-                let keep = mark(&keep)?;
+                let keep = if keep.is_empty() { p.ids.len() } else { mark(&keep)? };
                 break Some((mark(&sys)?.min(keep), keep, text, p));
             }
             let from = first + pinned;

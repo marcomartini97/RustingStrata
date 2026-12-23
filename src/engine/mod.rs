@@ -4,6 +4,7 @@
 //! Everything with a default body is optional: override it only where the architecture needs or gains something.
 pub mod dflash;
 pub mod draft;
+pub mod kv;
 pub mod moe;
 mod prompt;
 mod reply;
@@ -216,9 +217,17 @@ pub trait Arch: Default + Send + Sync + 'static {
     fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> Result<Self::Model<'a>>;
     /// The chat template. Each image is `chat::IMAGE_MARK` in the text.
     fn render(&self, t: &Turn) -> Result<String>;
-    /// The parts of that text that the next turn repeats: the system prompt, and all but the start of the reply. Empty
-    /// where not known; only a model that marks states there uses them.
-    fn stable(&self, _t: &Turn) -> Result<(String, String)> { Ok(Default::default()) }
+    /// The parts of that text that other chats and the next turn repeat: the system prompt, and all but the start of the
+    /// reply. Empty where not known. A model marks its state there. By default the first is what two chats with other
+    /// questions share, when it is long enough to be worth a mark.
+    fn stable(&self, t: &Turn) -> Result<(String, String)> {
+        let system = t.msgs.iter().take_while(|m| m.role == "system" || m.role == "developer").count();
+        let ask = |q: &str| self.render(&Turn { msgs: &[&t.msgs[..system], &[Msg::new("user", q)]].concat(), ..*t }).unwrap_or_default();
+        let (mut a, b) = (ask("A"), ask("B"));
+        let same = a.char_indices().zip(b.chars()).find(|((_, x), y)| x != y).map_or(0, |((i, _), _)| i);
+        a.truncate(if same < 256 { 0 } else { same });
+        Ok((a, String::new()))
+    }
     /// What stands for an image in a raw prompt, with the tokens the template puts around one.
     fn raw_image(&self) -> String { crate::chat::IMAGE_MARK.into() }
     /// `rustingstrata check`: every tensor is there. For weights too large to load just for that, override it.
@@ -282,14 +291,13 @@ macro_rules! with_arch {
 pub fn runs(arch: &str) -> bool { with_arch!(arch, A => { let _ = A::NAMES; }).is_some() }
 
 /// The parts of [`Model`] that are the same for a forward with `cfg.{n_ctx, n_vocab, n_embd, n_layer, n_expert, n_used}`,
-/// `toks` and `reset`.
+/// that is a [`kv::Sequence`].
 #[macro_export]
 macro_rules! model_basics {
     ($name:literal, $chunk:expr) => {
-        fn toks(&self) -> &[u32] { &self.toks }
+        $crate::engine_sequence!(self, forks);
         fn ctx(&self) -> usize { self.cfg.n_ctx }
         fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
-        fn reset(&mut self) { Self::reset(self) }
         fn chunk(&self) -> usize { $crate::engine::chunk($chunk) }
         fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
         fn describe(&self) -> String {
@@ -298,6 +306,7 @@ macro_rules! model_basics {
     };
 }
 pub use crate::model_basics as basics;
+pub use kv::sequence;
 
 /// Prompt tokens a forward reads at once: the user's choice, else `default`, or 1 while layer outputs are recorded.
 pub fn chunk(default: usize) -> usize {

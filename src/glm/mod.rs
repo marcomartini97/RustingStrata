@@ -307,11 +307,10 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
 pub struct Glm;
 
 impl engine::Model for forward::GlmModel<'_> {
-    fn toks(&self) -> &[u32] { &self.toks }
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Glm::CHUNK) }
-    fn reset(&mut self) { Self::reset(self) }
     fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> { Ok(Self::prefill(self, ids)) }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer.saturating_sub(self.cfg.n_dense), self.cfg.n_expert, 0)) }

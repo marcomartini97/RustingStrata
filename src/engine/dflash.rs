@@ -241,11 +241,15 @@ impl<'a> DFlash<'a> {
         })
     }
 
-    pub fn reset(&mut self) {
-        for k in &mut self.k_cache { k.clear(); }
-        for v in &mut self.v_cache { v.clear(); }
-        self.ctx_base.fill(0);
-        self.ctx_len = 0;
+    /// The context rows it keeps of the text.
+    pub fn holds(&mut self, p: &mut super::kv::Parts) {
+        let kv_dim = self.n_head_kv * self.head_dim;
+        for il in 0..self.layers.len() {
+            let (k, v) = (&mut self.k_cache[il], &mut self.v_cache[il]);
+            if self.swa_window > 0 && self.swa.get(il).copied().unwrap_or(false) { p.window(&mut self.ctx_base[il], self.swa_window, kv_dim, [k, v]); }
+            else { p.grows(k); p.grows(v); }
+        }
+        p.rolls(&mut self.ctx_len);
     }
 
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
@@ -537,7 +541,7 @@ impl Drafter {
     pub fn open(path: &Path, window: usize) -> Result<Self> { Ok(Drafter { net: DFlash::open(path, window)?, block: 4, pause: 0, drafts: (0, 0) }) }
     /// The layers whose features the target must capture.
     pub fn layers(&self) -> Vec<usize> { self.net.target_layers.clone() }
-    pub fn reset(&mut self) { self.net.reset(); (self.block, self.pause) = (4, 0); }
+    pub fn holds(&mut self, p: &mut super::kv::Parts) { self.net.holds(p); }
     /// Takes the features captured so far, so a long prompt does not pile them up.
     pub fn follow(&mut self, m: &mut impl Target) { let f = m.take_feats(); self.net.commit_ctx(&f); }
 

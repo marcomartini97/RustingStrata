@@ -4,6 +4,7 @@ pub mod chat;
 mod mixer;
 mod weights;
 pub use chat::Kaze;
+use crate::engine::kv::{Kv, Parts, Sequence};
 use crate::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use mixer::{Cache, Mixer};
@@ -217,9 +218,22 @@ pub struct KazeT<'a> {
     multipliers: [u64; 3],
     fusion: [Fusion; 2],
     cache: Vec<Cache>,
-    history: Vec<u32>,
+    kv: Kv,
     ctx: usize,
 }
+impl Sequence for KazeT<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for c in &mut self.cache {
+            match c {
+                Cache::Delta { history, state } => { p.state(history); p.state(state); }
+                Cache::Attention { keys, values } => { p.grows(keys); p.grows(values); }
+            }
+        }
+    }
+}
+
 impl<'a> KazeT<'a> {
     pub fn new(g: &'a Gguf, ctx: usize) -> Result<Self> {
         ensure!(
@@ -244,28 +258,11 @@ impl<'a> KazeT<'a> {
             multipliers: l.multipliers,
             fusion: [Fusion::load(&l, 1)?, Fusion::load(&l, 2)?],
             cache,
-            history: Vec::new(),
+            kv: Kv::default(),
             ctx,
         })
     }
-    pub fn tokens(&self) -> &[u32] {
-        &self.history
-    }
-    pub fn limit(&self) -> usize {
-        self.ctx
-    }
-    pub fn reset(&mut self) {
-        self.history.clear();
-        self.cache = SCHEDULE.map(|i| self.blocks[i].mixer.cache()).into();
-    }
-    /// Only an exact extension can reuse a recurrent state. Diverging
-    /// conversations must restart because a delta state cannot be truncated.
-    pub fn reuse_prefix(&mut self, ids: &[u32]) -> usize {
-        if !ids.starts_with(&self.history) || ids.len() == self.history.len() {
-            self.reset();
-        }
-        self.history.len()
-    }
+    pub fn limit(&self) -> usize { self.ctx }
     pub fn prefill(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.prefill_with(ids, |_| {})
     }
@@ -277,7 +274,7 @@ impl<'a> KazeT<'a> {
     ) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty(), "empty KazeT prompt");
         ensure!(
-            ids.len() <= self.ctx - self.history.len(),
+            ids.len() <= self.ctx - self.kv.toks.len(),
             "KazeT context limit of {} exceeded",
             self.ctx
         );
@@ -287,15 +284,15 @@ impl<'a> KazeT<'a> {
         );
         let mut x = Vec::new();
         for &id in ids {
-            let pos = self.history.len();
-            self.history.push(id);
+            let pos = self.kv.toks.len();
+            self.kv.toks.push(id);
             let mut mem = [0.; 128];
-            let rows = memory_rows(&self.history, &self.multipliers, &self.primes);
+            let rows = memory_rows(&self.kv.toks, &self.multipliers, &self.primes);
             for (i, t) in self.tables.iter().enumerate() {
                 t.lookup(rows[i], &mut mem[i * 16..i * 16 + 16]);
             }
             if !mem.iter().all(|v| v.is_finite()) {
-                self.reset();
+                self.clear();
                 anyhow::bail!("nonfinite KazeT memory row");
             }
             x = self.embedding.row(id as usize).to_vec();
@@ -332,7 +329,7 @@ impl<'a> KazeT<'a> {
         normalize(&mut x, &self.norm);
         let logits = self.embedding.mv(&x);
         if !logits.iter().all(|v| v.is_finite()) {
-            self.reset();
+            self.clear();
             anyhow::bail!("nonfinite KazeT logits");
         }
         Ok(logits)
@@ -394,10 +391,10 @@ mod tests {
             assert_eq!(ids, [8183, 332, 854, 1030, 3812, 375, 341, 8184]);
             let mut model = KazeT::new(&g, WINDOW)?;
             let baseline = model.prefill(&ids)?;
-            model.reset();
+            model.clear();
             model.prefill(&ids[..4])?;
             assert!(model.prefill(&[8192]).is_err());
-            let reused = model.reuse_prefix(&ids);
+            let reused = model.resume(&ids).0;
             let mut logits = model.prefill(&ids[reused..])?;
             assert_eq!(reused, 4);
             assert_eq!(logits, baseline);
@@ -409,7 +406,7 @@ mod tests {
             let seq: Vec<u32> = (0..512)
                 .map(|i| (113 * i * i + 397 * i + 211) % 8183)
                 .collect();
-            let reused = model.reuse_prefix(&seq[..480]);
+            let reused = model.resume(&seq[..480]).0;
             let mut logits = model.prefill(&seq[reused..480])?;
             assert_eq!(reused, 0);
             let mut ll = 0f64;

@@ -68,7 +68,7 @@ impl<'a> Drafter<'a> {
             eh: m("eh_proj", 2 * D, D)?,
             attn_norm: v("attn_norm", D)?,
             attn: Attention {
-                prefix: None,
+                prefix: OnCard::default(),
                 ik: m("ik", D, K)?,
                 iq: m("idx_q", D, 4 * K)?,
                 proj: m("proj", D, 4)?,
@@ -107,12 +107,11 @@ impl<'a> Drafter<'a> {
         })
     }
 
-    pub(super) fn reset(&mut self) {
-        self.last.clear();
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+    pub(super) fn holds(&mut self, p: &mut Parts) { p.rolls(&mut self.last); self.attn.holds(p); }
+    pub(super) fn moved(&mut self, tokens: usize) {
         self.pending = None;
-        self.attn.truncate(0);
-        self.proposed = 0;
-        self.accepted = 0;
+        if tokens == 0 { (self.proposed, self.accepted) = (0, 0); }
     }
 
     fn input(&self, e: &[f32], h: &[f32], dst: &mut [f32]) {
@@ -210,8 +209,8 @@ impl Model<'_> {
     // layer still owns the previous state in its other buffer. Restore it
     // and replay only committed tokens before extending a rejected prefix.
     fn undo(&mut self, used: usize) {
-        let base = self.toks.len() - used;
-        self.toks.truncate(base);
+        let base = self.kv.toks.len() - used;
+        self.kv.toks.truncate(base);
         for l in &mut self.layers {
             match &mut l.mixer {
                 Mixer::Delta(d) => d.resident.as_mut().unwrap().undo_window(),
@@ -223,7 +222,7 @@ impl Model<'_> {
     pub(super) fn settle(&mut self) -> Result<()> {
         if let Some(w) = self.mtp.as_mut().and_then(|d| d.pending.take()) {
             self.undo(w.used);
-            self.toks.extend_from_slice(&w.ids[..w.used]);
+            self.kv.toks.extend_from_slice(&w.ids[..w.used]);
             self.forward(&w.ids[..w.used], &[], false)?;
         }
         Ok(())
@@ -233,7 +232,7 @@ impl Model<'_> {
         let d = self.mtp.as_mut().unwrap();
         if let Some(mut w) = d.pending.take() {
             if w.ids[w.used] == id {
-                self.toks.push(id);
+                self.kv.toks.push(id);
                 d.accepted += 1;
                 let logits = rows(&self.output, &w.hidden[w.used * D..][..D]);
                 w.used += 1;
@@ -251,12 +250,12 @@ impl Model<'_> {
             self.undo(w.used);
             w.ids.truncate(w.used);
             w.ids.push(id);
-            self.toks.extend_from_slice(&w.ids);
+            self.kv.toks.extend_from_slice(&w.ids);
             return self.forward(&w.ids, &[], false);
         }
         let count = d
             .depth
-            .min(self.cfg.n_ctx.saturating_sub(self.toks.len() + 1));
+            .min(self.cfg.n_ctx.saturating_sub(self.kv.toks.len() + 1));
         if count > 0 && !d.last.is_empty() {
             let mut ids = vec![id];
             let mut emb = vec![0.; (count + 1) * D];
@@ -284,17 +283,17 @@ impl Model<'_> {
                     used: 1,
                     hidden,
                 });
-                self.toks.push(id);
+                self.kv.toks.push(id);
                 return Ok(logits);
             }
         }
-        self.toks.push(id);
+        self.kv.toks.push(id);
         self.forward(&[id], &[], false)
     }
 }
 
 impl crate::engine::draft::Verify for Model<'_> {
-    fn toks(&self) -> &[u32] { &self.toks }
+    fn toks(&self) -> &[u32] { &self.kv.toks }
     fn most(&self) -> usize { 8 }
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let mut emb = vec![0.; toks.len() * D];
@@ -304,14 +303,14 @@ impl crate::engine::draft::Verify for Model<'_> {
         let hidden = match self.pool.clone() { Some(p) => p.install(|| run(self)), None => run(self) }?;
         // Off the GPU there is nothing to go back to: one token at a time.
         let Some(hidden) = hidden else { return Ok(vec![self.step_inner(toks[0])?]) };
-        self.toks.extend_from_slice(toks);
+        self.kv.toks.extend_from_slice(toks);
         self.place_experts(toks.len())?;
         Ok(rows(&self.output, &hidden).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect())
     }
     fn keep(&mut self, read: &[u32], n: usize) -> Result<()> {
         if n == read.len() { return Ok(()); }
         self.undo(read.len());
-        self.toks.extend_from_slice(&read[..n]);
+        self.kv.toks.extend_from_slice(&read[..n]);
         match self.pool.clone() { Some(p) => p.install(|| self.forward(&read[..n], &[], false)), None => self.forward(&read[..n], &[], false) }.map(drop)
     }
 }
@@ -340,7 +339,7 @@ fn checkpoint_reject_and_resume() -> Result<()> {
     }
     let prefix = [1, 3, 2000, 4];
     for accepted in 0..=3 {
-        m.reset();
+        m.clear();
         let first = ops::argmax(&m.prefill(&prefix)) as u32;
         let mut logits = m.step(first);
         let mut ids = m
@@ -368,7 +367,7 @@ fn checkpoint_reject_and_resume() -> Result<()> {
             prefix.len() + ids.len() - 1
         );
         assert!(logits.iter().all(|v| v.is_finite()));
-        m.reset();
+        m.clear();
         m.prefill(&prefix);
         let reference = m.prefill(&ids);
         if accepted < 3 {
@@ -382,11 +381,11 @@ fn checkpoint_reject_and_resume() -> Result<()> {
         }
     }
     // A request can end partway through a verified window.
-    m.reset();
+    m.clear();
     m.prefill(&prefix);
     m.step(42);
     let resumed = m.prefill(&[43]);
-    m.reset();
+    m.clear();
     m.prefill(&prefix);
     m.prefill(&[42]);
     assert_eq!(resumed, m.prefill(&[43]));
@@ -434,19 +433,19 @@ fn checkpoint_drafts_go_back() -> Result<()> {
         Then the keeper wrote the hour in the book and went to sleep until the morning bell.")?;
     let (start, end) = (20, 30);
     let err = |x: &[f32], w: &[f32]| (x.iter().zip(w).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / dot(w, w)).sqrt();
-    let plain = |m: &mut Model| -> Result<Vec<Vec<f32>>> { m.reset(); m.prefill(&ids[..start]); ids[start..end].iter().map(|&t| m.try_step(t)).collect() };
+    let plain = |m: &mut Model| -> Result<Vec<Vec<f32>>> { m.clear(); m.prefill(&ids[..start]); ids[start..end].iter().map(|&t| m.try_step(t)).collect() };
     let want = plain(&mut m)?;
     // How far apart two plain runs are, whose experts are not in the same places.
     let noise = plain(&mut m)?.iter().zip(&want).map(|(a, b)| err(a, b)).fold(0., f32::max);
     for right in 0..=4 {
-        m.reset();
+        m.clear();
         m.prefill(&ids[..start]);
         let mut toks = ids[start..start + 5].to_vec();
         for t in &mut toks[right + 1..] { *t = 1000 + *t % 1000; }
         let got = m.verify(&toks)?;
         assert_eq!(got.len(), 5, "not read in one pass");
         m.keep(&toks, right + 1)?;
-        assert_eq!(m.toks, ids[..start + right + 1]);
+        assert_eq!(m.kv.toks, ids[..start + right + 1]);
         let after: Vec<Vec<f32>> = ids[start + right + 1..end].iter().map(|&t| m.try_step(t)).collect::<Result<_>>()?;
         let e: Vec<f32> = got[..=right].iter().chain(&after).zip(&want).map(|(a, b)| err(a, b)).collect();
         eprintln!("{right} of 4 drafts right: errors {e:.4?}, between plain runs {noise:.4}");

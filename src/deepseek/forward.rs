@@ -140,7 +140,7 @@ pub struct DsModel<'a> {
     gkv: Vec<Box<Gkv>>,
     /// The GPU of each layer's attention.
     card: Vec<usize>,
-    pub toks: Vec<u32>,
+    pub kv: crate::engine::kv::Kv,
     pub trace: bool,
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: [crate::experts::tune::Share; 2],
@@ -150,8 +150,6 @@ pub struct DsModel<'a> {
     experts: Option<Arc<crate::experts::Cache>>,
     /// Host copies of the routed experts that miss VRAM, when the model exceeds RAM (`host`).
     host: Option<Arc<crate::experts::host::HostCache>>,
-    /// Earlier points of the sequence to continue from after it went further (`mark`, `resume`).
-    snaps: Vec<kv::Snap>,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -238,10 +236,10 @@ impl<'a> DsModel<'a> {
             .map(|d| Box::new(Gkv::new(readers(&card, &cfg.kv_src, d), vd, vd + cfg.n_head, turbo4))).collect();
         let mut m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: crate::settings::get().trace, cfg,
+            engram_tab, layers: layers.into(), expert_guard: Arc::default(), cache: (0..n).map(|_| Cache::default()).collect(), kv: Default::default(), trace: crate::settings::get().trace, cfg,
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
-            chunk: None, turbo4, experts: None, host: None, cpu_share: [1.0, 1.0].map(crate::experts::tune::Share::pinned), gkv, card, snaps: vec![],
+            chunk: None, turbo4, experts: None, host: None, cpu_share: [1.0, 1.0].map(crate::experts::tune::Share::pinned), gkv, card,
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -297,8 +295,8 @@ impl<'a> DsModel<'a> {
             decode_cpu: Mutex::new(crate::cpu_moe::DecodeExpertScratch::new()),
             prefill_cpu: Mutex::new(crate::cpu_moe::MultiExpertScratch::new()),
             layers: self.layers.clone(), expert_guard: self.expert_guard.clone(),
-            cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![],
-            trace: self.trace, experts: self.experts.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), card: self.card.clone(), snaps: vec![],
+            cache: (0..n).map(|_| Cache::default()).collect(), kv: Default::default(),
+            trace: self.trace, experts: self.experts.clone(), host: self.host.clone(), cpu_share: self.cpu_share.clone(), card: self.card.clone(),
             gkv: self.gkv.iter().map(|g| Box::new(Gkv::new(g.reads.clone(), g.vd, g.w, g.turbo4))).collect(),
         }
     }
@@ -317,13 +315,6 @@ impl<'a> DsModel<'a> {
     /// The GPU of each layer's attention (its key rows live there).
     pub fn attn_cards(&self) -> &[usize] { &self.card }
 
-    /// Forget the whole sequence (new conversation).
-    pub fn reset(&mut self) {
-        self.cache.iter_mut().for_each(|c| *c = Cache::default());
-        for g in &mut self.gkv { g.reset(); }
-        self.toks.clear();
-        self.snaps.clear();
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -708,7 +699,7 @@ impl<'a> DsModel<'a> {
         if toks.is_empty() { return vec![]; }
         let mut features = images.iter().map(Vec::as_slice);
         while !toks.is_empty() {
-            let chunk = self.chunk_limit(self.toks.len());
+            let chunk = self.chunk_limit(self.kv.toks.len());
             let (batch, rest) = toks.split_at(chunk.min(toks.len()));
             let logits = self.forward(batch, batch.len(), rest.is_empty(), &mut features, &mut []);
             crate::term::prefilled(batch.len());
@@ -728,8 +719,8 @@ impl<'a> DsModel<'a> {
         let _busy = host.as_ref().map(|h| h.busy());
         // A prompt's reads of the next layer's experts, started while this layer computes.
         let mut ahead = None;
-        let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
-        self.toks.extend_from_slice(toks);
+        let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.kv.toks.len());
+        self.kv.toks.extend_from_slice(toks);
         let shared = Arc::strong_count(&self.expert_guard) > 1 && super::mat::dev::get().is_some();
         if let Some(c) = &self.experts {
             let _idle = self.expert_guard.lock().unwrap();
@@ -769,7 +760,7 @@ impl<'a> DsModel<'a> {
                 let t = std::time::Instant::now();
                 use rayon::prelude::*;
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
-                let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.toks);
+                let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.kv.toks);
                 let mut rs = vec![0.0; text.len() * kvw.cols];
                 let parallel = text.len() == 1;
                 let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + (text[i] - start), r, parallel);

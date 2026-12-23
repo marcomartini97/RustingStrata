@@ -8,10 +8,9 @@ use anyhow::{Result, ensure};
 pub struct Kaze { tpl: Option<(Template, Option<Jinja>)> }
 
 impl engine::Model for KazeT<'_> {
-    fn toks(&self) -> &[u32] { self.tokens() }
+    engine::sequence!(self);
     fn ctx(&self) -> usize { self.limit() }
     fn dims(&self) -> (usize, usize) { (VOCAB, 0) }
-    fn reset(&mut self) { KazeT::reset(self) }
     fn prefill(&mut self, ids: &[u32], _: Rows) -> Result<Vec<f32>> {
         self.prefill_with(ids, crate::term::prefilled).inspect_err(|_| self.reset())
     }

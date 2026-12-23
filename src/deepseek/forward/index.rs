@@ -83,17 +83,10 @@ impl Scratch {
 impl Index {
     pub(super) fn key(&self) -> usize { self as *const Index as usize }
 
-    /// The projected keys so far: a sequence that went on only appends to them.
-    pub(super) fn projected(&self) -> usize { self.keys.len() }
+    pub(super) fn holds(&mut self, p: &mut crate::engine::kv::Parts) { p.grows(&mut self.keys); p.rolls(&mut self.pending); }
 
-    /// Back to `projected` keys and the unprojected latents of that point. The
-    /// device copy of those keys is still valid; later rows are sent again.
-    pub(super) fn rewind(&mut self, projected: usize, pending: &[f32], hd: usize) {
-        self.keys.truncate(projected);
-        self.sent = self.sent.min(projected / hd);
-        self.pending.clear();
-        self.pending.extend_from_slice(pending);
-    }
+    /// The device copy of the keys that are left is still valid; later rows are sent again.
+    pub(super) fn moved(&mut self, hd: usize) { self.sent = self.sent.min(self.keys.len() / hd.max(1)); }
 
     /// None means the unpruned causal prefix.
     pub(super) fn selected(&self, t: usize) -> Option<&[u32]> {

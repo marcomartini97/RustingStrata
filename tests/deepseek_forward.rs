@@ -1,6 +1,7 @@
 //! Gated by STRATA_DS_MODEL (path to shard 1 of DeepSeek-V4.1-Flash, 1017 or 1214). Skips when unset. About 30 s on
 //! 12 cores; STRATA_TEST_GPU=cuda runs it on the GPU path.
 mod common;
+use rusting_strata::engine::kv::Sequence as _;
 use rusting_strata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
 
 #[test]
@@ -21,7 +22,7 @@ fn first_token_after_france_prompt_is_paris() {
         order[0]
     };
     assert_eq!(top(&logits), 11111, "llama.cpp greedy picks ' Paris' (11111)");
-    m.reset();
+    m.clear();
     let pre = m.prefill(&ids);
     assert_eq!(top(&pre), 11111, "batched prefill");
 }

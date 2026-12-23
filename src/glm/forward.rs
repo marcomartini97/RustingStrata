@@ -1,6 +1,7 @@
 //! Slow single-token CPU reference forward for GLM-5.3-Flash (mirrors llama.cpp glm5-next.cpp).
 //! Not implemented: the k-pool indexer top-k (it selects everything while the context is <= idx_top_k tokens, so
 //! longer contexts are rejected) and the NextN/MTP block.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::{GlmConfig, LayerKind};
 use crate::deepseek::mat::{Mat, matvec_many, vec_f32};
 use crate::deepseek::ops::*;
@@ -68,7 +69,7 @@ struct Layer<'a> {
 }
 
 /// Recurrent / cached state of one layer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     /// KDA: last conv_k-1 projected inputs for q, k, v; [3][tap][channel].
     conv: Vec<f32>,
@@ -82,14 +83,15 @@ struct State {
     pooled: Vec<f32>,
 }
 
+#[derive(Clone)]
 pub struct GlmModel<'a> {
     pub cfg: GlmConfig,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     state: Vec<State>,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
     balance: Balance,
     /// Experts routed in the previous token, per layer, to read the next layer's likely pages while this one computes.
@@ -100,6 +102,20 @@ pub struct GlmModel<'a> {
 /// ~3.6k tokens. The KV cache grows with the sequence, so RAM is the real bound.
 pub fn max_ctx(cfg: &GlmConfig) -> usize {
     crate::ctx_limit(cfg.n_ctx_train)
+}
+
+impl Sequence for GlmModel<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for s in &mut self.state {
+            p.rolls(&mut s.conv);
+            p.rolls(&mut s.s);
+            p.grows(&mut s.lat);
+            for rows in [&mut s.ik, &mut s.ig, &mut s.pooled] { p.grows(rows); }
+        }
+    }
+    fn moved(&mut self) { self.last_routes.borrow_mut().iter_mut().for_each(Vec::clear); }
 }
 
 impl<'a> GlmModel<'a> {
@@ -133,17 +149,11 @@ impl<'a> GlmModel<'a> {
         let balance = Balance::new(g, "GLM", true, n, cfg.n_expert, layers.iter().enumerate().filter_map(|(il, l)| l.ffn.stack(il)));
         Ok(GlmModel {
             tok_embd, out_norm: vec_f32(g, "output_norm.weight")?, out_w,
-            layers, state: (0..n).map(|_| State::default()).collect(), toks: vec![], trace: crate::settings::get().trace,
+            layers: std::sync::Arc::new(layers), state: (0..n).map(|_| State::default()).collect(), kv: Kv::default(), trace: crate::settings::get().trace,
             balance, last_routes: std::cell::RefCell::new(vec![vec![]; n]), cfg,
         })
     }
 
-    /// Forget the whole sequence (new conversation).
-    pub fn reset(&mut self) {
-        self.state.iter_mut().for_each(|s| *s = State::default());
-        self.toks.clear();
-        self.last_routes.borrow_mut().iter_mut().for_each(Vec::clear);
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -354,8 +364,8 @@ impl<'a> GlmModel<'a> {
     /// Layer-major pass over a chunk of prompt tokens (no logits).
     fn prefill_chunk(&mut self, toks: &[u32]) {
         let n = self.cfg.n_embd;
-        assert!(self.toks.len() + toks.len() <= max_ctx(&self.cfg), "GLM context is limited to {} tokens ", max_ctx(&self.cfg));
-        self.toks.extend_from_slice(toks);
+        assert!(self.kv.toks.len() + toks.len() <= max_ctx(&self.cfg), "GLM context is limited to {} tokens ", max_ctx(&self.cfg));
+        self.kv.toks.extend_from_slice(toks);
         let mut xs: Vec<Vec<f32>> = toks
             .iter()
             .map(|&t| {
@@ -396,7 +406,7 @@ impl<'a> GlmModel<'a> {
             }
         }
         if crate::settings::profile() {
-            eprintln!("PROF chunk {} toks, now {} total {:.0}ms", toks.len(), self.toks.len(), t0.elapsed().as_secs_f64() * 1e3);
+            eprintln!("PROF chunk {} toks, now {} total {:.0}ms", toks.len(), self.kv.toks.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
     }
 
@@ -416,8 +426,8 @@ impl<'a> GlmModel<'a> {
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
         let n = self.cfg.n_embd;
-        assert!(self.toks.len() < max_ctx(&self.cfg), "GLM context is limited to {} tokens ", max_ctx(&self.cfg));
-        self.toks.push(tok);
+        assert!(self.kv.toks.len() < max_ctx(&self.cfg), "GLM context is limited to {} tokens ", max_ctx(&self.cfg));
+        self.kv.toks.push(tok);
         let mut emb = vec![0f32; n];
         self.tok_embd.row_into(tok as usize, &mut emb);
         let mut x: Vec<f32> = (0..4).flat_map(|_| emb.iter().cloned()).collect();
@@ -459,7 +469,7 @@ impl<'a> GlmModel<'a> {
             let l = &crate::deepseek::mat::EX_LOOKUPS;
             let (h, m) = (l[0].swap(0, std::sync::atomic::Ordering::Relaxed), l[1].swap(0, std::sync::atomic::Ordering::Relaxed));
             let di = crate::deepseek::mat::dev_info();
-            eprintln!("PROF tok{} total {:.0}ms attn {:.0}ms ffn {:.0}ms expert-cache hit {h} miss {m} gpu {di:?}", self.toks.len(), tstep.elapsed().as_secs_f64() * 1e3, prof[0] * 1e3, prof[1] * 1e3);
+            eprintln!("PROF tok{} total {:.0}ms attn {:.0}ms ffn {:.0}ms expert-cache hit {h} miss {m} gpu {di:?}", self.kv.toks.len(), tstep.elapsed().as_secs_f64() * 1e3, prof[0] * 1e3, prof[1] * 1e3);
         }
         if !want {
             return vec![];

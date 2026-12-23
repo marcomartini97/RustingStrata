@@ -124,7 +124,6 @@ rustingstrata serve --model $M --pretty --graph --status-interval 250ms   # live
 rustingstrata bench --model $M --pp 512,4096 --tg 128
 ```
 
-
 ## Models
 
 Pass the first shard of a split file. Every model works with `chat`, `generate`, `serve`, `bench` and `score`.

@@ -318,7 +318,7 @@ fn run_order(c: &Inkling2Config) -> Vec<(usize, usize)> {
     runs
 }
 
-fn layer_of(c: &Inkling2Config, il: usize) -> usize {
+pub(super) fn layer_of(c: &Inkling2Config, il: usize) -> usize {
     if il < c.n_layer { il } else { c.loop_start + (il - c.n_layer) % (c.loop_end - c.loop_start) }
 }
 
@@ -343,7 +343,7 @@ impl Device {
     pub(super) fn slab_layers(&self) -> usize { self.layers.iter().filter(|l| l.full_exps.is_some()).count() }
 
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
-        let (c, pos) = (&m.cfg, m.toks.len());
+        let (c, pos) = (&m.cfg, m.kv.toks.len());
         let off = m.trace || crate::settings::get().dump.is_some();
         let decline = |why: &str| crate::detail!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
         if off { return None; }
@@ -718,7 +718,7 @@ impl Device {
     }
 
     fn step_fast(&mut self, m: &Inkling2Model, tok: u32, argmax: bool) -> (Vec<f32>, u32) {
-        let (c, pos) = (&m.cfg, m.toks.len());
+        let (c, pos) = (&m.cfg, m.kv.toks.len());
         let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
         let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
         m.tok_embd.row_into(tok as usize, &mut emb);
@@ -931,7 +931,7 @@ impl Device {
     }
 
     fn step_layers(&mut self, m: &Inkling2Model, tok: u32) -> usize {
-        let (c, pos) = (&m.cfg, m.toks.len());
+        let (c, pos) = (&m.cfg, m.kv.toks.len());
         let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
         let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
         m.tok_embd.row_into(tok as usize, &mut emb);
@@ -989,9 +989,9 @@ impl Device {
         Ok(())
     }
 
-    /// Run one token at the end of `m.toks` (the caller appends it). Returns the logits of the next one.
+    /// Run one token at the end of `m.kv.toks` (the caller appends it). Returns the logits of the next one.
     pub(super) fn step(&mut self, m: &Inkling2Model, tok: u32) -> Vec<f32> {
-        let pos = m.toks.len();
+        let pos = m.kv.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
         if self.all_full || self.seg_graph {
@@ -1013,9 +1013,9 @@ impl Device {
         logits
     }
 
-    /// Run one token at the end of `m.toks` and return the greedy argmax token ID (4-byte readback).
+    /// Run one token at the end of `m.kv.toks` and return the greedy argmax token ID (4-byte readback).
     pub(super) fn step_argmax(&mut self, m: &Inkling2Model, tok: u32) -> u32 {
-        let pos = m.toks.len();
+        let pos = m.kv.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
         if self.all_full || self.seg_graph {
@@ -1150,7 +1150,7 @@ impl Device {
         want: bool,
         capture_dspark: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
-        let (c, pos0, nt) = (&m.cfg, m.toks.len(), seq.len());
+        let (c, pos0, nt) = (&m.cfg, m.kv.toks.len(), seq.len());
         ensure!(nt > 0 && pos0 + nt <= m.max_ctx, "prefill_chunk: invalid range {pos0} + {nt}");
         let n = c.n_embd;
         let t0 = std::time::Instant::now();
@@ -1278,7 +1278,7 @@ impl Device {
         toks: &[u32],
         capture_dspark: bool,
     ) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>)> {
-        let (c, pos0, nt) = (&m.cfg, m.toks.len(), toks.len());
+        let (c, pos0, nt) = (&m.cfg, m.kv.toks.len(), toks.len());
         ensure!(nt > 0 && nt <= VERIFY_MAX && pos0 + nt <= m.max_ctx, "verify_forward: invalid range {pos0} + {nt}");
         let n = c.n_embd;
         let h_total = hists(c).1;

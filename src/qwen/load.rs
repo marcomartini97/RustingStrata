@@ -1,12 +1,12 @@
 //! Loading: which device, how many slots, which drafter and which chunk, from the options and the calibration file.
 use crate::engine::ExpertStats;
 use crate::{backend, detail, gguf::Gguf, gpu_model::{GpuModel, rpc::Remote}, model::{Model, State}, options::*, say, settings, tokenizer::Tokenizer};
-use super::cpu::Cache;
+use super::cpu::Text;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 /// A loaded model: on the GPU, or its CPU state and prompt cache.
-pub enum Loaded<'a> { Cpu(Box<State>, Cache), Gpu(Box<GpuModel<'a>>) }
+pub enum Loaded<'a> { Cpu(Box<Text>), Gpu(Box<GpuModel<'a>>) }
 
 impl Engine {
     pub fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Loaded<'a>> {
@@ -101,7 +101,7 @@ impl Engine {
             say!("settings: CPU, ctx {}, kv f32, chunk {}, threads {}, cache-ram {} MB",
                 self.ctx, m.cpu_prefill_chunk(), rayon::current_num_threads(), self.cache_ram);
             let budget = self.cache_ram.saturating_mul(1 << 20);
-            return Ok(Loaded::Cpu(Box::new(State::new(&m.cfg)), Cache::new(budget)));
+            return Ok(Loaded::Cpu(Box::new(Text::new(State::new(&m.cfg), budget))));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }

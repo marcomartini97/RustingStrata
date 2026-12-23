@@ -218,11 +218,11 @@ impl<A: Arch> Served<'_, A> {
             if s.is_empty() || n > sources.len() { return Ok(vec![]); }
             images.ids(a, tok, s, &sources[..n], ctx).or(Ok(vec![]))
         };
-        let (prompt, (sys, keep)) = if history.is_empty() { (images.prompt(a, tok, &text, &sources, ctx, false)?, (vec![], vec![])) } else {
+        let (prompt, (sys, keep)) = if system.is_empty() && history.is_empty() { (images.prompt(a, tok, &text, &sources, ctx, false)?, (vec![], vec![])) } else {
             let (p, marks) = rayon::join(|| images.prompt(a, tok, &text, &sources, ctx, false), || rayon::join(|| ids(&system), || ids(&history)));
             (p?, (marks.0?, marks.1?))
         };
-        let keep = prompt.starts_with(&keep);
+        let keep = if history.is_empty() { prompt.ids.len() } else { prompt.starts_with(&keep) };
         let sys = prompt.starts_with(&sys).min(keep);
         let total = prompt.ids.len();
         let max = q.max_tokens.unwrap_or(usize::MAX).min(ctx - total);

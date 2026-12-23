@@ -234,7 +234,7 @@ impl Delta<'_> {
         );
         let be = &*dev.parts[card].be;
         if self.resident.as_ref().is_none_or(|r| r.part != card) {
-            self.resident = Some(Resident::new(card, be, self)?);
+            *self.resident = Some(Resident::new(card, be, self)?);
         }
         self.resident
             .as_mut()
@@ -287,7 +287,7 @@ impl Delta<'_> {
         }
         for (t, d) in deltas.iter_mut().enumerate() {
             if d.resident.as_ref().is_none_or(|r| r.part != card) {
-                d.resident = Some(Resident::new(card, be, d)?);
+                *d.resident = Some(Resident::new(card, be, d)?);
             }
             let r = d.resident.as_mut().unwrap();
             let weight = |i: usize| r.weights.addr() + 4 * i as u64;
@@ -357,7 +357,7 @@ impl Delta<'_> {
             return None;
         }
         if self.resident.as_ref().is_none_or(|r| r.part != card) {
-            self.resident = Resident::new(card, be, self).ok();
+            *self.resident = Resident::new(card, be, self).ok();
             if self.resident.is_none() {
                 self.disabled = true;
                 return None;
@@ -431,7 +431,7 @@ fn gpu_chain_matches_host_recurrence() -> Result<()> {
         conv: [0.1, -0.2, 0.3, 1.].repeat(C),
         history: vec![0.; HISTORY],
         state: vec![0.; STATE],
-        resident: None,
+        resident: OnCard::default(),
         disabled: false,
     };
     let (mut host, mut gpu) = (new(), new());
@@ -524,14 +524,27 @@ pub(super) struct Prefix {
     capacity: usize,
 }
 
+impl Delta<'_> {
+    /// The state in VRAM, when that is the current one, to the host.
+    pub(super) fn fetch(&mut self) -> Result<()> {
+        let Some(r) = &*self.resident else { return Ok(()) };
+        let dev = dev::get().context("no GPU")?.lock().unwrap();
+        r.restore(&*dev.parts[r.part].be, &mut self.state, &mut self.history)
+    }
+}
+
 impl Attention<'_> {
     pub(super) fn truncate(&mut self, tokens: usize) {
         self.index.truncate(tokens * K);
         self.keys.truncate(tokens);
         self.values.truncate(tokens);
-        if let Some(p) = &mut self.prefix {
-            p.len = p.len.min(tokens);
-        }
+        self.cut_prefix(tokens);
+    }
+    pub(super) fn holds(&mut self, p: &mut Parts) { p.grows(&mut self.index); self.keys.holds(p); self.values.holds(p); }
+    /// The rows of the first `tokens` in VRAM are still right.
+    pub(super) fn cut_prefix(&mut self, tokens: usize) {
+        if tokens == 0 { *self.prefix = None; }
+        if let Some(p) = &mut *self.prefix { p.len = p.len.min(tokens); }
     }
 
     pub(super) fn staged(&self, n: usize, top: usize) -> bool {
@@ -604,7 +617,7 @@ impl Attention<'_> {
             || matches!(self.keys, kv::Cache::Turbo(_))
             || matches!(self.values, kv::Cache::Turbo(_))
         {
-            self.prefix = None;
+            *self.prefix = None;
             return None;
         }
         let ms = [qkv[0], qkv[1], qkv[2], self.ik, out];
@@ -623,7 +636,7 @@ impl Attention<'_> {
         if self.prefix.as_ref().is_none_or(|p| p.part != card) {
             // The preview selects at most 2048 positions. Bound allocations even for a malformed header.
             let capacity = top.min(2048);
-            self.prefix = Some(Prefix {
+            *self.prefix = Some(Prefix {
                 part: card,
                 k: be.alloc(2 * be.kv_words(capacity * 256, 256)).ok()?,
                 v: be.alloc(2 * be.kv_words_v(capacity * 256, 256)).ok()?,
@@ -717,7 +730,7 @@ impl Attention<'_> {
         let be = &*part.be;
         if self.prefix.as_ref().is_none_or(|p| p.part != card) {
             let capacity = top.min(2048);
-            self.prefix = Some(Prefix {
+            *self.prefix = Some(Prefix {
                 part: card,
                 k: be.alloc(2 * be.kv_words(capacity * 256, 256))?,
                 v: be.alloc(2 * be.kv_words_v(capacity * 256, 256))?,
@@ -836,8 +849,8 @@ fn checkpoint_attention_prefix_matches_host() -> Result<()> {
     assert!(a.gpu(l.qkv, l.output, &input[..D], 9).is_none());
     assert!(a.prefix.is_none());
     let index = std::mem::take(&mut a.index);
-    a.keys.clear();
-    a.values.clear();
+    a.keys.truncate(0);
+    a.values.truncate(0);
     for (chunk, got) in input.chunks(8 * D).zip(gpu) {
         let parts = l.qkv.map(|m| rows(&m, chunk));
         let mut z = Vec::new();
@@ -1353,7 +1366,7 @@ impl GpuPipe {
             let Mixer::Attention(a) = mixer else {
                 unreachable!()
             };
-            a.prefix = None;
+            *a.prefix = None;
             let need_sparse = a.index.len() / K + n > top;
             let fuse_proj = need_sparse && guard.resident_on(&a.proj, card);
             // GPU-resident Turbo4 path (n >= 32, CUDA): keep Q and attention output on GPU,
@@ -1762,7 +1775,7 @@ impl GpuPipe {
                 })
                 .collect();
             for a in &mut attns {
-                a.prefix = None;
+                *a.prefix = None;
             }
             let need_sparse = attns.iter().any(|a| a.index.len() / K + 1 > top);
             let ik = attns[0].ik;

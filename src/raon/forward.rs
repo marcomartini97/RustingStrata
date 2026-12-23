@@ -1,6 +1,7 @@
 //! KRAFTON Raon-1 mini forward pass: 4-stream Raon-mHC, 18 RDA (Raon Delta Attention) layers, 7 gated NoPE MLA
 //! layers, SiTU-GLU dense/MoE FFN + shared expert, and reasoning effort steering.
 //! Matvecs and routed experts reuse `crate::deepseek::mat` (CPU AVX2/AVX-512 + CUDA/Vulkan/HIP GPU).
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::RaonConfig;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
@@ -83,21 +84,15 @@ impl RdaState {
             state: vec![0.0; n_head * hd * hd],
         }
     }
-
-    fn clear(&mut self) {
-        self.q_hist.fill(0.0);
-        self.k_hist.fill(0.0);
-        self.v_hist.fill(0.0);
-        self.state.fill(0.0);
-    }
 }
 
+#[derive(Clone)]
 pub struct RaonModel<'a> {
     pub cfg: RaonConfig,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     helmert: Vec<f32>,
     chart_base: Vec<f32>,
     /// One `RdaState` per layer (`Some` for RDA layers, `None` for MLA layers).
@@ -106,7 +101,7 @@ pub struct RaonModel<'a> {
     mla_keys: Vec<Vec<f32>>,
     /// Active reasoning effort steering alpha (`0.0` disables steering).
     pub effort_alpha: f32,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     balance: Balance,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
@@ -248,6 +243,18 @@ pub fn rda_recurrent_step(
     out
 }
 
+impl Sequence for RaonModel<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for s in self.rda_states.iter_mut().flatten() {
+            for x in [&mut s.q_hist, &mut s.k_hist, &mut s.v_hist, &mut s.state] { p.state(x); }
+        }
+        for k in &mut self.mla_keys { p.grows(k); }
+        p.rolls(&mut self.pending_feats);
+    }
+}
+
 impl<'a> RaonModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = RaonConfig::from_gguf(g)?;
@@ -327,11 +334,11 @@ impl<'a> RaonModel<'a> {
             out_w,
             mla_keys: vec![Vec::new(); cfg.n_layer],
             rda_states,
-            layers,
+            layers: std::sync::Arc::new(layers),
             helmert,
             chart_base,
             effort_alpha,
-            toks: Vec::new(),
+            kv: Kv::default(),
             balance,
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
@@ -358,18 +365,12 @@ impl<'a> RaonModel<'a> {
         matvec_rows(&self.out_w, xs)
     }
 
-    pub fn reset(&mut self) {
-        for s in self.rda_states.iter_mut().flatten() { s.clear(); }
-        for k in &mut self.mla_keys { k.clear(); }
-        self.toks.clear();
-        self.pending_feats.clear();
-    }
 
     pub fn set_effort(&mut self, effort: Option<&str>, think: bool) {
         let next = self.cfg.effort_alpha_for(effort, think);
-        if (next - self.effort_alpha).abs() > 1e-6 && !self.toks.is_empty() {
+        if (next - self.effort_alpha).abs() > 1e-6 && !self.kv.toks.is_empty() {
             // Prefix KV/RDA states were built under a different steering alpha; invalidate cache.
-            self.reset();
+            self.clear();
         }
         self.effort_alpha = next;
     }
@@ -600,7 +601,7 @@ impl<'a> RaonModel<'a> {
 
     fn step_opt(&mut self, tok: u32, want_logits: bool) -> Vec<f32> {
         let (n, hc) = (self.cfg.n_embd, self.cfg.hc);
-        self.toks.push(tok);
+        self.kv.toks.push(tok);
         let mut emb = vec![0.0f32; n];
         self.tok_embd.row_into(tok as usize, &mut emb);
         let mut flat = emb.repeat(hc);
@@ -676,8 +677,8 @@ impl<'a> RaonModel<'a> {
     fn prefill_chunk_opt(&mut self, toks: &[u32], capture_snaps: bool) -> Option<Vec<Vec<f32>>> {
         let (nt, n, hc) = (toks.len(), self.cfg.n_embd, self.cfg.hc);
         if nt == 0 { return None; }
-        let p0 = self.toks.len();
-        self.toks.extend_from_slice(toks);
+        let p0 = self.kv.toks.len();
+        self.kv.toks.extend_from_slice(toks);
         if capture_snaps && self.rda_snap_pool.len() < nt {
             let nl = self.cfg.n_layer;
             while self.rda_snap_pool.len() < nt {
@@ -934,7 +935,7 @@ impl<'a> RaonModel<'a> {
         if draft.is_empty() {
             return (Vec::new(), self.step(anchor));
         }
-        let p0 = self.toks.len();
+        let p0 = self.kv.toks.len();
         let pf0 = self.pending_feats.len();
         let mut seq = Vec::with_capacity(1 + draft.len());
         seq.push(anchor);
@@ -945,7 +946,7 @@ impl<'a> RaonModel<'a> {
         let accepted = draft[..next_idx].to_vec();
         if next_idx < draft.len() {
             let keep_len = p0 + next_idx + 1;
-            self.toks.truncate(keep_len);
+            self.kv.toks.truncate(keep_len);
             if !self.capture_layers.is_empty() {
                 self.pending_feats.truncate(pf0 + next_idx + 1);
             }

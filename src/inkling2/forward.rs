@@ -4,6 +4,7 @@
 //! its own attention rows and convolution state.
 //! The prompt runs layer by layer over a chunk of tokens: one GPU GEMM per dense matrix and per routed expert.
 //! ponytail: the attention scores run on the CPU. Move them to the GPU when a long prompt waits on them.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
@@ -74,18 +75,6 @@ struct Slot {
     hist: [Vec<f32>; 4],
 }
 
-/// Snapshot of an `Inkling2Model` at a token boundary (`toks.len()`). Full-attention GPU KV rows `< toks.len()`
-/// are never overwritten by future positions, so a GPU checkpoint only snapshots the conv histories and SWA ring buffers.
-#[derive(Clone)]
-pub struct Checkpoint {
-    pub toks: Vec<u32>,
-    slots: Vec<Slot>,
-    dev_hist: Vec<Vec<f32>>,
-    dev_swa: Vec<Option<(Vec<u16>, Vec<u16>)>>,
-    dev_synced: usize,
-    dev_ahead: bool,
-}
-
 pub struct Inkling2Model<'a> {
     g: &'a Gguf,
     /// The experts the device's slabs and pool do not hold, once those have their room.
@@ -108,7 +97,7 @@ pub struct Inkling2Model<'a> {
     chunk_share: Share,
     /// CPU experts of the last `plan` of one token, and the seconds one takes.
     split: std::cell::Cell<(usize, f32)>,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
     /// Seconds per part of a token, printed with `--profile`; see `PROF`.
     prof: [std::cell::Cell<f64>; PROF.len()],
@@ -459,6 +448,29 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
     mix
 }
 
+impl Sequence for Inkling2Model<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        let cfg = &self.cfg;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if cfg.swa[device::layer_of(cfg, i)] { p.rolls(&mut s.k); p.rolls(&mut s.v); } else { p.grows_each(&mut s.k); p.grows_each(&mut s.v); }
+            p.rolls(&mut s.hist);
+        }
+        // The rows of the full-attention layers in VRAM are never overwritten; their rings and the histories are.
+        let mut card = match &self.device { Some(d) if p.saving() => d.save_checkpoint(cfg), _ => Default::default() };
+        p.rolls(&mut card);
+        if let Some(d) = self.device.as_mut().filter(|_| !p.saving()) { d.restore_checkpoint(&card.0, &card.1, card.2, card.3); }
+    }
+    fn moved(&mut self) {
+        let empty = self.kv.toks.is_empty();
+        if let Some(d) = self.device.as_mut().filter(|_| empty) { d.forget(); }
+        if let Some(ng) = &mut self.ngram { if empty { ng.reset(); } else { ng.begin(&self.kv.toks); } }
+        if let Some(ds) = &mut self.dspark { if empty { ds.reset(); } else { ds.truncate(self.kv.toks.len()); } }
+        if empty { self.ds_gate = Gate::default(); }
+    }
+}
+
 impl<'a> Inkling2Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         Self::new_with_ctx(g, 0)
@@ -556,7 +568,7 @@ impl<'a> Inkling2Model<'a> {
             cpu_share: Share::pinned(1.0),
             chunk_share: Share::new("prompts", 0.3, cfg.n_layer),
             split: Default::default(),
-            toks: vec![],
+            kv: Kv::default(),
             trace: crate::settings::get().trace,
             prof: Default::default(),
             device: None,
@@ -573,15 +585,6 @@ impl<'a> Inkling2Model<'a> {
             m.no_device = m.device.is_none();
         }
         Ok(m)
-    }
-
-    pub fn reset(&mut self) {
-        for s in &mut self.slots { *s = Slot::default(); }
-        self.toks.clear();
-        if let Some(d) = &mut self.device { d.forget(); }
-        if let Some(ng) = &mut self.ngram { ng.reset(); }
-        if let Some(ds) = &mut self.dspark { ds.reset(); }
-        self.ds_gate = Gate::default();
     }
 
     /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
@@ -1042,7 +1045,7 @@ impl<'a> Inkling2Model<'a> {
         on_dev: impl FnOnce(&mut device::Device, &Self) -> T,
         on_host: impl FnOnce(Vec<f32>) -> T,
     ) -> T {
-        let (pos, t0) = (self.toks.len(), std::time::Instant::now());
+        let (pos, t0) = (self.kv.toks.len(), std::time::Instant::now());
         if self.device.is_none() && !self.no_device {
             self.device = device::Device::new(self).map(Box::new);
             self.no_device = self.device.is_none();
@@ -1052,7 +1055,7 @@ impl<'a> Inkling2Model<'a> {
                 Ok(()) => {
                     let out = on_dev(&mut d, self);
                     self.device = Some(d);
-                    self.toks.push(tok);
+                    self.kv.toks.push(tok);
                     self.report(pos, 1, t0);
                     return out;
                 }
@@ -1086,14 +1089,14 @@ impl<'a> Inkling2Model<'a> {
     }
 
     fn verify_one(&mut self, tok: u32) -> Vec<f32> {
-        let pos0 = self.toks.len();
+        let pos0 = self.kv.toks.len();
         let (mut logits, feats) = self.verify_batch(&[tok], self.dspark.is_some());
         self.commit_batch(pos0, 1, 1, &[tok], feats.as_deref());
         logits.pop().unwrap_or_default()
     }
 
     fn verify_batch(&mut self, cand: &[u32], capture_dspark: bool) -> (Vec<Vec<f32>>, Option<Vec<f32>>) {
-        let pos0 = self.toks.len();
+        let pos0 = self.kv.toks.len();
         if self.device.is_none() && !self.no_device {
             self.device = device::Device::new(self).map(Box::new);
             self.no_device = self.device.is_none();
@@ -1124,7 +1127,7 @@ impl<'a> Inkling2Model<'a> {
     fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>) {
         if let Some(d) = &self.device {
             d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
-            self.toks.extend_from_slice(&cand[..keep]);
+            self.kv.toks.extend_from_slice(&cand[..keep]);
         }
         if let Some(ng) = &mut self.ngram {
             ng.accept(&cand[..keep]);
@@ -1148,7 +1151,7 @@ impl<'a> Inkling2Model<'a> {
         if ds {
             let n = self.ds_gate.take(cap_ds);
             if n > 0 {
-                let pos0 = self.toks.len();
+                let pos0 = self.kv.toks.len();
                 let ds = self.dspark.take().unwrap();
                 draft = ds.draft(self, anchor_tok, pos0, n);
                 self.dspark = Some(ds);
@@ -1170,7 +1173,7 @@ impl<'a> Inkling2Model<'a> {
             let l = self.step(anchor_tok);
             return vec![pick(smp, &l)];
         }
-        let pos0 = self.toks.len();
+        let pos0 = self.kv.toks.len();
         let cand: Vec<u32> = std::iter::once(anchor_tok).chain(draft).collect();
         let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
         // The host fallback verifies the anchor only.
@@ -1184,37 +1187,6 @@ impl<'a> Inkling2Model<'a> {
         cand[1..=n].iter().copied().chain([next]).collect()
     }
 
-    /// Snapshot the current prefix state so a later turn can roll back generated tokens in milliseconds.
-    pub fn checkpoint(&self) -> Checkpoint {
-        let (dev_hist, dev_swa, dev_synced, dev_ahead) = match &self.device {
-            Some(d) => d.save_checkpoint(&self.cfg),
-            None => (vec![], vec![], 0, false),
-        };
-        Checkpoint {
-            toks: self.toks.clone(),
-            slots: self.slots.clone(),
-            dev_hist,
-            dev_swa,
-            dev_synced,
-            dev_ahead,
-        }
-    }
-
-    /// Roll back the model to a previously saved prefix `Checkpoint`.
-    pub fn restore(&mut self, ckpt: &Checkpoint) {
-        self.toks.clone_from(&ckpt.toks);
-        self.slots.clone_from(&ckpt.slots);
-        if let Some(d) = &mut self.device {
-            d.restore_checkpoint(&ckpt.dev_hist, &ckpt.dev_swa, ckpt.dev_synced, ckpt.dev_ahead);
-        }
-        if let Some(ng) = &mut self.ngram {
-            ng.begin(&self.toks);
-        }
-        if let Some(ds) = &mut self.dspark {
-            ds.truncate(self.toks.len());
-        }
-    }
-
     /// Run prompt tokens on GPU via batched `Device::prefill_chunk` when available, else on CPU chunks (`--chunk`).
     /// Returns the logits after the last token (empty when `toks` is empty).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
@@ -1225,7 +1197,7 @@ impl<'a> Inkling2Model<'a> {
     /// Run a sequence of prompt tokens and/or raw vision embeddings (`Some(emb)` skips `tok_norm`, per `inkling2.cpp`).
     pub fn prefill_embds(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
         if seq.is_empty() { return vec![]; }
-        assert!(self.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
+        assert!(self.kv.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
         let dump_or_trace = crate::settings::recording();
         let env_chunk: Option<usize> = crate::settings::get().chunk;
         let cap_ds = self.dspark.is_some();
@@ -1235,7 +1207,7 @@ impl<'a> Inkling2Model<'a> {
                 self.no_device = self.device.is_none();
             }
             if let Some(mut d) = self.device.take() {
-                let target_end = self.toks.len() + seq.len() - 1;
+                let target_end = self.kv.toks.len() + seq.len() - 1;
                 match d.prepare(self, target_end) {
                     Ok(()) => {
                         let chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, device::pf_tokens());
@@ -1245,10 +1217,10 @@ impl<'a> Inkling2Model<'a> {
                         let mut failed = None;
                         for (i, c) in seq.chunks(chunk).enumerate() {
                             let want = (i + 1) * chunk >= seq.len();
-                            let pos0 = self.toks.len();
+                            let pos0 = self.kv.toks.len();
                             match d.prefill_chunk_seq(self, c, want, cap_ds) {
                                 Ok((l, feats)) => {
-                                    self.toks.extend(c.iter().map(|&(t, _)| t));
+                                    self.kv.toks.extend(c.iter().map(|&(t, _)| t));
                                     if let (Some(ds), Some(f)) = (&mut self.dspark, &feats) {
                                         ds.inject_subset(pos0, c.len(), c.len(), f);
                                     }
@@ -1261,7 +1233,7 @@ impl<'a> Inkling2Model<'a> {
                         }
                         if let Some(e) = failed {
                             crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
-                            let pos = self.toks.len();
+                            let pos = self.kv.toks.len();
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
                             for (i, c) in seq[done..].chunks(512).enumerate() {
@@ -1269,16 +1241,16 @@ impl<'a> Inkling2Model<'a> {
                                 logits = self.run_seq(c, want);
                                 crate::term::prefilled(c.len());
                             }
-                            if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                            if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
                             return logits;
                         }
                         self.device = Some(d);
-                        if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                        if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
                         return logits;
                     }
                     Err(e) => {
                         crate::say!("inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path");
-                        let pos = self.toks.len();
+                        let pos = self.kv.toks.len();
                         d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                         self.no_device = true;
                     }
@@ -1289,7 +1261,7 @@ impl<'a> Inkling2Model<'a> {
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
         for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
-        if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+        if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
         logits
     }
 
@@ -1309,7 +1281,7 @@ impl<'a> Inkling2Model<'a> {
 
     fn run_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: bool) -> Vec<f32> {
         let cfg = self.cfg.clone();
-        let (pos, nt) = (self.toks.len(), seq.len());
+        let (pos, nt) = (self.kv.toks.len(), seq.len());
         let t0 = std::time::Instant::now();
         if let Some(d) = &mut self.device { d.to_host(&cfg, &self.layers, &mut self.slots, pos, self.max_ctx); }
         assert!(pos + nt <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
@@ -1344,7 +1316,7 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         for il in cfg.loop_end..cfg.n_layer { cur = self.layer(il, il, cur, &mut blocks, None, pos); }
-        self.toks.extend(seq.iter().map(|&(t, _)| t));
+        self.kv.toks.extend(seq.iter().map(|&(t, _)| t));
         let t = std::time::Instant::now();
         let mut logits = vec![];
         if want {

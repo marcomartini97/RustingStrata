@@ -4,6 +4,7 @@
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
 pub mod forward;
 
+use crate::engine::kv::{Kv, Parts, Sequence};
 use crate::{chat::{Json, Msg, IMAGE_MARK}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Reply, Rows, Sink, Turn, dflash::{Drafter, Target}}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail};
 
@@ -31,12 +32,19 @@ impl Target for forward::MuseModel<'_> {
     fn verify(&mut self, id: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>) { self.verify_greedy(id, draft, eos) }
 }
 
+/// What the drafter remembers goes back with the model.
+impl Sequence for Seq<'_> {
+    fn kv(&self) -> &Kv { &self.m.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.m.kv }
+    fn holds(&mut self, p: &mut Parts) { self.m.holds(p); if let Some(d) = &mut self.dflash { d.holds(p); } }
+    fn moved(&mut self) { self.m.moved(); }
+}
+
 impl engine::Model for Seq<'_> {
-    fn toks(&self) -> &[u32] { &self.m.toks }
+    engine::sequence!(self);
     fn ctx(&self) -> usize { self.m.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Muse::CHUNK) }
-    fn reset(&mut self) { self.m.reset(); if let Some(d) = &mut self.dflash { d.reset(); } }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> Result<Vec<f32>> {
         let d = &mut self.dflash;
         Ok(self.m.prefill_seq_with(&rows.seq(ids), |m| if let Some(d) = d { d.follow(m) }))
@@ -56,7 +64,7 @@ impl engine::Model for Seq<'_> {
             crate::say!("note: --parallel {} turns the DFlash drafts of muse-glimmer off", n + 1);
             self.m.set_capture_layers(vec![]);
         }
-        (0..n).map(|_| Seq { m: self.m.new_slot(), dflash: None }).collect()
+        (0..n).map(|_| Seq { m: self.m.fork(), dflash: None }).collect()
     }
     fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
         let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();

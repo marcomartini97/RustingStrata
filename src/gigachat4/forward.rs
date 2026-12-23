@@ -3,6 +3,7 @@
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! With `MTP` on, the file's MTP block drafts one token a decode step and the trunk checks it with the step's own
 //! token (`draft`, `verify`).
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::GigaChat4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use crate::deepseek::ops::{Rope, rms_norm, rms_norm_w};
@@ -17,6 +18,7 @@ use rayon::prelude::*;
 
 /// RMS norm with a learned low-rank sigmoid gate (llama.cpp `build_gated_norm`): w * rms(x) * sigmoid(down silu(up
 /// rms)) * 2.
+#[derive(Clone)]
 struct GNorm {
     w: Vec<f32>,
     /// [rank][n], and the down map [n][rank] stored transposed, [rank][n], so its sums run over n in SIMD lanes
@@ -96,6 +98,7 @@ struct Layer<'a> {
 /// The MTP block (llama.cpp `graph_mtp`): the embedding of token t and the normed trunk row of token t - 1, joined by
 /// `eh_proj`, go through one more MLA layer (`layers[n_layer]`, dense FFN) and a head of their own; its greedy token
 /// is the guess at token t + 1.
+#[derive(Clone)]
 struct Mtp<'a> {
     eh_proj: Mat<'a>,
     enorm: GNorm,
@@ -120,12 +123,13 @@ struct State {
     ik: Vec<f32>,
 }
 
+#[derive(Clone)]
 pub struct GigaChat4Model<'a> {
     pub cfg: GigaChat4Config,
     tok_embd: Mat<'a>,
     out_norm: GNorm,
     out_w: Mat<'a>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     state: Vec<State>,
     rope: Rope,
     balance: Balance,
@@ -133,7 +137,7 @@ pub struct GigaChat4Model<'a> {
     mtp: Option<Mtp<'a>>,
     /// MTP drafts checked and accepted.
     pub drafts: (usize, usize),
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
 }
 
@@ -162,6 +166,25 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
         return ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
     }
     ms.iter().map(|m| matvec_rows(m, xs)).collect()
+}
+
+impl Sequence for GigaChat4Model<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        for (il, st) in self.state.iter_mut().enumerate() {
+            let key = st as *const State as usize + 2;
+            if p.saving() && st.on_card && !crate::deepseek::mat::gdn_fetch(key, &mut st.conv, &mut st.s) { p.fail(); }
+            if il < self.cfg.n_layer && self.cfg.recurrent[il] { p.state(&mut st.conv); p.state(&mut st.s); }
+            p.grows(&mut st.kv);
+            p.grows(&mut st.ik);
+        }
+        if let Some(mt) = &mut self.mtp { p.rolls(&mut mt.hs); p.rolls(&mut mt.m); }
+    }
+    fn moved(&mut self) {
+        for st in &mut self.state { st.on_card = false; }
+        if let Some(mt) = self.mtp.as_mut().filter(|_| self.kv.toks.is_empty()) { mt.hs = vec![vec![0.0; self.cfg.n_embd]]; }
+    }
 }
 
 impl<'a> GigaChat4Model<'a> {
@@ -232,33 +255,23 @@ impl<'a> GigaChat4Model<'a> {
             tok_embd: Mat::host(g, "token_embd.weight")?,
             out_norm: GNorm::load(g, "output_norm")?,
             out_w,
-            state: vec![State::default(); layers.len()],
+            state: (0..layers.len()).map(|il| if il < cfg.n_layer && cfg.recurrent[il] {
+                let channels = cfg.ssm_d_inner + 2 * cfg.ssm_n_group * cfg.ssm_d_state;
+                State { conv: vec![0.0; (cfg.ssm_conv - 1) * channels], s: vec![0.0; cfg.ssm_d_inner * cfg.ssm_d_state], ..Default::default() }
+            } else { State::default() }).collect(),
             rope,
             balance,
             mtp,
             drafts: (0, 0),
-            layers,
+            layers: std::sync::Arc::new(layers),
             cfg,
-            toks: vec![],
+            kv: Kv::default(),
             trace: crate::settings::get().trace,
         };
-        m.reset();
+        m.moved();
         Ok(m)
     }
 
-    pub fn reset(&mut self) {
-        let c = &self.cfg;
-        let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        for (il, st) in self.state.iter_mut().enumerate() {
-            *st = State::default();
-            if il < c.n_layer && c.recurrent[il] {
-                st.conv = vec![0.0; (c.ssm_conv - 1) * channels];
-                st.s = vec![0.0; c.ssm_d_inner * c.ssm_d_state];
-            }
-        }
-        if let Some(mt) = &mut self.mtp { (mt.hs, mt.m) = (vec![vec![0.0; c.n_embd]], 0); }
-        self.toks.clear();
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -555,8 +568,8 @@ impl<'a> GigaChat4Model<'a> {
     fn trunk(&mut self, toks: &[u32]) -> Vec<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let (n, nt) = (self.cfg.n_embd, toks.len());
-        let p0 = self.toks.len();
-        self.toks.extend_from_slice(toks);
+        let p0 = self.kv.toks.len();
+        self.kv.toks.extend_from_slice(toks);
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut emb = vec![0f32; n];
             self.tok_embd.row_into(t as usize, &mut emb);
@@ -630,7 +643,7 @@ impl<'a> GigaChat4Model<'a> {
         let mt = self.mtp.as_mut().unwrap();
         let mut hs = std::mem::take(&mut mt.hs);
         let last = hs.pop().unwrap();
-        let toks = self.toks[mt.m..].to_vec();
+        let toks = self.kv.toks[mt.m..].to_vec();
         self.mtp_run(&hs, &toks, false);
         self.mtp.as_mut().unwrap().hs.push(last);
     }
@@ -665,7 +678,7 @@ impl<'a> GigaChat4Model<'a> {
     pub fn draft(&mut self, next: u32) -> u32 {
         let mt = self.mtp.as_mut().unwrap();
         let hs = std::mem::take(&mut mt.hs);
-        let mut toks = self.toks[mt.m..].to_vec();
+        let mut toks = self.kv.toks[mt.m..].to_vec();
         toks.push(next);
         let mut logits = self.mtp_run(&hs, &toks, true);
         crate::grammar::greedy(&mut None, &mut logits)
@@ -674,7 +687,7 @@ impl<'a> GigaChat4Model<'a> {
     /// `next` and the draft `d` through the trunk at once. Returns whether `d` is the greedy token after `next`, and
     /// the logits after the last token kept: `d` when it is, else `next` (`d` is taken back out of the caches).
     pub fn verify(&mut self, next: u32, d: u32) -> (bool, Vec<f32>) {
-        let (p, eps) = (self.toks.len(), self.cfg.eps);
+        let (p, eps) = (self.kv.toks.len(), self.cfg.eps);
         let xs = self.trunk(&[next, d]);
         let nl = self.cfg.n_layer;
         // A DeltaNet state steps back only on the card (`gdn_prompt` keeps the state after `next`).
@@ -688,7 +701,7 @@ impl<'a> GigaChat4Model<'a> {
             self.mtp.as_mut().unwrap().hs.extend(hn);
             return (true, l1);
         }
-        self.toks.truncate(p + 1);
+        self.kv.toks.truncate(p + 1);
         let (row, hd) = (self.cfg.kv_lora + self.cfg.n_rot, self.cfg.idx_head_dim);
         let mut ok = true;
         for il in 0..nl {
@@ -710,9 +723,9 @@ impl<'a> GigaChat4Model<'a> {
     /// Returns the logits after the last.
     fn rebuild(&mut self, p: usize) -> Vec<f32> {
         crate::say!("warning: gigachat4: an MTP draft could not be rolled back; decoding without MTP");
-        let toks = self.toks[..p].to_vec();
+        let toks = self.kv.toks[..p].to_vec();
         self.mtp = None;
-        self.reset();
+        self.clear();
         self.prefill(&toks)
     }
 }

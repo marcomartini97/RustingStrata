@@ -78,6 +78,7 @@ pub fn route_sigmoid(logits: &[f32], bias: &[f32], n_used: usize, norm: bool, sc
 }
 
 /// The CPU's share of the experts missing from VRAM, for the decode steps and for the prompt chunks. `--cpu-frac` fixes it; 0 (also `--fixed-experts`) runs every expert on the GPU, the same numerics on every run.
+#[derive(Clone)]
 pub struct Balance {
     step: Share,
     chunk: Share,

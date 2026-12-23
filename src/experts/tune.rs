@@ -69,8 +69,10 @@ impl Share {
         self.or(crate::settings::cpu_share())
     }
     pub(crate) fn or(&self, user: Option<f32>) -> (f32, bool) {
-        (user.unwrap_or_else(|| self.now()).clamp(0.0, 1.0), self.pinned || user.is_some())
+        (user.unwrap_or_else(|| self.now()).clamp(0.0, 1.0), self.fixed() || user.is_some())
     }
+    /// Runs that must repeat exactly keep the start value.
+    fn fixed(&self) -> bool { self.pinned || crate::settings::get().fixed_experts }
     pub(crate) fn now(&self) -> f32 {
         let s = self.lock();
         s.other.filter(|_| s.times.len() == 1).unwrap_or(s.now)
@@ -79,7 +81,7 @@ impl Share {
 
     /// Work done with the share of `get`, when that was not fixed.
     pub(crate) fn took(&self, c: Cost) {
-        if self.pinned || c.units <= 0.0 { return; }
+        if self.fixed() || c.units <= 0.0 { return; }
         let s = &mut *self.lock();
         for (a, b) in s.sum.iter_mut().zip([c.secs, c.units, c.gpu, c.cpu]) { *a += b; }
         s.n += 1;

@@ -1,6 +1,7 @@
 //! Muse Glimmer 1.5 text forward, mirroring llama.cpp `src/models/muse-glimmer.cpp`.
 //! Dense transformer: pre/post RMS norms around attention and FFN, gated attention, QK-norm, NORM RoPE on the
 //! sliding-window layers only, `[L,L,L,G]` attention pattern, final logit scaling and tanh softcap.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use crate::deepseek::mat::{Mat, matvec_rows};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
@@ -164,6 +165,7 @@ fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
         rows: t.dims.iter().skip(1).product::<u64>() as usize, data: g.bytes(t), scale: 1.0 }.to_f32())
 }
 
+#[derive(Clone)]
 pub struct MuseModel<'a> {
     pub cfg: MuseConfig,
     tok_embd: Mat<'a>,
@@ -175,7 +177,7 @@ pub struct MuseModel<'a> {
     v_cache: Vec<Vec<f32>>,
     /// Absolute position of row 0 of each layer's K/V cache (sliding-window layers drop old rows).
     cache_base: Vec<usize>,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
 }
@@ -207,6 +209,20 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
             matvec_rows(&m, &inputs)
         }
     })
+}
+
+impl Sequence for MuseModel<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        for il in 0..self.k_cache.len() {
+            let (k, v) = (&mut self.k_cache[il], &mut self.v_cache[il]);
+            if self.cfg.swa[il] && self.cfg.window > 0 { p.window(&mut self.cache_base[il], self.cfg.window, kvw, [k, v]); }
+            else { p.grows(k); p.grows(v); }
+        }
+        p.rolls(&mut self.pending_feats);
+    }
 }
 
 impl<'a> MuseModel<'a> {
@@ -287,40 +303,11 @@ impl<'a> MuseModel<'a> {
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
             cache_base: vec![0; n],
-            toks: Vec::new(),
+            kv: Kv::default(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
             cfg,
         })
-    }
-
-    /// Create an independent sequence slot sharing all immutable weights and GPU uploads, with
-    /// fresh per-layer K/V caches for continuous-batching `--parallel` serving.
-    pub fn new_slot(&self) -> Self {
-        let n = self.cfg.n_layer;
-        Self {
-            cfg: self.cfg.clone(),
-            tok_embd: self.tok_embd,
-            out_norm: self.out_norm.clone(),
-            out_w: self.out_w,
-            layers: self.layers.clone(),
-            layer_card: self.layer_card.clone(),
-            k_cache: (0..n).map(|_| Vec::new()).collect(),
-            v_cache: (0..n).map(|_| Vec::new()).collect(),
-            cache_base: vec![0; n],
-            toks: Vec::new(),
-            capture_layers: self.capture_layers.clone(),
-            pending_feats: Vec::new(),
-        }
-    }
-
-    /// Number of leading tokens of `ids` this slot can reuse without resetting.
-    pub fn reusable(&self, ids: &[u32]) -> usize {
-        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
-            self.toks.len()
-        } else {
-            0
-        }
     }
 
     /// GPU index assigned to each layer (`0..n_layer`).
@@ -343,13 +330,6 @@ impl<'a> MuseModel<'a> {
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
     pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, xs) }
 
-    pub fn reset(&mut self) {
-        for k in &mut self.k_cache { k.clear(); }
-        for v in &mut self.v_cache { v.clear(); }
-        self.cache_base.fill(0);
-        self.toks.clear();
-        self.pending_feats.clear();
-    }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
         let cfg = &self.cfg;
@@ -425,8 +405,8 @@ impl<'a> MuseModel<'a> {
         let verify = want == Want::All;
         let eps = cfg.eps;
         let post_eps = cfg.post_eps;
-        let p0 = self.toks.len();
-        for (id, _) in seq { self.toks.push(*id); }
+        let p0 = self.kv.toks.len();
+        for (id, _) in seq { self.kv.toks.push(*id); }
         let capture = !self.capture_layers.is_empty();
         if capture { self.pending_feats.reserve(nt); }
         let mut chunk_feats: Vec<Vec<f32>> = if capture {
@@ -526,7 +506,7 @@ impl<'a> MuseModel<'a> {
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
         let kvw = cfg.n_head_kv * cfg.head_dim;
-        let total = self.toks.len();
+        let total = self.kv.toks.len();
         for il in 0..cfg.n_layer {
             if !cfg.swa[il] || cfg.window == 0 { continue; }
             let rows = total - self.cache_base[il];
@@ -574,9 +554,9 @@ impl<'a> MuseModel<'a> {
         let qw = nh * hd;
         let kvw = nkv * hd;
 
-        let p0s: Vec<usize> = slots.iter().map(|s| s.toks.len()).collect();
+        let p0s: Vec<usize> = slots.iter().map(|s| s.kv.toks.len()).collect();
         for (s, &tok) in slots.iter_mut().zip(toks) {
-            s.toks.push(tok);
+            s.kv.toks.push(tok);
         }
 
         // Input embeddings + weightless RMS norm for all `nt` tokens.
@@ -737,7 +717,7 @@ impl<'a> MuseModel<'a> {
     /// Verify `draft` tokens after `anchor` in one batched pass; returns accepted prefix and next logits.
     pub fn verify_greedy(&mut self, anchor: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>) {
         if draft.is_empty() { return (Vec::new(), self.step(anchor)); }
-        let p0 = self.toks.len();
+        let p0 = self.kv.toks.len();
         let pf0 = self.pending_feats.len();
         let mut seq: Vec<(u32, Option<&[f32]>)> = Vec::with_capacity(1 + draft.len());
         seq.push((anchor, None));
@@ -748,7 +728,7 @@ impl<'a> MuseModel<'a> {
         let accepted = draft[..next_idx].to_vec();
         if next_idx < draft.len() {
             let keep_len = p0 + next_idx + 1;
-            self.toks.truncate(keep_len);
+            self.kv.toks.truncate(keep_len);
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
             for il in 0..self.cfg.n_layer {
@@ -817,19 +797,19 @@ mod tests {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             layer_card: vec![0],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
-            cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
+            cache_base: vec![0], kv: Kv::of(vec![0; rows]), capture_layers: vec![0], pending_feats: vec![],
         };
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
         assert_eq!(m.pending_feats.len(), 1);
-        assert_eq!(m.toks.len(), rows + 1);
+        assert_eq!(m.kv.toks.len(), rows + 1);
         assert_eq!(m.cache_base[0], 0);
         assert_eq!(m.k_cache[0].len(), (rows + 1) * 8);
         assert_eq!(m.v_cache[0].len(), (rows + 1) * 8);
         let (accepted, _) = m.verify_greedy(0, &[7; 15], &[]);
         assert_eq!(accepted, [7; 15]); // all logits tie
         assert_eq!(m.pending_feats.len(), 17);
-        assert_eq!(m.cache_base[0], m.toks.len() - m.cfg.window);
+        assert_eq!(m.cache_base[0], m.kv.toks.len() - m.cfg.window);
         assert_eq!(m.k_cache[0].len(), m.cfg.window * 8);
     }
 
@@ -907,7 +887,7 @@ mod tests {
             k_cache: vec![vec![], vec![]],
             v_cache: vec![vec![], vec![]],
             cache_base: vec![0, 0],
-            toks: vec![],
+            kv: Kv::default(),
             capture_layers: vec![],
             pending_feats: vec![],
         };
@@ -916,8 +896,8 @@ mod tests {
         let prefixes: [&[u32]; 3] = [&[1], &[2, 5, 3], &[0, 4, 6, 2, 7, 1]];
         let step_toks: [[u32; 3]; 3] = [[3, 6, 4], [7, 1, 2], [5, 0, 3]];
 
-        let mut solo: Vec<MuseModel> = (0..3).map(|_| base.new_slot()).collect();
-        let mut batched: Vec<MuseModel> = (0..3).map(|_| base.new_slot()).collect();
+        let mut solo: Vec<MuseModel> = (0..3).map(|_| base.fork()).collect();
+        let mut batched: Vec<MuseModel> = (0..3).map(|_| base.fork()).collect();
         for (i, p) in prefixes.iter().enumerate() {
             solo[i].prefill(p);
             batched[i].prefill(p);
@@ -929,7 +909,7 @@ mod tests {
             let got = MuseModel::step_batch(&mut [b0, b1, b2], &toks);
             assert_eq!(got.len(), 3);
             for i in 0..3 {
-                assert_eq!(batched[i].toks, solo[i].toks);
+                assert_eq!(batched[i].kv.toks, solo[i].kv.toks);
                 let max_err = got[i].iter().zip(&want[i]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(max_err < 1e-5, "slot {i} max logit diff {max_err}");
             }

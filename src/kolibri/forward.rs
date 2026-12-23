@@ -2,6 +2,7 @@
 //! `--dump` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! ponytail: attention scores and the indexer run on the CPU; a GPU kernel is the next step for prompt speed.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::{KolibriConfig, N_RECENT, N_SINK};
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
@@ -27,12 +28,13 @@ struct Layer<'a> {
     ffn: Block<'a>,
 }
 
+#[derive(Clone)]
 pub struct KolibriModel<'a> {
     pub cfg: KolibriConfig,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
-    layers: Vec<Layer<'a>>,
+    layers: std::sync::Arc<Vec<Layer<'a>>>,
     /// Per layer with its own K/V and per K/V head: one f16 row of `head_dim` per position from `first[il]` on, as
     /// llama.cpp keeps them. Sliding layers: K rotated; sparse layers: K and V rounded to NVFP4.
     k: Vec<Vec<Vec<f16>>>,
@@ -43,7 +45,7 @@ pub struct KolibriModel<'a> {
     blocks: Vec<Vec<f32>>,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
     balance: Balance,
-    pub toks: Vec<u32>,
+    pub kv: Kv,
     pub trace: bool,
 }
 
@@ -145,6 +147,19 @@ fn head_group(q: &[f32], k: &[f16], v: &[f16], hd: usize, scale: f32, o: &mut [f
     mix_h(o, &p, v, nk);
 }
 
+impl Sequence for KolibriModel<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
+        let (hd, keep) = (self.cfg.head_dim, self.cfg.n_swa);
+        for il in 0..self.k.len() {
+            if self.cfg.swa[il] { p.window(&mut self.first[il], keep, hd, self.k[il].iter_mut().chain(&mut self.v[il])); }
+            else { p.grows_each(&mut self.k[il]); p.grows_each(&mut self.v[il]); }
+            p.grows(&mut self.blocks[il]);
+        }
+    }
+}
+
 impl<'a> KolibriModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = KolibriConfig::from_gguf(g)?;
@@ -177,19 +192,13 @@ impl<'a> KolibriModel<'a> {
             first: vec![0; cfg.n_layer],
             blocks: vec![vec![]; cfg.n_layer],
             balance,
-            layers,
+            layers: std::sync::Arc::new(layers),
             cfg,
-            toks: vec![],
+            kv: Kv::default(),
             trace: crate::settings::get().trace,
         })
     }
 
-    pub fn reset(&mut self) {
-        for h in self.k.iter_mut().chain(&mut self.v).flatten() { h.clear(); }
-        for b in &mut self.blocks { b.clear(); }
-        self.first.fill(0);
-        self.toks.clear();
-    }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) { crate::settings::record(name, il, v) }
 
@@ -333,8 +342,8 @@ impl<'a> KolibriModel<'a> {
     fn forward(&mut self, toks: &[u32], want: bool) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let (n, nt, eps) = (self.cfg.n_embd, toks.len(), self.cfg.eps);
-        let p0 = self.toks.len();
-        self.toks.extend_from_slice(toks);
+        let p0 = self.kv.toks.len();
+        self.kv.toks.extend_from_slice(toks);
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut emb = vec![0f32; n];
             self.tok_embd.row_into(t as usize, &mut emb);

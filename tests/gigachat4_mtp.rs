@@ -1,4 +1,5 @@
 //! Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF with its MTP block) and a GPU. Skips when unset.
+use rusting_strata::engine::kv::Sequence as _;
 use rusting_strata::{engine::Model, gguf::Gguf, gigachat4, tokenizer::Tokenizer};
 
 /// Greedy tokens with MTP drafts (accepted ones and rolled-back ones) match plain steps on the same model.
@@ -26,7 +27,7 @@ fn mtp_decode_matches_plain_steps() {
     }
     with.truncate(n);
     assert!(m.mtp_ready(), "a draft could not be rolled back");
-    m.reset();
+    m.clear();
     let mut l = m.prefill(&ids);
     let mut plain = vec![];
     for i in 0..n {

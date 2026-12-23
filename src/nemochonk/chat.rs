@@ -7,13 +7,12 @@ use anyhow::{Context, Result, bail, ensure};
 pub struct NemoChonk;
 
 impl engine::Model for NemoModel<'_> {
-    fn toks(&self) -> &[u32] { &self.toks }
+    engine::sequence!(self);
     fn ctx(&self) -> usize { self.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, super::forward::N_EMBD) }
-    fn reset(&mut self) { Self::reset(self) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> Result<Vec<f32>> {
         let r = self.prefill_images(ids, rows.list());
-        if r.is_err() { Self::reset(self); }
+        if r.is_err() { self.reset(); }
         r
     }
     /// With `--mtp`, drafts and checks inside: most steps return what an earlier one computed.
@@ -22,7 +21,7 @@ impl engine::Model for NemoModel<'_> {
         let Some(mut n) = self.ngrams.take() else { return Ok(None) };
         let r = n.draft(self, id, room, eos, smp);
         self.ngrams = Some(n);
-        if r.is_err() { Self::reset(self); }
+        if r.is_err() { self.reset(); }
         r
     }
     fn drafts(&self) -> Drafts { self.draft_stats() }

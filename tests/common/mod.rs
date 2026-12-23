@@ -139,3 +139,86 @@ pub fn up<T: Plain>(g: &dyn Backend, v: &[T]) -> Buf {
 
 /// All of `b` as values of `T`.
 pub fn down<T: Plain>(g: &dyn Backend, b: &Buf) -> Vec<T> { g.get(b, 0, b.len() / size_of::<T>()).unwrap() }
+
+/// Writes a GGUF: the keys, then f32 tensors of repeatable values, around 1 for the names with `norm`.
+pub fn write_gguf(path: &std::path::Path, kvs: &[(String, rusting_strata::gguf::Value)], tensors: &[(String, Vec<u64>)]) {
+    use rusting_strata::gguf::Value;
+    fn text(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+    fn kind(v: &Value) -> u32 { match v { Value::U32(_) => 4, Value::F32(_) => 6, Value::Bool(_) => 7, Value::Str(_) => 8, Value::Arr(_) => 9, _ => panic!("not written here: {v:?}") } }
+    fn value(b: &mut Vec<u8>, v: &Value) {
+        match v {
+            Value::U32(x) => b.extend(x.to_le_bytes()),
+            Value::F32(x) => b.extend(x.to_le_bytes()),
+            Value::Bool(x) => b.push(*x as u8),
+            Value::Str(s) => text(b, s),
+            Value::Arr(a) => { b.extend(kind(&a[0]).to_le_bytes()); b.extend((a.len() as u64).to_le_bytes()); a.iter().for_each(|v| value(b, v)); }
+            _ => unreachable!(),
+        }
+    }
+    let (mut head, mut data, mut seed) = (b"GGUF".to_vec(), vec![], 1u32);
+    head.extend(3u32.to_le_bytes());
+    head.extend((tensors.len() as u64).to_le_bytes());
+    head.extend((kvs.len() as u64).to_le_bytes());
+    for (k, v) in kvs { text(&mut head, k); head.extend(kind(v).to_le_bytes()); value(&mut head, v); }
+    for (name, dims) in tensors {
+        text(&mut head, name);
+        head.extend((dims.len() as u32).to_le_bytes());
+        dims.iter().for_each(|d| head.extend(d.to_le_bytes()));
+        head.extend(0u32.to_le_bytes());
+        head.extend((data.len() as u64).to_le_bytes());
+        let (at, scale) = if name.contains("norm") && !name.contains("gate_") { (1.0, 0.05) } else { (0.0, 0.15) };
+        for _ in 0..dims.iter().product::<u64>() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.extend((at + scale * ((seed >> 8) as f32 / 8388608.0 - 1.0)).to_le_bytes());
+        }
+        data.resize(data.len().next_multiple_of(32), 0);
+    }
+    head.resize(head.len().next_multiple_of(32), 0);
+    head.extend(data);
+    std::fs::write(path, head).unwrap();
+}
+
+/// A sequence that goes back to a mark continues like one that never read further. `read` is the model's prefill.
+pub fn goes_back_like_fresh<M: rusting_strata::engine::kv::Sequence>(m: &mut M, vocab: u32, tol: f32, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
+    let text = |n: usize, k: u32| (0..n as u32).map(|i| 1 + (i * i * 7 + i * k + k) % (vocab - 1)).collect::<Vec<_>>();
+    let (system, turn, other) = (text(150, 3), text(20, 5), text(20, 8));
+    let near = |what: &str, a: &[f32], b: &[f32]| {
+        assert!(a.iter().all(|x| x.is_finite()), "{what}: not finite");
+        let d = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(a.len() == b.len() && d <= tol, "{what}: {d} from a fresh read");
+    };
+    // The logits of every step: a recurrent state that was not restored fades within a few tokens.
+    let steps = |m: &mut M, ids: &[u32]| ids.iter().flat_map(|&t| read(m, &[t])).collect::<Vec<_>>();
+    m.clear();
+    read(m, &system);
+    let want_other = { [steps(m, &other[..2]), read(m, &other[2..]), steps(m, &turn[..6])] };
+    m.clear();
+    read(m, &system);
+    m.mark(None);
+    let first = read(m, &turn);
+    m.mark(Some(&first));
+    // Long enough to push the marked rows out of a sliding window.
+    let reply = steps(m, &text(40, 11));
+    let prompt = [&system[..], &turn].concat();
+    assert_eq!(m.resume(&prompt), (prompt.len(), Some(first)));
+    near("the same reply again", &steps(m, &text(40, 11)), &reply);
+    let edited = [&system[..], &other].concat();
+    assert_eq!((m.reusable(&edited), m.resume(&edited)), (system.len(), (system.len(), None)));
+    near("an edited turn", &steps(m, &other[..2]), &want_other[0]);
+    near("the rest of it", &read(m, &other[2..]), &want_other[1]);
+    near("its reply", &steps(m, &turn[..6]), &want_other[2]);
+    assert_eq!(m.resume(&other), (0, None));
+    assert!(m.kv().toks.is_empty());
+}
+
+/// Forks that take turns do not see each other's text.
+pub fn forks_are_apart<M: rusting_strata::engine::kv::Sequence + Clone>(m: &M, vocab: u32, tol: f32, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
+    let text = |k: u32| (0..24u32).map(|i| 1 + (i * i * 5 + i * k + k) % (vocab - 1)).collect::<Vec<_>>();
+    let alone: Vec<Vec<f32>> = (2..5).map(|k| { let mut s = m.fork(); text(k).chunks(6).map(|c| read(&mut s, c)).last().unwrap() }).collect();
+    let mut slots: Vec<M> = (0..3).map(|_| m.fork()).collect();
+    let mut last = vec![vec![]; 3];
+    for part in 0..4 { for (i, s) in slots.iter_mut().enumerate() { last[i] = read(s, &text(i as u32 + 2)[part * 6..][..6]); } }
+    for (a, b) in last.iter().zip(&alone) {
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tol), "a fork saw another's text");
+    }
+}

@@ -1,5 +1,6 @@
 //! Per-device f16 or Turbo4 attention cache. The prefix contains a sink per layer
 //! and a rolling raw window per local layer. Only compressed keys append.
+use crate::engine::kv::{Kv, Parts, Sequence};
 use super::*;
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::ops::Range;
@@ -157,88 +158,30 @@ impl Gkv {
     }
 }
 
-/// An earlier point of the live sequence. Compressed rows and index keys
-/// only grow, so a length is enough for them; the rolling state is copied.
-pub(super) struct Snap {
-    toks: Vec<u32>,
-    /// Those of the last token, when it was computed as the end of a prompt.
-    logits: Option<Vec<f32>>,
-    layers: Vec<SnapLayer>,
-}
-
-struct SnapLayer {
-    raw: std::collections::VecDeque<Key>,
-    comp: usize,
-    pend_v: Vec<f32>,
-    pend_s: Vec<f32>,
-    projected: usize,
-    pending: Vec<f32>,
-}
-
-impl Snap {
-    /// The tokens of `ids` it saves: all of them only with their logits.
-    fn saves(&self, ids: &[u32]) -> usize {
-        let fits = ids.starts_with(&self.toks) && (self.toks.len() < ids.len() || self.logits.is_some());
-        if fits { self.toks.len() } else { 0 }
-    }
-}
-
-/// The start of a turn (a reply that ends differently, or an edited last message) and its end (the same prompt
-/// again): two marks.
-const MARKS: usize = 2;
-
-impl DsModel<'_> {
-    /// Remember the sequence as it is, with the logits of its last token when they are known.
-    pub fn mark(&mut self, logits: Option<&[f32]>) {
-        if self.toks.is_empty() { return; }
-        self.snaps.retain(|s| s.toks.len() != self.toks.len());
-        if self.snaps.len() >= MARKS { self.snaps.remove(0); }
-        // The next batch drains the raw rows to the window anyway.
+impl Sequence for DsModel<'_> {
+    fn kv(&self) -> &Kv { &self.kv }
+    fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
+    fn holds(&mut self, p: &mut Parts) {
         let window = self.cfg.window;
-        let layers = self.cache.iter().map(|c| SnapLayer {
-            raw: c.raw.iter().skip(c.raw.len().saturating_sub(window)).cloned().collect(),
-            comp: c.comp.len(), pend_v: c.pend_v.clone(), pend_s: c.pend_s.clone(),
-            projected: c.index.projected(), pending: c.index.pending.clone(),
-        }).collect();
-        self.snaps.push(Snap { toks: self.toks.clone(), logits: logits.map(<[f32]>::to_vec), layers });
-    }
-
-    /// The tokens of `ids` that `resume` would not compute again.
-    pub fn reusable(&self, ids: &[u32]) -> usize {
-        let live = if self.toks.len() < ids.len() && ids.starts_with(&self.toks) { self.toks.len() } else { 0 };
-        self.snaps.iter().map(|s| s.saves(ids)).fold(live, usize::max)
-    }
-
-    /// Make the sequence a prefix of `ids`: the live one, else the longest marked one, else empty. Returns its
-    /// length and, when it is all of `ids`, the logits of the last token.
-    pub fn resume(&mut self, ids: &[u32]) -> (usize, Option<Vec<f32>>) {
-        if self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
-            return (self.toks.len(), None);
+        for c in &mut self.cache {
+            // The next batch drains the raw rows to the window anyway.
+            if p.saving() { c.raw.drain(..c.raw.len().saturating_sub(window)); }
+            p.rolls(&mut c.raw);
+            p.grows(&mut c.comp);
+            p.rolls(&mut c.pend_v);
+            p.rolls(&mut c.pend_s);
+            c.index.holds(p);
         }
-        // Each mark is an earlier point of the live sequence: `reset` drops them, and going back drops the later ones.
-        let Some(i) = (0..self.snaps.len()).filter(|&i| self.snaps[i].saves(ids) > 0).max_by_key(|&i| self.snaps[i].toks.len()) else {
-            self.reset();
-            return (0, None);
-        };
-        let s = &self.snaps[i];
-        debug_assert!(self.toks.starts_with(&s.toks));
+    }
+    fn moved(&mut self) {
         let hd = self.cfg.idx_head_dim;
-        for (c, l) in self.cache.iter_mut().zip(&s.layers) {
-            c.raw.clone_from(&l.raw);
-            c.comp.truncate(l.comp);
-            c.pend_v.clone_from(&l.pend_v);
-            c.pend_s.clone_from(&l.pend_s);
-            c.index.rewind(l.projected, &l.pending, hd);
-        }
-        let n = s.toks.len();
-        let logits = if n == ids.len() { s.logits.clone() } else { None };
-        self.toks.truncate(n);
-        self.snaps.retain(|s| s.toks.len() <= n);
+        for c in &mut self.cache { c.index.moved(hd); }
         // The ring layout may have changed since: lay it out again from the host rows.
         for g in &mut self.gkv { g.reset(); }
-        (n, logits)
     }
+}
 
+impl DsModel<'_> {
     pub(super) fn prepare_kv(&mut self, start: usize, nt: usize) {
         let window = self.cfg.window;
         if start > window {

@@ -4,6 +4,7 @@ use crate::kv_turbo::{dequantize4, quantize4, rotate_forward, rotate_inverse};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
+#[derive(Clone)]
 pub(super) enum Cache {
     Half(Vec<f16>),
     Q8(Vec<([i8; 32], f32)>),
@@ -26,18 +27,11 @@ impl Cache {
             Self::Turbo(a) => a.truncate(tokens * 2),
         }
     }
-    pub fn clear(&mut self) {
+    pub fn holds(&mut self, p: &mut crate::engine::kv::Parts) {
         match self {
-            Self::Half(a) => a.clear(),
-            Self::Q8(a) => a.clear(),
-            Self::Turbo(a) => a.clear(),
-        }
-    }
-    pub fn new_empty(&self) -> Self {
-        match self {
-            Self::Half(_) => Self::Half(Vec::new()),
-            Self::Q8(_) => Self::Q8(Vec::new()),
-            Self::Turbo(_) => Self::Turbo(Vec::new()),
+            Self::Half(a) => p.grows(a),
+            Self::Q8(a) => p.grows(a),
+            Self::Turbo(a) => p.grows(a),
         }
     }
     pub fn push(&mut self, x: &[f32]) {
@@ -432,7 +426,7 @@ fn sparse_gather_preserves_order_and_rotation() {
         assert!(y[256..512].iter().all(|&v| v == 0.));
         let err = x.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
         assert!((err / super::dot(&x, &x)).sqrt() < tol);
-        c.clear();
+        c.truncate(0);
         c.push(&[0.; 256]);
         c.gather(&[0], &mut y);
         assert_eq!(y, vec![0.; 256]);

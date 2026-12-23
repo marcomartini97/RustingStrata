@@ -4,6 +4,7 @@
 //! too small for the experts (eviction and staging), and with no expert budget at all.
 //! The tests serialize environment changes and device state with the same process-local mutex.
 mod common;
+use rusting_strata::engine::kv::Sequence as _;
 use rusting_strata::deepseek::{DsConfig, forward::DsModel, mat};
 use rusting_strata::gguf::Gguf;
 use std::io::Write;
@@ -277,10 +278,10 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         let features: Vec<_> = (1..=5).map(|i| vec![i as f32 * 0.03; N_EMBD]).collect();
         let mut m = DsModel::new(&g).unwrap();
         assert!(m.prefill_images(&ids, &features[..4]).is_err());
-        assert!(m.toks.is_empty());
+        assert!(m.kv.toks.is_empty());
         set(|s| s.chunk = Some(1));
         let one = m.prefill_images(&ids, &features).unwrap();
-        m.reset();
+        m.clear();
         set(|s| s.chunk = Some(3));
         let three = m.prefill_images(&ids, &features).unwrap();
         assert!(three.iter().all(|v| v.is_finite()));
@@ -505,7 +506,7 @@ fn sparse_attention(path: &std::path::Path) {
     assert_eq!(&cpu[..6], &ungated[..6]);
     assert!(worst(&cpu[6..], &ungated[6..]) > 1e-3);
     for chunk in [2, 3, 5, 16] {
-        m.reset();
+        m.clear();
         m.chunk = Some(chunk);
         let y = m.prefill(&PROMPT);
         assert!(worst(&cpu[15..], &[y]) < 1e-4, "chunk {chunk}");
@@ -529,7 +530,7 @@ fn sparse_attention(path: &std::path::Path) {
         eprintln!("sparse two-device step: max |gpu - cpu| = {err:.2e}");
         assert!(err < 1e-2);
         let mut slot = m.new_slot();
-        m.reset();
+        m.clear();
         m.chunk = Some(5);
         slot.chunk = Some(7);
         let (a, b) = std::thread::scope(|s| {
@@ -550,10 +551,10 @@ fn sparse_attention(path: &std::path::Path) {
 /// resume from it: an identical prompt gets the marked logits, a diverging one matches a fresh prefill.
 fn resume_matches_fresh(m: &mut DsModel, tol: f32) {
     let (prompt, other) = (&PROMPT[..9], [PROMPT[..9].to_vec(), vec![50, 4, 11, 30, 8]].concat());
-    let fresh = |m: &mut DsModel, ids: &[u32]| { m.reset(); m.prefill(ids) };
+    let fresh = |m: &mut DsModel, ids: &[u32]| { m.clear(); m.prefill(ids) };
     let (want_p, want_o) = (fresh(m, prompt), fresh(m, &other));
     for went_on in [1, 7] {
-        m.reset();
+        m.clear();
         let l = m.prefill(prompt);
         m.mark(Some(&l));
         for &t in &PROMPT[9..9 + went_on] { m.step(t); }
@@ -573,7 +574,7 @@ fn resume_matches_fresh(m: &mut DsModel, tol: f32) {
     // Two marks: where a turn starts (no logits) and where its prompt ends.
     let turn = &PROMPT[..12];
     let want_t = fresh(m, turn);
-    m.reset();
+    m.clear();
     m.prefill(prompt);
     m.mark(None);
     let l = m.prefill(&turn[9..]);
@@ -592,7 +593,7 @@ fn resume_matches_fresh(m: &mut DsModel, tol: f32) {
     assert_eq!(m.resume(prompt), (0, None));
     // Another prompt: nothing to resume from.
     assert_eq!(m.resume(&[1, 2]), (0, None));
-    assert!(m.toks.is_empty());
+    assert!(m.kv.toks.is_empty());
 }
 
 /// A short window plus sparse selection exercises ring wrap, compressed
@@ -640,7 +641,7 @@ fn turbo_cache(path: &std::path::Path) {
         let err = rel_l2(&gpu, &packed);
         eprintln!("Turbo4 GPU vs CPU relative L2 {err:.3e}");
         assert!(err < 0.05);
-        m.reset();
+        m.clear();
         let other = m.prefill(&PROMPT);
         assert!(rel_l2(&[other], &packed[15..]) < 0.05);
         resume_matches_fresh(&mut m, 0.05);
@@ -894,7 +895,7 @@ fn many_experts(path: &std::path::Path) {
         let ceiling = mat::gpu_bytes() + mat::budget_left();
         m.chunk = Some(128);
         for pass in 0..2 {
-            m.reset();
+            m.clear();
             let logits = m.prefill(&input);
             assert!(logits.iter().all(|v| v.is_finite()));
             if expected.is_empty() { expected.push(logits.clone()); }
