@@ -32,6 +32,8 @@ pub struct Settings {
     pub verbose: bool,
     /// Print where the time goes.
     pub profile: bool,
+    /// Time every GPU operation on its own, which slows the rest down.
+    pub profile_kernels: bool,
     /// Write every layer's output here, for comparisons with a reference.
     pub dump: Option<PathBuf>,
     /// Print a digest of every layer's output.

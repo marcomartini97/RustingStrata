@@ -155,6 +155,9 @@ pub struct Engine {
     /// Print how long each part of prefill and decode takes.
     #[arg(long)]
     pub profile: bool,
+    /// Also time every GPU operation on its own. The GPU then waits after each, so everything else looks slower.
+    #[arg(long)]
+    pub profile_kernels: bool,
     /// Lock the experts the GPU streams into RAM, so memory pressure cannot push them back to disk (Linux).
     #[arg(long)]
     pub mlock: bool,
@@ -474,6 +477,7 @@ impl Engine {
             s.mlock = self.mlock;
             s.verbose |= self.verbose;
             s.profile = self.profile;
+            s.profile_kernels = self.profile_kernels;
             s.dump = self.dump.clone();
             s.trace = self.trace;
             s.image_min_tokens = self.image_min_tokens;

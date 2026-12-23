@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// `--profile`: wall time of every kernel launch (the stream is drained before and after it), summed by kernel
 /// name and launch shape and printed once, when the first `Gpu` drops (the table is all devices'). Debugging only: no
 /// graphs, and every launch waits.
-static KPROF: LazyLock<bool> = LazyLock::new(|| crate::settings::profile());
+static KPROF: LazyLock<bool> = LazyLock::new(|| crate::settings::get().profile_kernels);
 static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn kprof_dump() {
@@ -1887,7 +1887,7 @@ impl Backend for Gpu {
         let shared = ((per + 2 * tile) * hd + per * 32 + tile) * 4;
         anyhow::ensure!(shared <= self.max_smem, "attn_sel: {shared} bytes of shared memory required");
         launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, shared as u32),
-            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale, 0i32);
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale, 0i32, 0i32);
         Ok(())
     }
 

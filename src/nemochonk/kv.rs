@@ -4,10 +4,15 @@ use crate::kv_turbo::{dequantize4, quantize4, rotate_forward, rotate_inverse};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
+/// Shared with CUDA.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct Q8([i8; 32], f32);
+
 #[derive(Clone)]
 pub(super) enum Cache {
     Half(Vec<f16>),
-    Q8(Vec<([i8; 32], f32)>),
+    Q8(Vec<Q8>),
     // Shared with CUDA: 128 rotated coordinates per block, followed by the f32 norm.
     Turbo(Vec<[u8; 68]>),
 }
@@ -19,6 +24,15 @@ impl Cache {
             "turbo4" => Self::Turbo(vec![]),
             _ => anyhow::bail!("unsupported NemoChonk KV type {mode}, choose f16, q8 or turbo4"),
         })
+    }
+    /// All rows as `nemo_attn_sel` reads them, and its `mode`.
+    pub(super) fn rows(&self) -> (&[u8], i32) {
+        fn bytes<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
+        match self {
+            Self::Half(a) => (bytes(a), 0),
+            Self::Turbo(a) => (bytes(a), 1),
+            Self::Q8(a) => (bytes(a), 2),
+        }
     }
     pub fn truncate(&mut self, tokens: usize) {
         match self {
@@ -46,7 +60,7 @@ impl Cache {
                 for group in x.chunks_exact(32) {
                     let scale = group.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.;
                     let inv = if scale == 0. { 0. } else { scale.recip() };
-                    a.push((
+                    a.push(Q8(
                         std::array::from_fn(|i| (group[i] * inv).round_ties_even() as i8),
                         scale,
                     ));
@@ -134,7 +148,7 @@ impl Cache {
         match self {
             Self::Half(a) => a[i * 256..][..256].convert_to_f32_slice(o),
             Self::Q8(a) => {
-                for (dst, (q, scale)) in o.chunks_exact_mut(32).zip(&a[i * 8..]) {
+                for (dst, Q8(q, scale)) in o.chunks_exact_mut(32).zip(&a[i * 8..]) {
                     for (v, &code) in dst.iter_mut().zip(q) {
                         *v = code as f32 * scale;
                     }

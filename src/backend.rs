@@ -264,6 +264,9 @@ pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> 
 /// See `Backend::read_later`. It may run on another thread.
 pub type LateRead = Box<dyn FnOnce(usize, &mut [u8]) -> bool + Send>;
 
+/// Blocks that share the keys of one query in `nemo_attn_sel`.
+pub const NEMO_ATTN_SPLITS: usize = 16;
+
 cards::backend! {
 pub trait Backend: Send {
     /// Optional access for separately compiled CUDA model extensions.
@@ -784,9 +787,11 @@ pub trait Backend: Send {
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
     /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
-    /// NemoChonk MQA with rotated queries and packed Turbo4 rows (two 68-byte blocks).
-    fn nemo_attn_turbo4(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _counts: u64, _out: u64, _nt: usize, _ns: usize) -> anyhow::Result<()> {
-        anyhow::bail!("{}: NemoChonk Turbo4 attention unavailable", self.name())
+    /// NemoChonk MQA over the listed rows of its host cache formats: `mode` 0 f16, 1 Turbo4 (queries rotated, so is
+    /// `out`), 2 q8. `part` (0: none): `16 * NEMO_ATTN_SPLITS * 258` floats that let one query use many blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_sel(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _counts: u64, _out: u64, _part: u64, _nt: usize, _ns: usize, _mode: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk sparse attention unavailable", self.name())
     }
     /// In-place 128-element signed Walsh-Hadamard rotation (`inv == false`: forward, `true`: inverse).
     fn tq_wht_128(&self, _x: u64, _n_vecs: usize, _inv: bool) -> anyhow::Result<()> {

@@ -167,9 +167,130 @@ impl Shares {
     pub(crate) fn prompt(&self, first: bool) -> &Share { &self.prompt[!first as usize] }
 }
 
+/// The experts of one layer in a prompt chunk, as they ran. Work is uses times the MiB of an expert.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ran {
+    pub cpu_secs: f32,
+    pub cpu_work: f32,
+    pub gpu_secs: f32,
+    pub gpu_work: f32,
+    /// MiB copied to the GPU for this chunk.
+    pub copied: f32,
+    /// The GPU ran the attention of the layer in the same time.
+    pub attention: bool,
+}
+
+/// What experts cost on each side in a prompt chunk. One chunk has enough layers to tell, where a `Share` needs many
+/// chunks: a prompt is over before that.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rates(Arc<Mutex<Sums>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    /// CPU seconds and work.
+    cpu: [f64; 2],
+    /// Least squares of the GPU seconds over work, MiB copied and attention.
+    a: [[f64; 3]; 3],
+    b: [f64; 3],
+    fit: Option<Fit>,
+}
+
+/// Seconds: per unit of work on the CPU; per unit of work, MiB copied and attention on the GPU.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fit { cpu: f32, gpu: [f32; 3] }
+
+/// Copies count as this much slower than they are: they also take the memory bandwidth that the CPU's experts need.
+const COPYING: f32 = 1.4;
+
+impl Rates {
+    pub(crate) fn get(&self) -> Option<Fit> { self.0.lock().unwrap_or_else(|e| e.into_inner()).fit }
+
+    /// The layers of one chunk. Earlier chunks count half as much each time.
+    pub(crate) fn learn(&self, layers: &[Ran]) {
+        let s = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for v in s.cpu.iter_mut().chain(&mut s.b).chain(s.a.as_flattened_mut()) { *v *= 0.5; }
+        for l in layers {
+            if l.cpu_work > 0.0 { s.cpu[0] += l.cpu_secs as f64; s.cpu[1] += l.cpu_work as f64; }
+            let x = [l.gpu_work as f64, l.copied as f64, l.attention as u8 as f64];
+            for i in 0..3 {
+                s.b[i] += x[i] * l.gpu_secs as f64;
+                for j in 0..3 { s.a[i][j] += x[i] * x[j]; }
+            }
+        }
+        // Both sides have to have run once.
+        if s.cpu[1] <= 0.0 || s.a[1][1] <= 0.0 { return; }
+        // No cost is negative: the best of the solutions that leave some of them out.
+        let mut best = (0.0, [0.0; 3]);
+        for used in 1..8usize {
+            let Some(g) = solve(&s.a, &s.b, used) else { continue };
+            let error: f64 = (0..3).map(|i| g[i] * ((0..3).map(|j| s.a[i][j] * g[j]).sum::<f64>() - 2.0 * s.b[i])).sum();
+            if g.iter().all(|&v| v >= 0.0) && error < best.0 { best = (error, g); }
+        }
+        let g = best.1;
+        s.fit = Some(Fit { cpu: (s.cpu[0] / s.cpu[1]) as f32, gpu: g.map(|v| v as f32) });
+    }
+}
+
+/// `a` x = `b` for the unknowns whose bits are in `used`, the others 0.
+fn solve(a: &[[f64; 3]; 3], b: &[f64; 3], used: usize) -> Option<[f64; 3]> {
+    let (mut a, mut b) = (*a, *b);
+    let on = |i: usize| used >> i & 1 == 1;
+    for i in (0..3).filter(|&i| on(i)) {
+        let scale = a[i][i];
+        if scale <= 1e-12 { return None; }
+        for j in 0..3 { a[i][j] /= scale; }
+        b[i] /= scale;
+        for r in (0..3).filter(|&r| on(r) && r != i) {
+            let f = a[r][i];
+            for j in 0..3 { a[r][j] -= f * a[i][j]; }
+            b[r] -= f * b[i];
+        }
+    }
+    Some(std::array::from_fn(|i| if on(i) { b[i] } else { 0.0 }))
+}
+
+impl Fit {
+    /// How many of the missing experts to copy to the GPU for the layer to be done first. `uses`: of each, most used
+    /// first; `there`: uses of those already in VRAM; `mib`: of one expert.
+    pub(crate) fn copies(&self, uses: impl Iterator<Item = usize> + Clone, there: usize, mib: f32, attention: bool) -> usize {
+        let [work, copy, attn] = self.gpu;
+        let mut gpu = there as f32 * mib * work + if attention { attn } else { 0.0 };
+        let mut left: usize = uses.clone().sum();
+        let time = |gpu: f32, left: usize| (COPYING * gpu).max(left as f32 * mib * self.cpu);
+        let mut best = (time(gpu, left), 0);
+        for (i, n) in uses.enumerate() {
+            gpu += mib * (n as f32 * work + copy);
+            left -= n;
+            let t = time(gpu, left);
+            if t < best.0 { best = (t, i + 1); }
+        }
+        best.1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One chunk of a machine whose costs are known: the next chunk is split as those costs say.
+    #[test]
+    fn one_chunk_tells_what_experts_cost() {
+        let split = |cpu: f32, work: f32, copy: f32| {
+            let r = Rates::default();
+            assert!(r.get().is_none());
+            let layers: Vec<_> = (0..40).map(|i| {
+                let (c, g, m, attention) = (200.0 + 7.0 * (i % 5) as f32, 900.0 - 11.0 * (i % 7) as f32, 20.0 + (i % 3) as f32, i % 4 == 0);
+                Ran { cpu_secs: c * cpu, cpu_work: c, gpu_secs: g * work + m * copy + if attention { 0.01 } else { 0.0 }, gpu_work: g, copied: m, attention }
+            }).collect();
+            r.learn(&layers);
+            let f = r.get().unwrap();
+            for (got, want) in f.gpu.iter().zip([work, copy, 0.01]) { assert!((got - want).abs() <= 0.05 * want + 1e-6, "{f:?}"); }
+            f.copies([50, 40, 30, 20, 10, 5, 2, 1].into_iter(), 100, 1.0, false)
+        };
+        assert_eq!(split(1e-3, 1e-6, 1e-5), 8, "a slow CPU gets nothing");
+        assert_eq!(split(1e-6, 1e-6, 1e-2), 0, "copies that cost more than all the work are not made");
+        assert_eq!(split(1e-4, 1e-5, 2e-3), 2, "both sides are done together");
+    }
 
     /// Runs `n` trials of a machine with these seconds a token at a share.
     fn run(s: &Share, n: usize, cost: impl Fn(f32, usize) -> [f32; 3]) -> f32 {

@@ -132,7 +132,7 @@ know. The ones that matter most:
 | `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |
 | `--lora FILE:SCALE` | LoRA adapter, Qwen family only. |
 | `--preset FILE` | Read options from a file of `name = value` lines. Options given on the command line win. |
-| `--profile`, `--verbose` | Where the time goes; details for a bug report. |
+| `--profile`, `--profile-kernels`, `--verbose` | Where the time goes; the same for every GPU operation, which slows the rest down; details for a bug report. |
 
 `rustingstrata calibrate --model FILE` measures the fastest settings once per model and machine, and later runs use
 them.

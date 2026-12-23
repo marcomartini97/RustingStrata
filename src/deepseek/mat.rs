@@ -1731,7 +1731,7 @@ pub(crate) mod dev {
         }
         /// The address of rows (`rb` bytes each) that stay on GPU `d` under `key` (always the same GPU): the rows from `new` on (and
         /// any not yet uploaded) go up, the ones before are taken as unchanged since the last call.
-        fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+        pub(crate) fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
             self.sync_rows(d, key, new, data, rb, &[])
         }
         fn sync_rows(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize, dirty: &[std::ops::Range<usize>]) -> Option<u64> {
@@ -1933,6 +1933,24 @@ pub(crate) mod dev {
             be.idx_pick(scores, blocks, maxima, x, nt, stride, p0, ratio, top, width, keep).ok()?;
             trip();
             be.get(&p.x, 0, ny).ok()
+        }
+
+        /// `idx_topk_on` for queries `q` and weights `w` already on GPU `d`, left there: `ids` gets `top` positions a
+        /// query. The rows of `ik` from `new` on may have changed. None: no room, nothing was picked.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn idx_topk_dev(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: u64, w: u64, nh: usize, hd: usize, p0: usize, nt: usize, top: usize, ids: u64) -> Option<()> {
+            let nk = ik.len() / hd;
+            let k = self.rows_on(d, key, new, bytes_of(ik), 4 * hd)?;
+            let p = &self.parts[d];
+            let tile = (SCRATCH / nk).max(1);
+            for lo in (0..nt).step_by(tile) {
+                let n = tile.min(nt - lo);
+                let at = |a: u64, row: usize| a + (4 * lo * row) as u64;
+                // Those that see at most `top` keys take them all.
+                if p0 + lo + n > top { p.be.idx_score_range(at(q, nh * hd), at(w, nh), k, p.y.addr(), n, nk, nh, hd, p0 + lo, 1).ok()?; }
+                p.be.idx_pick(p.y.addr(), 0, 0, at(ids, top), n, nk, p0 + lo, 1, top, 1, 0).ok()?;
+            }
+            Some(())
         }
 
         /// One upload and readback for several matrices on consecutive inputs.

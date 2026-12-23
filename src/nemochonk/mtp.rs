@@ -69,6 +69,7 @@ impl<'a> Drafter<'a> {
             attn_norm: v("attn_norm", D)?,
             attn: Attention {
                 prefix: OnCard::default(),
+                mirror: OnCard::default(),
                 ik: m("ik", D, K)?,
                 iq: m("idx_q", D, 4 * K)?,
                 proj: m("proj", D, 4)?,

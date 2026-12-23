@@ -72,6 +72,7 @@ struct Delta<'a> {
 #[derive(Clone)]
 struct Attention<'a> {
     prefix: OnCard<device::Prefix>,
+    mirror: OnCard<device::Mirror>,
     ik: Mat<'a>,
     iq: Mat<'a>,
     proj: Mat<'a>,
@@ -136,6 +137,8 @@ pub struct Model<'a> {
     gpu_guard: std::sync::Arc<std::sync::Mutex<()>>,
     expert_out: Vec<f32>,
     shares: tune::Shares,
+    /// What experts cost in a prompt chunk on each side; `shares` decides until it is known.
+    rates: tune::Rates,
     /// Seconds the GPU and the CPU spent on the experts of the last prompt chunk.
     sides: (f32, f32),
     cpu_frac: Option<f64>,
@@ -369,6 +372,7 @@ impl<'a> Model<'a> {
                 1 => (
                     Mixer::Attention(Attention {
                         prefix: OnCard::default(),
+                        mirror: OnCard::default(),
                         ik: m("indexer.attn_k", D, K)?,
                         iq: m("indexer.attn_q_b", D, 4 * K)?,
                         proj: m("indexer.proj", D, 4)?,
@@ -488,6 +492,7 @@ impl<'a> Model<'a> {
             expert_out: Vec::new(),
             cpu_frac,
             shares: tune::Shares::new(0.62),
+            rates: Default::default(),
             sides: (0., 0.),
             host,
             experts: None,
@@ -901,43 +906,13 @@ impl Attention<'_> {
         selections
     }
 
-    /// Update Turbo4 KV + indexer caches from split K/V slices (leaving Q and attention output on
-    /// GPU) and return `(ids, counts, ns)` for `nemo_attn_turbo4`.
-    pub(super) fn prepare_turbo_ids(
-        &mut self,
-        k_raw: &[f32],
-        v_raw: &[f32],
-        x: &[f32],
-        top: usize,
-        mut idx: Vec<f32>,
-        proj_w: Option<Vec<f32>>,
-    ) -> (Vec<u32>, Vec<i32>, usize) {
+    /// Append the rows of some tokens, K and V apart.
+    pub(super) fn append(&mut self, k: &[f32], v: &[f32], mut idx: Vec<f32>) {
         for k in idx.chunks_exact_mut(K) {
             layer_norm(k, &self.kn, &self.kb);
         }
-        let base = self.index.len() / K;
-        let nt = k_raw.len() / 256;
-        debug_assert_eq!(idx.len(), nt * K);
         self.index.extend(idx);
-        kv::Cache::append_kv_split(&mut self.keys, &mut self.values, k_raw, v_raw);
-        let dense = top.saturating_sub(base).min(nt);
-        let selections = self.select_sparse(x, base, nt, dense, top, proj_w);
-        let ns = top.min(base + nt);
-        let mut ids = vec![0u32; nt * ns];
-        let counts: Vec<i32> = (0..nt).map(|t| (base + t + 1).min(ns) as i32).collect();
-        for (t, row) in ids.chunks_exact_mut(ns).enumerate() {
-            let count = (base + t + 1).min(ns);
-            if t < dense {
-                for (i, dst) in row[..count].iter_mut().enumerate() {
-                    *dst = i as u32;
-                }
-            } else {
-                for (dst, &id) in row.iter_mut().zip(&selections[t - dense]) {
-                    *dst = id as u32;
-                }
-            }
-        }
-        (ids, counts, ns)
+        kv::Cache::append_kv_split(&mut self.keys, &mut self.values, k, v);
     }
 
     fn run(&mut self, qkv: Vec<f32>, x: &[f32], top: usize) -> Vec<f32> {
@@ -960,6 +935,12 @@ impl Attention<'_> {
         debug_assert_eq!(idx.len(), nt * K);
         self.index.extend(idx);
         kv::Cache::append_kv(&mut self.keys, &mut self.values, &qkv);
+        self.attend(qkv, x, top, base, proj_w)
+    }
+
+    /// The attention of the tokens from `base` on, whose rows are in the caches already.
+    pub(super) fn attend(&self, qkv: Vec<f32>, x: &[f32], top: usize, base: usize, proj_w: Option<Vec<f32>>) -> Vec<f32> {
+        let nt = qkv.len() / 4608;
         // Before the indexer can exclude a position the whole chunk is ordinary causal MQA.
         if nt > 1
             && base + nt <= top
@@ -1823,6 +1804,7 @@ impl<'a> Model<'a> {
             ngrams: None,
             cpu_frac: self.cpu_frac,
             shares: self.shares.clone(),
+            rates: self.rates.clone(),
             sides: (0., 0.),
         };
         s.clear();
@@ -2402,7 +2384,7 @@ impl<'a> Model<'a> {
         // Nothing to choose with a host cache or an override.
         if self.host.is_some() || self.mtp.is_some() || self.cpu_frac.is_some() { return; }
         let cost = tune::Cost { secs: t.elapsed().as_secs_f32(), units: n as f32, gpu: sides.0, cpu: sides.1 };
-        if n == 1 { self.shares.decode.took(cost); } else if 2 * n >= self.chunk_size() { self.shares.prompt(first).took(cost); }
+        if n == 1 { self.shares.decode.took(cost); } else if self.rates.get().is_none() && 2 * n >= self.chunk_size() { self.shares.prompt(first).took(cost); }
     }
 
     fn forward(&mut self, ids: &[u32], images: &[Vec<f32>], report_prefill: bool) -> Result<Vec<f32>> {
@@ -2592,7 +2574,9 @@ impl<'a> Model<'a> {
                 return Ok(None);
             }
         }
-        let share = if n == 1 { &self.shares.decode } else { self.shares.prompt(first) }.or(self.cpu_frac.map(|f| f as f32)).0 as f64;
+        let (share, fixed) = if n == 1 { &self.shares.decode } else { self.shares.prompt(first) }.or(self.cpu_frac.map(|f| f as f32));
+        let share = share as f64;
+        let rates = if fixed { None } else { self.rates.get() };
         let mut timers = Vec::new();
         let out_of_order_prefill = self.overlap;
         let mut logits = Vec::new();
@@ -2714,9 +2698,8 @@ impl<'a> Model<'a> {
                     let (host, lookup) = (self.host.as_deref(), self.experts.as_deref());
                     if let Some(t) = lookup { t.routed(il, n, routes.iter().map(|r| r.0)); }
                     // Partition active experts: resident VRAM experts + selected streamed experts -> GPU.
-                    // On deferred attention layers, GPU is already running staged attention + zero-copy
-                    // resident experts, so skip PCIe-streamed experts to keep CPU and GPU balanced, unless the CPU is
-                    // to get none.
+                    // On deferred attention layers the GPU also runs the staged attention. Before it is known what
+                    // that takes they get no copies, unless the CPU is to get no experts.
                     let mut resident = [false; 512];
                     let mut on_gpu = [false; 512];
                     let mut res_ids = [None; 512];
@@ -2732,12 +2715,19 @@ impl<'a> Model<'a> {
                             }
                         }
                     }
-                    if stream_enabled && (!defer_main || share <= 0.0) {
-                        let picked = select_gpu_stream_experts(
-                            count_slice,
-                            &resident[..self.cfg.n_expert],
-                            share,
-                        );
+                    let mib = (m.up.expert_host(0, self.cfg.n_expert).data.len() + m.down.expert_host(0, self.cfg.n_expert).data.len()) as f32 / (1 << 20) as f32;
+                    let mut copied = 0;
+                    if stream_enabled && (rates.is_some() || !defer_main || share <= 0.0) {
+                        let picked = if let Some(f) = &rates {
+                            let mut missing: Vec<usize> = (0..self.cfg.n_expert).filter(|&e| count_slice[e] > 0 && !resident[e]).collect();
+                            missing.sort_unstable_by_key(|&e| (std::cmp::Reverse(count_slice[e]), e));
+                            let there = (0..self.cfg.n_expert).filter(|&e| resident[e]).map(|e| count_slice[e]).sum();
+                            missing.truncate(f.copies(missing.iter().map(|&e| count_slice[e]), there, mib, defer_main));
+                            missing
+                        } else {
+                            select_gpu_stream_experts(count_slice, &resident[..self.cfg.n_expert], share)
+                        };
+                        copied = picked.len();
                         m.need_ram(picked.iter().copied(), &self.cfg);
                         for e in picked { on_gpu[e] = true; }
                     }
@@ -2818,9 +2808,11 @@ impl<'a> Model<'a> {
                     let gpu_pairs: usize = gpu_jobs.iter().map(|j| j.pairs.len()).sum();
                     p_gpu_hits += gpu_pairs;
                     p_cpu_misses += cpu_order.len();
-                    let timed = stream_enabled && self.cpu_frac.is_none() && !defer_main;
+                    let timed = stream_enabled && !fixed;
                     let mut run_gpu_part = || -> Result<(bool, f64, Option<Box<dyn crate::backend::DeviceTimer>>)> {
                         let t0 = prof.then(std::time::Instant::now);
+                        let timer = |dev: &mat::dev::Dev| if timed && (defer_main || !gpu_jobs.is_empty()) { dev.parts[card].be.device_timer() } else { Ok(None) };
+                        let mut attention = if defer_main { timer(&dev_mtx.lock().unwrap())? } else { None };
                         let is_attn = is_attn
                             || (defer_main
                                 && pipe
@@ -2841,7 +2833,7 @@ impl<'a> Model<'a> {
                             a.finish_kvi(&*dev.parts[card].be, pipe.kvi_buf(il), n)
                                 .context("NemoChonk GPU finish_attn_kvi")?;
                         }
-                        let mut timer = if timed && !gpu_jobs.is_empty() { dev.parts[card].be.device_timer()? } else { None };
+                        let mut timer = if defer_main { attention.take() } else { timer(&dev)? };
                         let has_gpu_y = pipe
                             .run_experts_chunk_async(
                                 &dev,
@@ -2874,7 +2866,12 @@ impl<'a> Model<'a> {
                             let cms = tc.elapsed().as_secs_f64() * 1e3;
                             (gy, cms)
                         };
-                    if let Some(t) = timer { timers.push((t, cms as f32 / 1e3)); }
+                    if let Some(t) = timer {
+                        timers.push((t, tune::Ran {
+                            cpu_secs: cms as f32 / 1e3, cpu_work: cpu_order.len() as f32 * mib,
+                            gpu_secs: 0., gpu_work: gpu_pairs as f32 * mib, copied: copied as f32 * mib, attention: defer_main,
+                        }));
+                    }
                     p_moe_cpu += cms;
                     p_moe_gpu += gms;
                     attn_done = true;
@@ -3026,9 +3023,11 @@ impl<'a> Model<'a> {
         } else {
             pipe.finish_last(&dev, n)
         }.context("NemoChonk GPU head")?;
-        for (t, cpu) in timers {
-            self.sides.0 += t.elapsed()?.as_secs_f32();
-            self.sides.1 += cpu;
+        if !timers.is_empty() {
+            let mut ran = Vec::with_capacity(timers.len());
+            for (t, r) in timers { ran.push(tune::Ran { gpu_secs: t.elapsed()?.as_secs_f32(), ..r }); }
+            self.sides = ran.iter().fold((0., 0.), |(g, c), r| (g + r.gpu_secs, c + r.cpu_secs));
+            self.rates.learn(&ran);
         }
         if let Some(t) = t_all {
             static DEC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3179,6 +3178,7 @@ mod tests {
         };
         let mut a = Attention {
             prefix: OnCard::default(),
+            mirror: OnCard::default(),
             ik: mat(K),
             iq: mat(4 * K),
             proj: mat(4),
@@ -3562,6 +3562,7 @@ mod tests {
                     output: dummy(4, 4),
                     mixer: Mixer::Attention(Attention {
                         prefix: OnCard::default(),
+                        mirror: OnCard::default(),
                         ik: dummy(4, 4),
                         iq: dummy(4, 4),
                         proj: dummy(4, 4),
@@ -3603,6 +3604,7 @@ mod tests {
             mtp: None,
             ngrams: None,
             shares: tune::Shares::new(0.62),
+            rates: Default::default(),
             sides: (0., 0.),
             cpu_frac: Some(0.6),
         };

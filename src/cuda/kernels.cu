@@ -4218,11 +4218,19 @@ __device__ __forceinline__ float nemo_turbo4_at(const u16* cache, size_t i) {
     return TQ_C4[code] * *(const float*)(block + 64);
 }
 
-// Tensor-core Turbo4 sparse MQA for NemoChonk (16 query heads, 1 KV head, hd=256, scale=1/16).
+// Value i of a cache in host rows: 0 f16, 1 Turbo4 (68-byte blocks of 128), 2 q8 (36-byte blocks of 32: codes, scale).
+__device__ __forceinline__ float nemo_row_at(int mode, const u16* cache, size_t i) {
+    if (mode == 0) return h2f(cache[i]);
+    if (mode == 1) return nemo_turbo4_at(cache, i);
+    const unsigned char* block = (const unsigned char*)cache + (i / 32) * 36;
+    return (float)(signed char)block[i & 31] * *(const float*)(block + 32);
+}
+
+// Tensor-core sparse MQA for NemoChonk (16 query heads, 1 KV head, hd=256, scale=1/16), `mode` as in nemo_row_at.
 // 4 warps (128 threads), 32-key tiles, K and V share a single 16.5 KiB fp16 buffer (28.1 KiB total -> 2 blocks/SM).
-extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
+extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_sel_tc(
     const float* __restrict__ q, const u16* __restrict__ kc, const u16* __restrict__ vc,
-    const unsigned* __restrict__ idx, const int* __restrict__ cnt, float* __restrict__ out, int ns) {
+    const unsigned* __restrict__ idx, const int* __restrict__ cnt, float* __restrict__ out, int ns, int mode) {
     extern __shared__ float sm[];
     const float ninf = __int_as_float(0xff800000);
     const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31, g = l >> 2, tq = l & 3;
@@ -4246,11 +4254,18 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
     for (int j = 0; j < 8; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
     float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    auto load_turbo4 = [&](const u16* cache, int j0) {
+    auto load = [&](const u16* cache, int j0) {
         for (int i = tid; i < 32 * 128; i += 128) {
             int r = i >> 7, p = i & 127, j = j0 + r;
             u32 packed = 0u;
-            if (j < n) {
+            if (j < n && mode == 0) {
+                packed = *(const u32*)(cache + (size_t)sel[j] * 256 + 2 * p);
+            } else if (j < n && mode == 2) {
+                const unsigned char* blk = (const unsigned char*)cache + ((size_t)sel[j] * 8 + (p >> 4)) * 36;
+                const signed char* b = (const signed char*)blk + 2 * (p & 15);
+                float scale = *(const float*)(blk + 32);
+                packed = h2pack(b[0] * scale, b[1] * scale);
+            } else if (j < n) {
                 const unsigned char* blk = (const unsigned char*)cache + ((size_t)sel[j] * 2 + (p >> 6)) * 68;
                 unsigned char b = blk[p & 63];
                 float norm = *(const float*)(blk + 64);
@@ -4262,7 +4277,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
 
     for (int j0 = 0; j0 < n; j0 += 32) {
         __syncthreads();
-        load_turbo4(kc, j0);
+        load(kc, j0);
         __syncthreads();
         {
             float c4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -4278,7 +4293,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
             ss[(g + 8) * 33 + cc] = c4[2]; ss[(g + 8) * 33 + cc + 1] = c4[3];
         }
         __syncthreads();
-        load_turbo4(vc, j0);
+        load(vc, j0);
         bool ok = j0 + l < n;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
@@ -4328,10 +4343,14 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_attn_turbo4_tc(
 }
 
 extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc, const unsigned* idx, const int* cnt,
-                                    float* out, int nh, int nkv, int hd, int ns, float scale, int turbo4) {
+                                    float* out, int nh, int nkv, int hd, int ns, float scale, int mode, int nsp) {
     extern __shared__ float sm[];
     int t = blockIdx.x, g = blockIdx.y, per = nh / nkv;
+    // One query cut into nsp blocks, whose partial results `mla_combine` joins.
+    int z = 0, first = 0;
+    if (nsp) { z = t; t = 0; }
     int tid = threadIdx.x, h = tid >> 5, c = tid & 31, nthr = per * 32, n = cnt[t], nd = hd / 32;
+    if (nsp) { int size = (n + nsp - 1) / nsp; first = z * size; n = min(size, n - first); }
     // Keep 16 heads of width 256 below Turing's 48 KiB shared memory limit.
     int tile = hd == 256 && per == 16 ? 8 : 32;
     float* qs = sm;
@@ -4340,7 +4359,7 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
     float* ps = vt + tile * hd;
     const float* qg = q + ((size_t)t * nh + (size_t)g * per) * hd;
     for (int i = tid; i < per * hd; i += nthr) qs[i] = qg[i];
-    const unsigned* sel = idx + (size_t)t * ns;
+    const unsigned* sel = idx + (size_t)t * ns + first;
     float acc[8];
     for (int i = 0; i < 8; i++) acc[i] = 0.0f;
     float m = __int_as_float(0xff800000), l = 0.0f;
@@ -4350,8 +4369,8 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
             int j = j0 + i / hd;
             if (j < n) {
                 size_t row = ((size_t)sel[j] * nkv + g) * hd + i % hd;
-                kt[i + i / hd] = turbo4 ? nemo_turbo4_at(kc, row) : h2f(kc[row]);
-                vt[i] = turbo4 ? nemo_turbo4_at(vc, row) : h2f(vc[row]);
+                kt[i + i / hd] = nemo_row_at(mode, kc, row);
+                vt[i] = nemo_row_at(mode, vc, row);
             } else {
                 kt[i + i / hd] = 0.0f;
                 vt[i] = 0.0f;
@@ -4400,6 +4419,12 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
             for (int k = 0; k < tile; k++) v = fmaf(ph[k], vt[k * hd + c + 32 * r], v);
             acc[r] = acc[r] * a + v;
         }
+    }
+    if (nsp) {
+        float* o = out + (((size_t)g * per + h) * nsp + z) * (hd + 2);
+        if (c == 0) { o[0] = m; o[1] = l; }
+        for (int r = 0; r < nd; r++) o[2 + c + 32 * r] = acc[r];
+        return;
     }
     float* o = out + ((size_t)t * nh + (size_t)g * per + h) * hd;
     for (int r = 0; r < nd; r++) o[c + 32 * r] = acc[r] / l;

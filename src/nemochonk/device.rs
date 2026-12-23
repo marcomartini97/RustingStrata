@@ -524,6 +524,14 @@ pub(super) struct Prefix {
     capacity: usize,
 }
 
+/// The host rows of an attention layer that are in VRAM too (`Dev::rows_on`).
+#[derive(Default)]
+pub(super) struct Mirror {
+    rows: usize,
+    /// There was no room: this text goes on without.
+    full: bool,
+}
+
 impl Delta<'_> {
     /// The state in VRAM, when that is the current one, to the host.
     pub(super) fn fetch(&mut self) -> Result<()> {
@@ -543,7 +551,8 @@ impl Attention<'_> {
     pub(super) fn holds(&mut self, p: &mut Parts) { p.grows(&mut self.index); self.keys.holds(p); self.values.holds(p); }
     /// The rows of the first `tokens` in VRAM are still right.
     pub(super) fn cut_prefix(&mut self, tokens: usize) {
-        if tokens == 0 { *self.prefix = None; }
+        if tokens == 0 { (*self.prefix, *self.mirror) = (None, None); }
+        if let Some(m) = &mut *self.mirror { m.rows = m.rows.min(tokens); }
         if let Some(p) = &mut *self.prefix { p.len = p.len.min(tokens); }
     }
 
@@ -820,6 +829,7 @@ impl Attention<'_> {
 #[test]
 #[ignore = "set STRATA_NEMO_MODEL with CUDA or Vulkan"]
 fn checkpoint_attention_prefix_matches_host() -> Result<()> {
+    crate::engine::use_gpu();
     let path = std::env::var("STRATA_NEMO_MODEL")?;
     let g = Gguf::open(path.as_ref())?;
     let mut m = Model::new(&g)?;
@@ -1369,113 +1379,13 @@ impl GpuPipe {
             *a.prefix = None;
             let need_sparse = a.index.len() / K + n > top;
             let fuse_proj = need_sparse && guard.resident_on(&a.proj, card);
-            // GPU-resident Turbo4 path (n >= 32, CUDA): keep Q and attention output on GPU,
-            // rotating both in place with `tq_wht_128` — eliminates 64–128 MiB of Q/Y PCIe
-            // round-trips and CPU FWHT work per attention layer!
-            if n >= 32
-                && be.name() == "cuda"
+            if be.name() == "cuda"
                 && pp.attn_q.len() >= 4 * n * 4096
-                && matches!((&a.keys, &a.values), (kv::Cache::Turbo(_), kv::Cache::Turbo(_)))
+                && a.keys.rows().1 == a.values.rows().1
+                && !a.mirror.as_ref().is_some_and(|m| m.full)
+                && [a.iq, a.proj].iter().all(|m| guard.resident_on(m, card))
             {
-                dev::project(
-                    be,
-                    guard.tensor(qkv_weights[0].gpu.unwrap()),
-                    n,
-                    pp.x.addr(),
-                    D,
-                    pp.attn_q.addr(),
-                    4096,
-                )?;
-                be.tq_wht_128(pp.attn_q.addr(), n * 32, false)?;
-                let words = n * (512 + K + if fuse_proj { 4 } else { 0 });
-                let (scratch, _) =
-                    dev::sections(&guard.parts[card], &[4 * words]).context("staged Turbo4 KV")?;
-                let mut off = 0;
-                for m in [qkv_weights[1], qkv_weights[2], a.ik] {
-                    dev::project(
-                        be,
-                        guard.tensor(m.gpu.unwrap()),
-                        n,
-                        pp.x.addr(),
-                        D,
-                        scratch.addr() + (4 * off) as u64,
-                        m.rows,
-                    )?;
-                    off += n * m.rows;
-                }
-                if fuse_proj {
-                    dev::project(
-                        be,
-                        guard.tensor(a.proj.gpu.unwrap()),
-                        n,
-                        pp.x.addr(),
-                        D,
-                        scratch.addr() + (4 * off) as u64,
-                        a.proj.rows,
-                    )?;
-                    off += n * a.proj.rows;
-                }
-                debug_assert_eq!(off, words);
-                let mut parts = be.get::<f32>(&scratch, 0, words)?;
-                let proj_w = if fuse_proj {
-                    Some(parts.split_off(n * (512 + K)))
-                } else {
-                    None
-                };
-                let idx = parts.split_off(n * 512);
-                let x = if need_sparse {
-                    be.get::<f32>(&pp.x, 0, n * D)?
-                } else {
-                    Vec::new()
-                };
-                drop(scratch);
-                drop(guard);
-                let (ids, counts, ns) =
-                    a.prepare_turbo_ids(&parts[..n * 256], &parts[n * 256..], &x, top, idx, proj_w);
-                let (kv::Cache::Turbo(k_cache), kv::Cache::Turbo(v_cache)) = (&a.keys, &a.values)
-                else {
-                    unreachable!()
-                };
-                let guard = dev_mtx.lock().unwrap();
-                let part = &guard.parts[card];
-                let be = &*part.be;
-                let (b, offsets) = dev::sections(
-                    part,
-                    &[
-                        68 * k_cache.len(),
-                        68 * v_cache.len(),
-                        4 * ids.len(),
-                        4 * n,
-                        4 * n * 4096,
-                    ],
-                )
-                .context("GPU Turbo4 attention scratch")?;
-                be.put(k_cache.as_flattened(), &b, offsets[0])?;
-                be.put(v_cache.as_flattened(), &b, offsets[1])?;
-                be.put(&ids, &b, offsets[2] / 4)?;
-                be.put(&counts, &b, offsets[3] / 4)?;
-                let at = |i: usize| b.addr() + offsets[i] as u64;
-                be.nemo_attn_turbo4(
-                    pp.attn_q.addr(),
-                    at(0),
-                    at(1),
-                    at(2),
-                    at(3),
-                    at(4),
-                    n,
-                    ns,
-                )?;
-                be.tq_wht_128(at(4), n * 32, true)?;
-                dev::project(
-                    be,
-                    guard.tensor(output.gpu.unwrap()),
-                    n,
-                    at(4),
-                    4096,
-                    pp.y.addr(),
-                    D,
-                )?;
-                guard
+                self.attend_on(dev_mtx, guard, card, a, qkv_weights, output, n, top)?
             } else {
             // Keep the mixer input on device for all projections (including indexer.proj when sparse).
             // Read the concatenated result once, before releasing the shared scratch.
@@ -1627,6 +1537,95 @@ impl GpuPipe {
         };
         pp.add_mixer(dev, be, hc, ffn, apply_ffn_res, n)?;
         Ok(is_attn)
+    }
+
+    /// Attention over a selected history without leaving the GPU: `pp.x` to `pp.y`. The host packs the new rows, which
+    /// takes the only readback, and the rows it holds are mirrored in VRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_on<'d>(
+        &self,
+        dev_mtx: &'d std::sync::Mutex<dev::Dev>,
+        mut guard: std::sync::MutexGuard<'d, dev::Dev>,
+        card: usize,
+        a: &mut Attention<'_>,
+        [wq, wk, wv]: [Mat; 3],
+        output: Mat,
+        n: usize,
+        top: usize,
+    ) -> Result<std::sync::MutexGuard<'d, dev::Dev>> {
+        let pp = self.parts[card].as_ref().unwrap();
+        let base = a.index.len() / K;
+        let (x, q) = (pp.x.addr(), pp.attn_q.addr());
+        let one = n == 1 && [wq, wk, wv, a.ik, a.iq, a.proj].iter().all(|m| is_quant_gemv_ty(m.ty));
+        let f = |v: usize| 4 * v;
+        let part_size = if n == 1 { f(16 * crate::backend::NEMO_ATTN_SPLITS * 258) } else { 0 };
+        // New rows, normalized input, indexer queries and weights, norm weights, picks, counts, output, parts, codes.
+        let (b, o) = dev::sections(&guard.parts[card], &[f(n * (512 + K)), f(n * D), f(n * 4 * K), f(n * 4), f(2 * D),
+            f(n * top), f(n), f(n * 4096), part_size, D + D / 8, D + D / 8]).context("sparse attention scratch")?;
+        let at = |i: usize| b.addr() + o[i] as u64;
+        let (k, v, ik) = (at(0), at(0) + f(n * 256) as u64, at(0) + f(n * 512) as u64);
+        let mode = a.keys.rows().1;
+        let new = {
+            let dev = &*guard;
+            let be = &*dev.parts[card].be;
+            let t = |m: Mat| dev.tensor(m.gpu.unwrap());
+            be.put(&a.qn, &b, o[4] / 4)?;
+            be.put(&a.qb, &b, o[4] / 4 + D)?;
+            be.vit_norm(x, at(1), at(4), at(4) + f(D) as u64, n, D, 1e-6)?;
+            if one {
+                be.quant_xq(x, D, D, 1, at(9))?;
+                be.quant_xq(at(1), D, D, 1, at(10))?;
+                be.gemvq2(t(wq), t(wk), x, D, at(9), q, k, 1)?;
+                be.gemvq2(t(wv), t(a.ik), x, D, at(9), v, ik, 1)?;
+                be.gemvq(t(a.proj), x, D, at(9), at(3), 4, 1)?;
+                be.gemvq(t(a.iq), at(1), D, at(10), at(2), 4 * K, 1)?;
+            } else {
+                for (m, from, to) in [(wq, x, q), (wk, x, k), (wv, x, v), (a.ik, x, ik), (a.proj, x, at(3)), (a.iq, at(1), at(2))] {
+                    dev::project(be, t(m), n, from, D, to, m.rows)?;
+                }
+            }
+            if mode == 1 { be.tq_wht_128(q, n * 32, false)?; }
+            be.get::<f32>(&b, o[0] / 4, n * (512 + K))?
+        };
+        let (kv, idx) = new.split_at(n * 512);
+        a.append(&kv[..n * 256], &kv[n * 256..], idx.to_vec());
+        let mirror = a.mirror.take().unwrap_or_default();
+        let from = mirror.rows.min(base);
+        let key = &*a as *const _ as usize;
+        let placed = (|| {
+            let (kr, vr) = (a.keys.rows().0, a.values.rows().0);
+            let bytes = kr.len() / (base + n);
+            let k = guard.rows_on(card, key + 1, from, kr, bytes)?;
+            let v = guard.rows_on(card, key + 2, from, vr, bytes)?;
+            guard.idx_topk_dev(card, key, from, &a.index, at(2), at(3), 4, K, base, n, top, at(5))?;
+            Some((k, v))
+        })();
+        *a.mirror = Some(Mirror { rows: if placed.is_some() { base + n } else { 0 }, full: placed.is_none() });
+        let Some((k, v)) = placed else {
+            // The host has everything it needs to go on alone.
+            crate::detail!("NemoChonk: no VRAM for the K/V of a long text, its attention runs on the CPU");
+            let be = &*guard.parts[card].be;
+            if mode == 1 { be.tq_wht_128(q, n * 32, true)?; }
+            let q = be.get::<f32>(&pp.attn_q, 0, n * 4096)?;
+            let x = be.get::<f32>(&pp.x, 0, n * D)?;
+            drop(b);
+            drop(guard);
+            let mut qkv = vec![0.; n * 4608];
+            for (z, q) in qkv.chunks_exact_mut(4608).zip(q.chunks_exact(4096)) { z[..4096].copy_from_slice(q); }
+            let y = a.attend(qkv, &x, top, base, None);
+            let guard = dev_mtx.lock().unwrap();
+            let be = &*guard.parts[card].be;
+            be.put(&y, &pp.attn_q, 0)?;
+            dev::project(be, guard.tensor(output.gpu.unwrap()), n, pp.attn_q.addr(), 4096, pp.y.addr(), D)?;
+            return Ok(guard);
+        };
+        let be = &*guard.parts[card].be;
+        let counts: Vec<i32> = (0..n).map(|t| (base + t + 1).min(top) as i32).collect();
+        be.put(&counts, &b, o[6] / 4)?;
+        be.nemo_attn_sel(q, k, v, at(5), at(6), at(7), if n == 1 { at(8) } else { 0 }, n, top, mode)?;
+        if mode == 1 { be.tq_wht_128(at(7), n * 32, true)?; }
+        dev::project(be, guard.tensor(output.gpu.unwrap()), n, at(7), 4096, pp.y.addr(), D)?;
+        Ok(guard)
     }
 
     pub(super) fn finish_attn_kvi(&self, dev: &dev::Dev, il: usize, l: &mut Layer, n: usize) -> Result<()> {
@@ -2403,7 +2402,7 @@ fn turbo_cuda_on(
     be.put(ids, &b, offsets[3] / 4).ok()?;
     be.put(counts, &b, offsets[4] / 4).ok()?;
     let at = |i: usize| b.addr() + offsets[i] as u64;
-    be.nemo_attn_turbo4(at(0), at(1), at(2), at(3), at(4), at(5), nt, ids.len() / nt)
+    be.nemo_attn_sel(at(0), at(1), at(2), at(3), at(4), at(5), 0, nt, ids.len() / nt, 1)
         .ok()?;
     be.get(&b, offsets[5] / 4, q.len()).ok()
 }
@@ -2411,6 +2410,7 @@ fn turbo_cuda_on(
 #[test]
 #[ignore = "run alone with CUDA"]
 fn packed_turbo4_attention_matches_host() {
+    crate::engine::use_gpu();
     let mut keys = kv::Cache::Turbo(vec![]);
     let mut values = kv::Cache::Turbo(vec![]);
     for i in 0..23 {
@@ -2621,4 +2621,58 @@ fn fused_streams_and_conv_match_separate_kernels() -> Result<()> {
         same(&z, &want, n * C)?;
     }
     Ok(())
+}
+
+/// `nemo_attn_sel` in each cache format, for one query cut into blocks and for several, against the host.
+#[test]
+#[ignore = "run alone with CUDA"]
+fn selected_attention_matches_host() {
+    crate::engine::use_gpu();
+    let noise = |seed: usize, n: usize| -> Vec<f32> {
+        (0..n).map(|i| ((i * 7919 + seed * 104_729) % 2003) as f32 / 1001. - 1.).collect()
+    };
+    const ROWS: usize = 700;
+    for kv in ["f16", "q8", "turbo4"] {
+        let (mut keys, mut values) = (kv::Cache::new(kv).unwrap(), kv::Cache::new(kv).unwrap());
+        for i in 0..ROWS {
+            keys.push(&noise(i, 256));
+            values.push(&noise(i + ROWS, 256));
+        }
+        for nt in [1, 3, 40] {
+            // Fewer keys than blocks, a last block that is short, and all of them.
+            for some in [5, 613, ROWS] {
+                let q = noise(nt + some, nt * 4096);
+                let counts: Vec<i32> = (0..nt).map(|t| (some - t.min(4)) as i32).collect();
+                let ids: Vec<u32> = (0..nt).flat_map(|t| (0..some).map(move |i| ((i * 3 + t) % ROWS) as u32)).collect();
+                let got = {
+                    let dev = dev::get().unwrap().lock().unwrap();
+                    let be = &*dev.parts[0].be;
+                    let ((k, mode), (v, _)) = (keys.rows(), values.rows());
+                    let [qb, kb, vb, ib, cb, ob, pb] = [4 * q.len(), k.len(), v.len(), 4 * ids.len(), 4 * nt, 4 * q.len(),
+                        4 * 16 * crate::backend::NEMO_ATTN_SPLITS * 258].map(|n| be.alloc(n).unwrap());
+                    be.put(&q, &qb, 0).unwrap();
+                    be.put(k, &kb, 0).unwrap();
+                    be.put(v, &vb, 0).unwrap();
+                    be.put(&ids, &ib, 0).unwrap();
+                    be.put(&counts, &cb, 0).unwrap();
+                    if mode == 1 { be.tq_wht_128(qb.addr(), 32 * nt, false).unwrap(); }
+                    let part = if nt == 1 { pb.addr() } else { 0 };
+                    be.nemo_attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), part, nt, some, mode).unwrap();
+                    if mode == 1 { be.tq_wht_128(ob.addr(), 32 * nt, true).unwrap(); }
+                    be.get::<f32>(&ob, 0, q.len()).unwrap()
+                };
+                for t in 0..nt {
+                    let list: Vec<usize> = ids[t * some..][..counts[t] as usize].iter().map(|&i| i as usize).collect();
+                    let mut query = q[t * 4096..][..4096].to_vec();
+                    let mut want = vec![0.; 4096];
+                    keys.rotate(&mut query, false);
+                    kv::Cache::flash_decode(&keys, &values, &list, &query, &mut want);
+                    values.rotate(&mut want, true);
+                    let diff: f32 = got[t * 4096..][..4096].iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+                    let rel = (diff / super::dot(&want, &want)).sqrt();
+                    assert!(rel < 4e-3, "{kv}, {nt} queries over {some} keys, query {t}: relative RMS {rel}");
+                }
+            }
+        }
+    }
 }

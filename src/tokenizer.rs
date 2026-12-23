@@ -248,7 +248,8 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "flint" => &FLINT_RE,
         "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
-        "inkling2" | "gigachat4" | "llama4" => &[GPT4O_RE],
+        // `museglimmer`: Basalt packs; `gpt-4o`: llama.cpp's own name for this split, which its converter writes for Muse.
+        "inkling2" | "gigachat4" | "llama4" | "gpt-4o" | "museglimmer" => &[GPT4O_RE],
         "raon" => &[RAON_RE],
         "tekken-num3" | "mistral5" => &[TEKKEN_NUM3_RE],
         _ => return None,
@@ -654,10 +655,11 @@ mod tests {
         assert_eq!(ids(kept), ids(good));
     }
 
-    /// llama.cpp maps `tokenizer.ggml.pre = llama4` (Muse Glimmer 1.5) to the GPT-4o split, the same one as `inkling2`.
+    /// The names Muse Glimmer 1.5 files give the GPT-4o split: `llama4`, `inkling2` or `gpt-4o` in GGUFs, `museglimmer` in
+    /// Basalt packs.
     #[test]
-    fn llama4_uses_the_gpt4o_split() {
-        assert_eq!(super::pre_regexes("llama4"), Some(&[super::GPT4O_RE][..]));
+    fn muse_names_use_the_gpt4o_split() {
+        for pre in ["llama4", "gpt-4o", "museglimmer"] { assert_eq!(super::pre_regexes(pre), Some(&[super::GPT4O_RE][..]), "{pre}"); }
         assert_eq!(super::pre_regexes("llama4"), super::pre_regexes("inkling2"));
         assert!(super::pre_regexes("llama5").is_none());
     }
