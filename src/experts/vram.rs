@@ -194,7 +194,7 @@ impl Vram {
         }
         slot.owner = None;
         let mut t = stack.table.lock().unwrap();
-        if t.exps[id.1].take().is_some() { t.loaded -= 1; }
+        if t.exps[id.1].take().is_some() { t.loaded -= 1; t.version += 1; }
         Ok(())
     }
 
@@ -232,6 +232,7 @@ impl Vram {
         let mut t = stack.table.lock().unwrap();
         t.exps[new.1] = Some(slot.ids);
         t.loaded += 1;
+        t.version += 1;
         Ok(())
     }
 

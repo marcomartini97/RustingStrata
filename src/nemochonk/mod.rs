@@ -1,6 +1,7 @@
 //! NemoChonk Nano 95B. Dimensions fixed to the preview checkpoint, validated before inference.
 pub mod chat;
 pub use chat::NemoChonk;
+mod ahead;
 mod device;
 pub mod forward {
     pub use super::{IMAGE, Model as NemoModel, N_EMBD};
@@ -2507,8 +2508,28 @@ impl<'a> Model<'a> {
         let mut routes_buf: Vec<(usize, f32)> = Vec::new();
         let mut inverse_buf: Vec<usize> = Vec::new();
         let mut prev_card = pipe.first_card();
-        for (il, l) in self.layers.iter_mut().enumerate() {
+        // With a share of 0 the experts that VRAM lacks are copied to the GPU, which takes the CPU's picks.
+        let mut ahead = if n == 1 && self.overlap && share > 0.0 && crate::settings::get().gpu_picks {
+            pipe.ahead(&dev_mtx.lock().unwrap(), &self.layers, &self.cfg)?
+        } else { None };
+        macro_rules! serve { ($all:expr) => { if let Some(a) = &mut ahead {
+            a.serve(&self.layers, &self.cfg, self.host.as_deref(), self.experts.as_deref(), &mut self.expert_out, $all)?;
+        } } }
+        for il in 0..self.layers.len() {
             let card = pipe.card_of(il);
+            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| a.takes(il, &self.layers[il], card)) {
+                let t0 = prof.then(std::time::Instant::now);
+                let queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
+                if let Some(t) = t0 { p_prep += t.elapsed().as_secs_f64() * 1e3; }
+                // After an error the GPU may still wait for the layers before.
+                serve!(queued.is_err());
+                queued.context("NemoChonk queued layer")?;
+                continue;
+            }
+            let t0 = prof.then(std::time::Instant::now);
+            serve!(true);
+            if let Some(t) = t0 { p_moe_wall += t.elapsed().as_secs_f64() * 1e3; }
+            let l = &mut self.layers[il];
             if card != prev_card {
                 let dev = dev_mtx.lock().unwrap();
                 pipe.transfer_streams(&dev, prev_card, card, n)
@@ -2939,6 +2960,15 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        let t0 = prof.then(std::time::Instant::now);
+        serve!(true);
+        if let Some(t) = t0 { p_moe_wall += t.elapsed().as_secs_f64() * 1e3; }
+        if let Some(a) = ahead {
+            p_gpu_hits += a.hits;
+            p_cpu_misses += a.misses;
+            p_moe_cpu += a.cpu_ms;
+            pipe.keep_ahead(a);
+        }
         let dev = dev_mtx.lock().unwrap();
         let last = if all {
             pipe.finish_all(&dev, n)
@@ -3204,6 +3234,44 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0., f32::max);
         assert!(err < 0.05, "max logit difference {err}");
+        Ok(())
+    }
+
+    /// `--gpu-picks` only moves the choice of the experts: every token must come out as when the CPU picks them.
+    #[test]
+    #[ignore = "set STRATA_NEMO_GGUF and run alone with a GPU"]
+    fn checkpoint_gpu_picks_match_cpu_picks() -> Result<()> {
+        crate::engine::use_gpu();
+        crate::settings::update(|s| s.gpu_picks = true);
+        let g = Gguf::open(std::env::var("STRATA_NEMO_GGUF")?.as_ref())?;
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
+        let mut m = Model::for_inference(&g)?;
+        let ids = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships came home. \
+            fn main() { let mut map = HashMap::new(); map.insert(1, 2); } Il gatto dorme sul tetto mentre piove, e nessuno lo \
+            sveglia prima che la cena sia pronta in tavola, neppure quando arrivano gli ospiti dalla campagna.")?;
+        // Experts change places between queued tokens.
+        let vram = m.experts.clone().context("no expert cache")?;
+        let vram = vram.vram.as_ref().context("no VRAM for experts")?;
+        let before = vram.lock().unwrap().swaps;
+        for i in 0..160 { m.try_step((i * 31 + 7) * 97 % 60_000)?; }
+        assert!(vram.lock().unwrap().swaps > before, "no expert moved");
+        crate::settings::update(|s| s.fixed_experts = true);
+        let mut runs = vec![];
+        for on in [true, true, false] {
+            crate::settings::update(|s| s.gpu_picks = on);
+            m.clear();
+            m.prefill(&ids[..40]);
+            runs.push(ids[40..].iter().map(|&t| m.step(t)).collect::<Vec<_>>());
+            let (hits, misses) = m.pipe.as_ref().unwrap().lock().unwrap().queued().context("no layer was queued")?;
+            assert!(hits > 0 && misses > 0, "{hits} hits, {misses} misses");
+        }
+        // Activations are rounded to 8 bits in every layer: weights off by a millionth already move the logits by 1% to 4%.
+        let rel = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / dot(a, a)).sqrt();
+        let pairs = || runs[2].iter().zip(&runs[1]);
+        let mean = pairs().map(|(c, g)| rel(c, g)).sum::<f32>() / runs[2].len() as f32;
+        let same = pairs().filter(|(c, g)| ops::argmax(c) == ops::argmax(g)).count();
+        assert!(mean < 0.05 && same * 10 >= runs[2].len() * 9, "mean difference {mean}, {same} of {} tokens the same", runs[2].len());
+        assert!(runs[0] == runs[1], "queued layers repeat exactly");
         Ok(())
     }
 

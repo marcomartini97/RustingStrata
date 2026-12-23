@@ -968,6 +968,10 @@ struct PipePart {
     exl3: bool,
 }
 
+impl Resident {
+    pub(super) fn on(&self, card: usize) -> bool { self.part == card }
+}
+
 impl PipePart {
     /// Adds the mixer's output (`y`) to the streams, then runs the dense FFN on them, whose output is added too when
     /// `add_ffn` (it stays in `y` otherwise).
@@ -1004,6 +1008,8 @@ pub(super) struct GpuPipe {
     layers: Vec<LayerHc>,
     head: HcReadOff,
     parts: Vec<Option<PipePart>>,
+    /// None before the first token; then the queue-ahead state, if the model and the GPU take it.
+    ahead: Option<Option<super::ahead::Ahead>>,
 }
 
 /// Hidden rows of GPU experts computed at once in a prompt chunk (64 MiB).
@@ -1136,6 +1142,7 @@ impl GpuPipe {
             layers: lhc,
             head: head_off,
             parts,
+            ahead: None,
         })
     }
 
@@ -1262,17 +1269,43 @@ impl GpuPipe {
         dev.parts[to].be.put(&host, &dst.s, 0)
     }
 
-    pub(super) fn prep_moe_into(
-        &self,
-        dev: &dev::Dev,
-        il: usize,
-        m: &Moe,
-        n: usize,
-        n_expert: usize,
-        overlap_delta: Option<(&mut Delta, [Mat; 3], Mat, Option<&Ffn>)>,
-        logits_out: &mut Vec<f32>,
-        latent_out: &mut Vec<f32>,
-    ) -> Result<bool> {
+    /// The state for `queue_layer`, ready for a token.
+    pub(super) fn ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<super::ahead::Ahead>> {
+        let ahead = match self.ahead.take() {
+            Some(a) => a,
+            None => super::ahead::Ahead::new(dev, layers, &self.layer_card, cfg).unwrap_or_else(|e| {
+                crate::detail!("NemoChonk: the CPU picks the experts ({e:#})");
+                None
+            }),
+        };
+        let Some(mut a) = ahead else { self.ahead = Some(None); return Ok(None) };
+        a.begin(dev, layers, &self.layer_card, cfg.n_expert)?;
+        Ok(Some(a))
+    }
+    /// Hits and misses of the last token that was queued ahead.
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> Option<(usize, usize)> { self.ahead.as_ref()?.as_ref().map(|a| (a.hits, a.misses)) }
+    pub(super) fn keep_ahead(&mut self, a: super::ahead::Ahead) { self.ahead = Some(Some(a)); }
+
+    /// Queue all of a Delta layer with experts for one token, without waiting for anything (see `ahead`).
+    pub(super) fn queue_layer(&self, dev: &dev::Dev, a: &mut super::ahead::Ahead, il: usize, l: &mut Layer, cfg: &Config) -> Result<()> {
+        let card = self.layer_card[il];
+        let (pp, be, hc) = (self.parts[card].as_ref().unwrap(), &*dev.parts[card].be, self.layers[il]);
+        let ffn = l.ffn.as_ref();
+        let m = ffn.unwrap().moe.as_ref().unwrap();
+        let Mixer::Delta(d) = &mut l.mixer else { unreachable!() };
+        let (logits, latent) = (pp.io.addr(), pp.io.addr() + (4 * cfg.n_expert) as u64);
+        self.router_input(dev, il, m, 1, cfg.n_expert)?;
+        a.route(be, il, card, cfg, logits, latent)?;
+        d.gpu_dev(dev, l.qkv, l.output, pp.x.addr(), pp.y.addr(), 1)?;
+        pp.add_mixer(dev, be, hc, ffn, false, 1)?;
+        let sum = a.experts(be, il, card, latent)?;
+        be.rms_norm_q(sum, LAT, pp.hc_addr(hc.moe_norm.unwrap()), pp.io.addr(), LAT, LAT, 1, EPS, 0, 0)?;
+        self.add_moe(dev, il, m, 1)
+    }
+
+    /// The router's logits and the experts' input of layer `il`, into `io`; the mixer's input into `x`.
+    fn router_input(&self, dev: &dev::Dev, il: usize, m: &Moe, n: usize, n_expert: usize) -> Result<()> {
         let card = self.layer_card[il];
         let pp = self.parts[card].as_ref().unwrap();
         let be = &*dev.parts[card].be;
@@ -1307,7 +1340,25 @@ impl GpuPipe {
             D,
             latent_addr,
             LAT,
-        )?;
+        )
+    }
+
+    pub(super) fn prep_moe_into(
+        &self,
+        dev: &dev::Dev,
+        il: usize,
+        m: &Moe,
+        n: usize,
+        n_expert: usize,
+        overlap_delta: Option<(&mut Delta, [Mat; 3], Mat, Option<&Ffn>)>,
+        logits_out: &mut Vec<f32>,
+        latent_out: &mut Vec<f32>,
+    ) -> Result<bool> {
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
+        let hc = self.layers[il];
+        self.router_input(dev, il, m, n, n_expert)?;
         let total = n * (n_expert + LAT);
         let n_log = n * n_expert;
         let n_lat = n * LAT;
@@ -1637,6 +1688,31 @@ impl GpuPipe {
         Ok(())
     }
 
+    /// Expand the experts' normalized sum in `io`, and add it with the shared FFN's output in `y` to the streams.
+    fn add_moe(&self, dev: &dev::Dev, il: usize, m: &Moe, n: usize) -> Result<()> {
+        let card = self.layer_card[il];
+        let pp = self.parts[card].as_ref().unwrap();
+        let be = &*dev.parts[card].be;
+        let fhc = self.layers[il].ffn.unwrap();
+        dev::project(
+            be,
+            dev.tensor(m.expand.gpu.unwrap()),
+            n,
+            pp.io.addr(),
+            LAT,
+            pp.x.addr(),
+            D,
+        )?;
+        be.nemo_hc_add(
+            pp.s.addr(),
+            pp.y.addr(),
+            pp.x.addr(),
+            pp.hc_addr(fhc.mix),
+            pp.hc_addr(fhc.write),
+            n * D,
+        )
+    }
+
     pub(super) fn finish_moe(
         &self,
         dev: &dev::Dev,
@@ -1650,7 +1726,6 @@ impl GpuPipe {
         let pp = self.parts[card].as_ref().unwrap();
         let be = &*dev.parts[card].be;
         let hc = self.layers[il];
-        let fhc = hc.ffn.unwrap();
         if !routed_latent.is_empty() {
             be.put(routed_latent, &pp.io, 0)?;
         } else {
@@ -1672,23 +1747,7 @@ impl GpuPipe {
                 res,
             )?;
         }
-        dev::project(
-            be,
-            dev.tensor(m.expand.gpu.unwrap()),
-            n,
-            pp.io.addr(),
-            LAT,
-            pp.x.addr(),
-            D,
-        )?;
-        be.nemo_hc_add(
-            pp.s.addr(),
-            pp.y.addr(),
-            pp.x.addr(),
-            pp.hc_addr(fhc.mix),
-            pp.hc_addr(fhc.write),
-            n * D,
-        )
+        self.add_moe(dev, il, m, n)
     }
 
     pub(super) fn finish_last(&self, dev: &dev::Dev, n: usize) -> Result<Vec<f32>> {

@@ -19,9 +19,14 @@ pub(crate) type Ids = [u32; 3];
 pub(crate) const NONE: u32 = u32::MAX;
 
 /// Which experts of a layer are in VRAM.
-pub(crate) struct Table { pub exps: Vec<Option<Ids>>, pub loaded: usize }
+pub(crate) struct Table {
+    pub exps: Vec<Option<Ids>>,
+    pub loaded: usize,
+    /// Counts the changes of `exps`.
+    pub version: u64,
+}
 impl Table {
-    pub(crate) fn new(n_expert: usize) -> Arc<Mutex<Self>> { Arc::new(Mutex::new(Table { exps: vec![None; n_expert], loaded: 0 })) }
+    pub(crate) fn new(n_expert: usize) -> Arc<Mutex<Self>> { Arc::new(Mutex::new(Table { exps: vec![None; n_expert], loaded: 0, version: 0 })) }
 }
 
 /// The experts of one layer: up to three matrices that each stack all of them.
