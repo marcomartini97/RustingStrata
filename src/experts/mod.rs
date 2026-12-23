@@ -2,10 +2,13 @@
 //! chunk picked and when a chunk starts and ends; which expert lives where is decided here, the same way for all of them:
 //! `usage` ranks them, `vram` swaps the most used ones into the free VRAM, `host` keeps the next ones in RAM when the
 //! model is larger than that, `ahead` lets the GPU pick a token's experts without waiting for the CPU, and `tune` finds the side that runs the missing ones faster.
+//! `ungated` and `card` run experts of two matrices on the CPU and on a GPU.
 pub(crate) mod ahead;
+pub(crate) mod card;
 pub(crate) mod host;
 pub(crate) mod pages;
 pub(crate) mod tune;
+pub(crate) mod ungated;
 pub(crate) mod usage;
 pub(crate) mod vram;
 

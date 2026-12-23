@@ -4,6 +4,7 @@
 //! A model lists what it holds in [`Sequence::holds`], each part by how it changes. From that list a sequence can be
 //! emptied, marked, taken back to a mark (another version of a reply, an edited message, a template that drops the
 //! reasoning) and forked for `--parallel`. Only the attention itself, which reads the rows, is the model's own.
+use crate::backend::{Backend, Buf};
 use std::any::Any;
 
 /// The marks kept: the end of the system prompt, and the start and the end of the last prompt.
@@ -223,6 +224,47 @@ impl<const N: usize> CardRows<N> {
     /// Only the first `n` rows are still right.
     pub fn cut(&mut self, n: usize) { self.rows = self.rows.min(n); }
     pub fn full(&self) -> bool { self.full }
+}
+
+/// A recurrent state on a GPU. A pass reads `now` and writes `next`, and `turn` swaps them, so that the last pass can be
+/// undone whole. For drafts it can also leave the states between its tokens, to go back into it.
+pub(crate) struct CardState {
+    pub now: Buf,
+    pub next: Buf,
+    /// The states after each token but the last of a short pass, and how many tokens the pass had that left them.
+    steps: Vec<Buf>,
+    stepped: usize,
+}
+impl CardState {
+    /// `bytes` of state, with nothing in it yet.
+    pub fn new(be: &dyn Backend, bytes: usize) -> anyhow::Result<Self> { Ok(Self { now: be.alloc(bytes)?, next: be.alloc(bytes)?, steps: vec![], stepped: 0 }) }
+    /// Room to go back into a pass of `n` tokens.
+    pub fn keep_steps(&mut self, be: &dyn Backend, n: usize) -> anyhow::Result<()> {
+        while self.steps.len() + 1 < n { self.steps.push(be.alloc(self.now.len())?); }
+        Ok(())
+    }
+    /// Whether a pass of `n` tokens has to leave the state after each: read `states(n)[t]` and write `states(n)[t + 1]`.
+    pub fn steps_through(&self, n: usize) -> bool { n > 1 && n <= self.steps.len() + 1 }
+    pub fn states(&self, n: usize) -> Vec<&Buf> { std::iter::once(&self.now).chain(&self.steps[..n - 1]).chain([&self.next]).collect() }
+    /// The addresses of all that a pass of `n` tokens may use.
+    pub fn addrs(&self, n: usize) -> impl Iterator<Item = u64> { [&self.now, &self.next].into_iter().chain(self.steps.iter().take(n - 1)).map(|b| b.addr()) }
+    /// A pass of `n` tokens has written `next`.
+    pub fn turn(&mut self, n: usize) {
+        std::mem::swap(&mut self.now, &mut self.next);
+        self.stepped = if self.steps_through(n) { n } else { 0 };
+    }
+    /// Undo the last pass.
+    pub fn undo(&mut self) {
+        std::mem::swap(&mut self.now, &mut self.next);
+        self.stepped = 0;
+    }
+    /// Whether the last pass had `n` tokens and left the states between them.
+    pub fn stepped(&self, n: usize) -> bool { self.stepped == n }
+    /// Go back to the state after the first `n` tokens of the last pass.
+    pub fn back_to(&mut self, be: &dyn Backend, n: usize) -> anyhow::Result<()> {
+        self.stepped = 0;
+        be.dtod(&self.steps[n - 1], 0, &self.now, 0, self.now.len())
+    }
 }
 
 /// A copy on a device of something the sequence holds. A forked sequence makes its own.

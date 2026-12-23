@@ -3,26 +3,13 @@
 //! no CPU at all. The model says how large its experts are, what lies between their two matrices, and what else a layer
 //! runs; its hidden state has to stay on the GPU. Whatever reads from the GPU has to `serve` all layers first, or it
 //! would wait for a GPU that waits.
-use super::Table;
+use super::{Table, ungated::Shape};
 use crate::{backend::{Backend, Buf}, cpu_worker::{DONE, IDS, REQ, SKIP}, deepseek::mat::dev, quant::GgmlType};
 use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, atomic::{AtomicU32, Ordering::*}};
 use std::time::{Duration, Instant};
-
-/// Experts of two matrices, `down(act(up x))`, picked by `sigmoid(logit) + bias` and weighted by the normalized sigmoids
-/// times `scale`.
-#[derive(Clone, Copy)]
-pub(crate) struct Shape {
-    /// Columns of up, rows of up, rows of down.
-    pub input: usize,
-    pub hidden: usize,
-    pub output: usize,
-    pub n_expert: usize,
-    pub n_used: usize,
-    pub scale: f32,
-}
 
 /// The routed experts of a layer that may be queued ahead, and the card they and the rest of the layer are on.
 pub(crate) struct Layer<'a> { pub card: usize, pub bias: &'a [f32], pub table: Arc<Mutex<Table>> }
@@ -107,6 +94,8 @@ impl Ahead {
     /// None when the picks have to stay on the CPU. `row`: the most floats a layer leaves for the host for each token.
     pub fn new(dev: &dev::Dev, shape: Shape, row: usize, layers: Vec<Option<Layer>>) -> Result<Option<Self>> {
         let n = shape.n_expert;
+        // The kernel that picks adds the bias to the sigmoids.
+        if shape.logit_bias { return Ok(None); }
         // `--profile-kernels` waits after each launch, also for the CPU's answer.
         if shape.n_used > 32 || n > 512 || crate::settings::get().profile_kernels || layers.iter().all(Option::is_none) { return Ok(None); }
         let [_, _, words] = shape.mailbox(TOKENS);

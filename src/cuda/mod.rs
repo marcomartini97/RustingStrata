@@ -747,6 +747,7 @@ fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
 
 mod dense_turing;
+pub(crate) mod draft_head;
 pub(crate) mod exl3;
 
 /// Whether CUDA loads and has a device. No context is created.

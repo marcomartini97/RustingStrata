@@ -15,11 +15,32 @@ or models. The branch has diverged from upstream on purpose: upstream fixes are 
 |---|---|
 | `src/engine/mod.rs` | The `Model` and `Arch` interfaces: serve, chat, generate, bench, scoring |
 | `src/engine/draft.rs` | Drafts: `Verify` (read and take back), `Head` (a model's MTP head), `Heads` (drafts from it), `Pace` (how many pay off), `Ngrams` |
-| `src/engine/kv.rs` | Remembered text and saved states; `CardRows`, a copy of K/V rows in VRAM |
+| `src/engine/kv.rs` | Remembered text and saved states; `CardRows`, a copy of K/V rows in VRAM; `CardState`, a recurrent state in VRAM that a pass can be taken back from |
+| `src/engine/rows.rs` | K/V rows in RAM as f16, q8 or turbo4 |
 | `src/engine/slots.rs`, `split.rs` | `--parallel`, `--split` (`--device 0,0` makes one GPU act as two) |
-| `src/experts/` | Expert cache by usage, CPU/GPU share, and `ahead.rs`: layers queued on the GPU without waiting for the CPU |
+| `src/experts/` | Expert cache by usage, CPU/GPU share (`tune.rs`), and `ahead.rs`: layers queued on the GPU without waiting for the CPU |
+| `src/experts/ungated.rs`, `card.rs` | Experts of two matrices without a gate: the router, the CPU's kernels, which experts of a chunk go to the GPU, and running and copying those there |
+| `src/cuda/draft_head.rs` | Picks a draft's token with a 2-bit copy of the output layer |
 
-## Latest change: MTP on the shared path
+## Latest change: NemoChonk's general parts on the shared path
+Its experts, their router and the CPU/GPU split, the K/V row formats, the recurrent state in VRAM and the fast draft head
+moved to the files above. `src/nemochonk/` keeps what only this model has: its tensors and config, the Delta recurrence, the
+three residual streams, the indexer and its sparse attention, the order of a layer on the CPU and the GPU, and the chat
+template. No behaviour was meant to change, and no other model uses the moved parts yet.
+
+### Checks
+No GPU and no model were at hand: **the CUDA, HIP and Vulkan sides were compiled, but nothing ran on a GPU, and no speed was
+measured.**
+- Old and new code were compared with small made-up models. Outputs and states on the CPU are the same bit for bit. So are
+  the calls to a stand-in for the GPU, which records them, for prompts, single tokens, batches and drafts with 0, 5 or all
+  16 experts in VRAM, copies on and off, in f16, q8 and turbo4. Not in that comparison: EXL3 experts, the host cache,
+  `--gpu-picks` (layers queued ahead) and the learned CPU/GPU share.
+- Library tests without a GPU: 523 pass. `fused_iq_prefill_and_decode_match_exact` and
+  `simd_products_differ_from_scalar_by_the_codebook_rounding` fail on that cloud CPU, with the old code too.
+- To run on a GPU: the CUDA and model commands under "Build and test", also with `checkpoint_reject_and_resume`,
+  `checkpoint_experts_follow_the_routing` and `checkpoint_gpu_picks`.
+
+## Before that: MTP on the shared path
 - `experts::ahead` queues up to 4 tokens at once, so checking drafts no longer stops the GPU at each layer.
 - NemoChonk keeps the recurrent state after each token of a short pass, about 1 MB per Delta layer and draft. A wrong
   draft is now a copy, not a second pass.

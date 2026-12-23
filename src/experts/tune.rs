@@ -167,6 +167,34 @@ impl Shares {
     pub(crate) fn prompt(&self, first: bool) -> &Share { &self.prompt[!first as usize] }
 }
 
+/// The shares of a model whose prompt chunks also learn what experts cost (`Rates`). All sequences of the model share it.
+#[derive(Clone, Debug)]
+pub(crate) struct Tuner {
+    shares: Shares,
+    rates: Rates,
+    /// `--cpu-frac`.
+    pub user: Option<f32>,
+}
+
+impl Tuner {
+    /// `prompt`: the share of prompt chunks before anything is known.
+    pub(crate) fn new(prompt: f32, user: Option<f32>) -> Self { Self { shares: Shares::new(prompt), rates: Rates::default(), user } }
+    /// The CPU's share for the next `n` tokens of a text, and whether it is fixed. `first`: they begin the text.
+    pub(crate) fn share(&self, n: usize, first: bool) -> (f32, bool) { self.of(n, first).or(self.user) }
+    /// The share when several sequences decode together.
+    pub(crate) fn together(&self) -> f32 { self.shares.batch.or(self.user).0 }
+    fn of(&self, n: usize, first: bool) -> &Share { if n == 1 { &self.shares.decode } else { self.shares.prompt(first) } }
+    pub(crate) fn fit(&self) -> Option<Fit> { self.rates.get() }
+    pub(crate) fn learn(&self, layers: &[Ran]) { self.rates.learn(layers) }
+
+    /// `n` tokens of a text took `cost`; `full`: the size of a whole chunk, since the rest of a prompt tells little. Once
+    /// the costs of experts are known they decide, not the share.
+    pub(crate) fn took(&self, n: usize, first: bool, full: usize, cost: Cost) {
+        if self.user.is_none() && (n == 1 || self.rates.get().is_none() && 2 * n >= full) { self.of(n, first).took(cost); }
+    }
+    pub(crate) fn took_together(&self, cost: Cost) { if self.user.is_none() { self.shares.batch.took(cost); } }
+}
+
 /// The experts of one layer in a prompt chunk, as they ran. Work is uses times the MiB of an expert.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Ran {

@@ -8,6 +8,7 @@ pub mod kv;
 pub mod moe;
 mod prompt;
 mod reply;
+pub(crate) mod rows;
 mod run;
 mod sched;
 mod serve;
