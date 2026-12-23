@@ -1212,39 +1212,28 @@ impl<'a> Inkling2Model<'a> {
                     Ok(()) => {
                         let chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, device::pf_tokens());
                         let chunk = d.prefill_rows(self, chunk.min(seq.len()).max(1));
-                        let mut logits = vec![];
-                        let mut done = 0usize;
-                        let mut failed = None;
-                        for (i, c) in seq.chunks(chunk).enumerate() {
-                            let want = (i + 1) * chunk >= seq.len();
-                            let pos0 = self.kv.toks.len();
-                            match d.prefill_chunk_seq(self, c, want, cap_ds) {
-                                Ok((l, feats)) => {
-                                    self.kv.toks.extend(c.iter().map(|&(t, _)| t));
-                                    if let (Some(ds), Some(f)) = (&mut self.dspark, &feats) {
-                                        ds.inject_subset(pos0, c.len(), c.len(), f);
-                                    }
-                                    done += c.len();
-                                    crate::term::prefilled(c.len());
-                                    if want { logits = l; }
-                                }
-                                Err(e) => { failed = Some(e); break; }
-                            }
-                        }
-                        if let Some(e) = failed {
-                            crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
+                        let mut done = 0;
+                        let result = crate::engine::forward::feed(seq, chunk, crate::engine::forward::Tail::Inline, |c, part| -> anyhow::Result<_> {
                             let pos = self.kv.toks.len();
-                            d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
-                            self.no_device = true;
-                            for (i, c) in seq[done..].chunks(512).enumerate() {
-                                let want = done + (i + 1) * 512 >= seq.len();
-                                logits = self.run_seq(c, want);
-                                crate::term::prefilled(c.len());
+                            let (logits, feats) = d.prefill_chunk_seq(self, c, part.last, cap_ds)?;
+                            self.kv.toks.extend(c.iter().map(|&(t, _)| t));
+                            if let (Some(ds), Some(f)) = (&mut self.dspark, &feats) {
+                                ds.inject_subset(pos, c.len(), c.len(), f);
                             }
-                            if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
-                            return logits;
-                        }
-                        self.device = Some(d);
+                            done += c.len();
+                            crate::term::prefilled(c.len());
+                            Ok(logits)
+                        });
+                        let logits = match result {
+                            Ok(logits) => { self.device = Some(d); logits }
+                            Err(e) => {
+                                crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
+                                let pos = self.kv.toks.len();
+                                d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
+                                self.no_device = true;
+                                self.host_prompt(&seq[done..], 512)
+                            }
+                        };
                         if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
                         return logits;
                     }
@@ -1259,10 +1248,17 @@ impl<'a> Inkling2Model<'a> {
         }
         let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
-        let mut logits = vec![];
-        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
+        let logits = self.host_prompt(seq, chunk.max(1));
         if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
         logits
+    }
+
+    fn host_prompt(&mut self, seq: &[(u32, Option<&[f32]>)], chunk: usize) -> Vec<f32> {
+        crate::engine::forward::prompt(seq, chunk, crate::engine::forward::Tail::Inline, |c, part| {
+            let logits = self.run_seq(c, part.last);
+            crate::term::prefilled(c.len());
+            logits
+        })
     }
 
     /// Host fallback for `verify_forward`: saves `slots` before running `cand`, computes all `nt` logits,
@@ -1301,15 +1297,14 @@ impl<'a> Inkling2Model<'a> {
         let mut blocks: Vec<Vec<Vec<f32>>> = vec![vec![]; nt];
         for il in 0..cfg.loop_start { cur = self.layer(il, il, cur, &mut blocks, None, pos); }
         // Every pass of the core starts from the prelude output.
-        let (prelude, n_pre, core) = (cur.clone(), blocks[0].len(), cfg.loop_end - cfg.loop_start);
+        let (prelude, n_pre) = (cur.clone(), blocks[0].len());
         for pass in 0..cfg.loop_count {
             // The bank of the previous pass, per token: its blocks after the first core block, and its output.
             let bank: Option<Vec<(Vec<Vec<f32>>, Vec<f32>)>> = (pass > 0).then(|| {
                 let outs = std::mem::replace(&mut cur, prelude.clone());
                 blocks.iter_mut().zip(outs).map(|(b, out)| (b.split_off(n_pre).into_iter().skip(1).collect(), out)).collect()
             });
-            for ip in cfg.loop_start..cfg.loop_end {
-                let il = if pass == 0 { ip } else { cfg.n_layer + (pass - 1) * core + ip - cfg.loop_start };
+            for (il, ip) in crate::engine::forward::repeated(cfg.loop_start..cfg.loop_end, cfg.n_layer, pass) {
                 let query = &self.loops[ip - cfg.loop_start].msg_query;
                 let msgs: Option<Vec<Vec<f32>>> = bank.as_ref().map(|bk| bk.par_iter().map(|(b, out)| mix(b, out, query)).collect());
                 cur = self.layer(il, ip, cur, &mut blocks, msgs.as_deref(), pos);

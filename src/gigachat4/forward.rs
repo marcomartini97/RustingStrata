@@ -572,18 +572,14 @@ impl<'a> GigaChat4Model<'a> {
     /// The trunk over consecutive tokens, layer by layer: the rows after the last layer, before the output norm.
     fn trunk(&mut self, toks: &[u32]) -> Vec<Vec<f32>> {
         let t0 = std::time::Instant::now();
-        let (n, nt) = (self.cfg.n_embd, toks.len());
+        let nt = toks.len();
         let p0 = self.kv.toks.len();
         self.kv.toks.extend_from_slice(toks);
-        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            emb
-        }).collect();
+        let mut xs = crate::engine::forward::embeddings(&self.tok_embd, toks, 1);
         let mut tm = [0f64; 3];
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             for (a, b) in tm.iter_mut().zip(self.layer(il, &mut xs, p0)) { *a += b; }
-        }
+        });
         if crate::settings::profile() {
             eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), {}",
                 t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, self.balance);

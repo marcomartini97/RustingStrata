@@ -4,6 +4,8 @@
 //! Everything with a default body is optional: override it only where the architecture needs or gains something.
 pub mod dflash;
 pub mod draft;
+pub(crate) mod forward;
+pub(crate) mod hybrid;
 pub mod kv;
 pub mod moe;
 mod prompt;
@@ -161,9 +163,7 @@ pub trait Model: Send + Sized {
     fn slots(&mut self, _n: usize) -> Vec<Self> { vec![] }
     /// `step` for several sequences. An error leaves all of them empty.
     fn step_batch(slots: &mut [&mut Self], asks: &[Ask]) -> Result<Vec<Next>> {
-        let r = slots.iter_mut().zip(asks).map(|(m, a)| m.step(a.id).map(Next::Logits)).collect();
-        if Result::is_err(&r) { for m in slots { m.reset(); } }
-        r
+        forward::batch(slots, asks, |_, _| Ok(None), |m, a| m.step(a.id).map(Next::Logits), |_, _, _| {})
     }
     /// Reads the first few of these whole prompts, opened and not yet read, together where that is faster than one by one.
     /// Returns the logits of those it read, none if it reads none: `toks` tells what a sequence still holds then.
@@ -322,9 +322,11 @@ pub fn chunk(default: usize) -> usize {
 /// `last` set, which asks for its logits. A chunk reads each routed expert once, so where RAM does not hold the
 /// experts a larger one means less disk traffic a token.
 pub fn in_chunks<M>(m: &mut M, ids: &[u32], default: usize, mut feed: impl FnMut(&mut M, &[u32], bool) -> Vec<f32>) -> Vec<f32> {
-    let Some(end) = ids.len().checked_sub(1) else { return vec![] };
-    for c in ids[..end].chunks(chunk(default)) { feed(m, c, false); crate::term::prefilled(c.len()); }
-    feed(m, &ids[end..], true)
+    forward::prompt(ids, chunk(default), forward::Tail::Separate, |c, part| {
+        let out = feed(m, c, part.last);
+        if !part.last { crate::term::prefilled(c.len()); }
+        out
+    })
 }
 
 /// How an architecture wants `deepseek::mat` to use the GPUs.

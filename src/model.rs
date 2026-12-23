@@ -289,19 +289,13 @@ impl<'a> Model<'a> {
             let (h, _) = self.hc_read(&last, "output_hc_");
             return self.mv(&self.w.get("output.weight").unwrap(), &h);
         }
-        let mut last = Vec::new();
-        for ts in tokens.chunks(chunk) {
-            let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
-            let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer {
-                self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
-                if self.should_loop_norm(il) { self.apply_loop_norm_batch(&mut xs); }
-            }
-            st.pos += ts.len();
-            st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
-            last = xs.pop().unwrap();
+        let last = crate::engine::forward::prompt(tokens, chunk, crate::engine::forward::Tail::Inline, |ts, _| {
+            let xs = ts.iter().map(|&t| self.embed(t)).collect();
+            let rope: Vec<_> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
+            let last = self.prompt_rows(st, xs, &rope);
             done(ts.len());
-        }
+            last
+        });
         if !logits { return Vec::new(); }
         self.head(&last, &Self::values(self.w.get("output_norm.weight").unwrap()))
     }
@@ -317,19 +311,21 @@ impl<'a> Model<'a> {
             for ((x, &r), &id) in xs.into_iter().zip(rope).zip(ids) { logits = self.step_embed(st, x, r, id); }
             return logits;
         }
-        let mut last = Vec::new();
         let mut xs = xs.into_iter();
-        for rs in rope.chunks(chunk) {
-            let mut batch: Vec<Vec<f32>> = xs.by_ref().take(rs.len()).collect();
-            for il in 0..self.cfg.n_layer {
-                self.block_batch(il, &mut batch, &mut st.layers[il], st.pos, rs);
-                if self.should_loop_norm(il) { self.apply_loop_norm_batch(&mut batch); }
-            }
-            st.pos += rs.len();
-            last = batch.pop().unwrap();
-        }
-        st.rope_pos = [rope[rope.len() - 1][0] + 1; 4];
+        let last = crate::engine::forward::prompt(rope, chunk, crate::engine::forward::Tail::Inline, |rs, _| {
+            self.prompt_rows(st, xs.by_ref().take(rs.len()).collect(), rs)
+        });
         self.head(&last, &Self::values(self.w.get("output_norm.weight").unwrap()))
+    }
+
+    fn prompt_rows(&self, st: &mut State, mut xs: Vec<Vec<f32>>, rope: &[[i32; 4]]) -> Vec<f32> {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
+            self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, rope);
+            if self.should_loop_norm(il) { self.apply_loop_norm_batch(&mut xs); }
+        });
+        st.pos += xs.len();
+        st.rope_pos = [rope[rope.len() - 1][0] + 1; 4];
+        xs.pop().unwrap()
     }
 
     /// `block` of the tokens `xs` at positions `pos`, `pos + 1`, ... (RoPE positions `rope`).
@@ -469,14 +465,13 @@ impl<'a> Model<'a> {
     /// qwen4exp `prefill`: `step_embed_hc` a chunk of tokens at a time. Return the last stack before the head.
     fn prefill_hc(&self, st: &mut State, tokens: &[u32], chunk: usize, done: &mut dyn FnMut(usize)) -> Vec<f32> {
         let c = &self.cfg;
-        let mut last = Vec::new();
-        for ts in tokens.chunks(chunk) {
+        crate::engine::forward::prompt(tokens, chunk, crate::engine::forward::Tail::Inline, |ts, _| {
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             let mut rs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t).repeat(c.hc_n)).collect();
             // Hash in token order, then overlap the independent random reads from the PLE shard.
             let rows: Vec<_> = ts.iter().map(|&t| self.ple_rows(&mut st.ple_prev, t)).collect();
             let embs: Vec<Vec<f32>> = rows.par_iter().map(|r| self.ple_embedding(r)).collect();
-            for il in 0..c.n_layer {
+            crate::engine::forward::host(0..c.n_layer, |il| {
                 if self.w.layer(il, "ple_key.weight").is_ok() {
                     let q = OnceCell::new();
                     let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
@@ -489,13 +484,12 @@ impl<'a> Model<'a> {
                 let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_ffn_"));
                 let ffn = self.ffn_layer_batch(il, &h);
                 for ((r, f), j) in rs.iter_mut().zip(&ffn).zip(&inj) { Self::hc_write(r, f, j); }
-            }
+            });
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
-            last = rs.pop().unwrap();
             done(ts.len());
-        }
-        last
+            rs.pop().unwrap()
+        })
     }
 
     /// A model that runs on the CPU, with an optional file of draft heads and LoRA adapters.
@@ -919,10 +913,10 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
             if self.should_loop_norm(il) { self.apply_loop_norm(&mut x); }
-        }
+        });
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &Self::values(self.w.get("output_norm.weight").unwrap())), x)
@@ -956,11 +950,11 @@ impl<'a> Model<'a> {
         let kv_pos = st.pos;
         let s = c.mhc_streams;
         let mut r = Vec::new();
-        for il in 0..c.n_layer {
+        crate::engine::forward::host(0..c.n_layer, |il| {
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
             if mk == 0 {
                 self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
-                continue;
+                return;
             }
             if mk & 1 != 0 {
                 r = x.repeat(s);
@@ -986,7 +980,7 @@ impl<'a> Model<'a> {
                     x[i] = sum * inv_s;
                 }
             }
-        }
+        });
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
@@ -1060,7 +1054,7 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut r = x.repeat(c.hc_n);
         let emb = self.ple_embed(&mut st.ple_prev, token);
-        for il in 0..c.n_layer {
+        crate::engine::forward::host(0..c.n_layer, |il| {
             if self.w.layer(il, "ple_key.weight").is_ok() { self.ple(il, &mut r, &emb, &mut st.ple_hist); }
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
@@ -1071,7 +1065,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
             let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
             Self::hc_write(&mut r, &ffn, &inj);
-        }
+        });
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         let (h, _) = self.hc_read(&r, "output_hc_");

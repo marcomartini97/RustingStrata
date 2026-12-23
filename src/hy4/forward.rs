@@ -513,11 +513,7 @@ impl<'a> Hy4Model<'a> {
         let n = self.cfg.n_embd;
         let p0 = self.kv.toks.len();
         self.kv.toks.extend_from_slice(toks);
-        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            emb.repeat(4)
-        }).collect();
+        let mut xs = crate::engine::forward::embeddings(&self.tok_embd, toks, 4);
         let mut cur = vec![0f32; n];
         let add = |x: &mut [f32], y: &[f32], post: &[f32; 4]| {
             for s in 0..4 {
@@ -525,7 +521,7 @@ impl<'a> Hy4Model<'a> {
             }
         };
         let (mut t_attn, mut t_ffn) = (0f64, 0f64);
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             let t = std::time::Instant::now();
             if let Some(e) = self.cfg.engram_index(il) {
                 for (i, x) in xs.iter_mut().enumerate() { self.engram(il, e, p0 + i, x); }
@@ -540,7 +536,7 @@ impl<'a> Hy4Model<'a> {
                 add(x, &cur, post);
             }
             t_ffn += t.elapsed().as_secs_f64();
-        }
+        });
         if crate::settings::profile() {
             eprintln!("PROF chunk of {} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), {}",
                 toks.len(), t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, self.balance);
@@ -570,7 +566,7 @@ impl<'a> Hy4Model<'a> {
         self.tr("hc_init", -1, &x);
         let (mut cur, mut h) = (vec![0f32; n], vec![0f32; n]);
         let (mut t_attn, mut t_ffn) = (0f64, 0f64);
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             if let Some(e) = self.cfg.engram_index(il) { self.engram(il, e, pos, &mut x); }
             let t = std::time::Instant::now();
             let post = self.hc_in(il, &x, &self.layers[il].hc_attn, &mut cur);
@@ -594,7 +590,7 @@ impl<'a> Hy4Model<'a> {
             }
             self.tr("l_out", il as i32, &x);
             t_ffn += t.elapsed().as_secs_f64();
-        }
+        });
         let mut logits = vec![];
         if want {
             let mixes = self.hc_mixes(&x, &self.out_hc);

@@ -213,10 +213,6 @@ impl Model<'_> {
         }
         Ok(true)
     }
-
-    fn pooled<R: Send>(&mut self, f: impl FnOnce(&mut Self) -> R + Send) -> R {
-        match self.pool.clone() { Some(p) => p.install(|| f(self)), None => f(self) }
-    }
 }
 
 impl Verify for Model<'_> {
@@ -228,7 +224,7 @@ impl Verify for Model<'_> {
         self.make_expert_room(toks.len())?;
         self.keep_steps(toks.len());
         // Off the GPU there is nothing to go back to: one token at a time.
-        let Some(hidden) = self.pooled(|m| m.forward_gpu_pipe(&emb, toks.len(), false, true))? else { return Ok(vec![self.step_inner(toks[0])?]) };
+        let Some(Hidden { rows: hidden, .. }) = self.pooled(|m| Self::device_rows(&mut [m], &emb, toks.len(), false, true))? else { return Ok(vec![self.step_inner(toks[0])?]) };
         self.kv.toks.extend_from_slice(toks);
         self.place_experts(toks.len())?;
         let logits = rows(&self.output, &hidden).chunks_exact(self.cfg.n_vocab).map(<[f32]>::to_vec).collect();

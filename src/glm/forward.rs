@@ -370,17 +370,10 @@ impl<'a> GlmModel<'a> {
         let n = self.cfg.n_embd;
         assert!(self.kv.toks.len() + toks.len() <= max_ctx(&self.cfg), "GLM context is limited to {} tokens ", max_ctx(&self.cfg));
         self.kv.toks.extend_from_slice(toks);
-        let mut xs: Vec<Vec<f32>> = toks
-            .iter()
-            .map(|&t| {
-                let mut emb = vec![0f32; n];
-                self.tok_embd.row_into(t as usize, &mut emb);
-                (0..4).flat_map(|_| emb.iter().cloned()).collect()
-            })
-            .collect();
+        let mut xs = crate::engine::forward::embeddings(&self.tok_embd, toks, 4);
         let (mut cur, mut nrm) = (vec![0f32; n], vec![0f32; n]);
         let t0 = std::time::Instant::now();
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             for x in xs.iter_mut() {
                 let a = self.hc_mix(&self.layers[il].hc_attn, x);
                 hc_collapse(x, &a.pre, &mut cur);
@@ -408,7 +401,7 @@ impl<'a> GlmModel<'a> {
                 hc_post(ff, x, f, &mut x2);
                 *x = x2;
             }
-        }
+        });
         if crate::settings::profile() {
             eprintln!("PROF chunk {} toks, now {} total {:.0}ms", toks.len(), self.kv.toks.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -438,7 +431,7 @@ impl<'a> GlmModel<'a> {
         self.tr("hc_init", -1, &x);
         let (mut cur, mut nrm) = (vec![0f32; n], vec![0f32; n]);
         let (mut prof, tstep) = ([0f64; 2], std::time::Instant::now());
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             let a = self.hc_mix(&self.layers[il].hc_attn, &x);
             hc_collapse(&x, &a.pre, &mut cur);
             self.tr("hc_attn_pre", il as i32, &cur);
@@ -468,7 +461,7 @@ impl<'a> GlmModel<'a> {
             hc_post(&ff, &x, &f, &mut x2);
             x = x2;
             self.tr("l_out", il as i32, &x);
-        }
+        });
         if crate::settings::profile() {
             let l = &crate::deepseek::mat::EX_LOOKUPS;
             let (h, m) = (l[0].swap(0, std::sync::atomic::Ordering::Relaxed), l[1].swap(0, std::sync::atomic::Ordering::Relaxed));

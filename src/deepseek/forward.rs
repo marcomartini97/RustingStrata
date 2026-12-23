@@ -747,9 +747,7 @@ impl<'a> DsModel<'a> {
         let mut scratch = vec![0.0; 4 * n];
         let dump = nt == 1 && (crate::settings::recording());
         let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
-        let starts = (0..nt).step_by(chunk);
-        for (il, start) in (0..self.cfg.n_layer).flat_map(|il| starts.clone().map(move |i| (il, i))) {
-            let end = start.saturating_add(chunk).min(nt);
+        crate::engine::forward::tiled(self.cfg.n_layer, nt, chunk, |il, start, end| {
             let (p0, nt) = (p0 + start, end - start);
             let (toks, xs, pre) = (&toks[start..end], &mut xs[start..end], &mut pre[start..end]);
             let eps = self.cfg.eps;
@@ -805,7 +803,7 @@ impl<'a> DsModel<'a> {
             for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
             prof(5, th);
             if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
-        }
+        });
         let th = std::time::Instant::now();
         let logits = if want {
             let cur = collapse(&xs[nt - 1], &pre[nt - 1]);

@@ -309,10 +309,10 @@ impl<'a> KazeT<'a> {
                 if active {
                     self.fusion[1].apply(&mut branch, &mem);
                 }
-                for i in 2..4 {
+                for (state, i) in crate::engine::forward::repeated(2..4, 4, pass) {
                     self.blocks[i].run(
                         &mut branch,
-                        &mut self.cache[i + 2 * pass],
+                        &mut self.cache[state],
                         pos,
                         pass,
                         active,

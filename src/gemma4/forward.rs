@@ -501,7 +501,7 @@ impl<'a> Gemma4Model<'a> {
         let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.kv.toks.len(), self.cfg.eps);
         self.kv.toks.extend_from_slice(toks);
         let pl = self.ple_inputs(ple_ids, &x);
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             let mut nrm = vec![0f32; nt * n];
             nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.layers[il].attn_norm, eps, o));
             let mut t0 = std::time::Instant::now();
@@ -519,25 +519,23 @@ impl<'a> Gemma4Model<'a> {
             x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
             self.ple_layer(il, &mut x, &pl, nt);
             x.iter_mut().for_each(|v| *v *= os);
-        }
+        });
     }
 
     /// Feed a prompt and return the logits of its last token. An entry with an embedding (a vision projector
     /// row) uses it as its input, unscaled as llama.cpp does for embedding batches. The tokens before the last go
     /// in chunks of `engine::chunk` (default 256; 1: one token at a time, which the traces use).
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
-        let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
-        for c in head.chunks(crate::engine::chunk(256)) {
-            if c.len() == 1 {
-                match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };
-                continue;
+        crate::engine::forward::prompt(seq, crate::engine::chunk(256), crate::engine::forward::Tail::Separate, |c, part| {
+            if let &[(id, emb)] = c {
+                return match emb { Some(e) => self.step_embed_opt(id, e, part.last), None => self.step_opt(id, part.last) };
             }
             let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
             let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
             self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
             crate::term::prefilled(c.len());
-        }
-        match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) }
+            vec![]
+        })
     }
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
@@ -589,7 +587,7 @@ impl<'a> Gemma4Model<'a> {
         self.tr("inp_scaled", -1, &x);
         let pl = self.ple_inputs(&[ple_id], &x);
         let mut nrm = vec![0f32; n];
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             rms_norm_w(&x, &self.layers[il].attn_norm, self.cfg.eps, &mut nrm);
             let mut t0 = std::time::Instant::now();
             let a = self.attn(il, &nrm, pos, 1);
@@ -605,7 +603,7 @@ impl<'a> Gemma4Model<'a> {
             self.ple_layer(il, &mut x, &pl, 1);
             x.iter_mut().for_each(|v| *v *= os);
             self.tr("l_out", il as i32, &x);
-        }
+        });
         if !want { return vec![]; }
         let mut t0 = std::time::Instant::now();
         rms_norm_w(&x, &self.out_norm, self.cfg.eps, &mut nrm);

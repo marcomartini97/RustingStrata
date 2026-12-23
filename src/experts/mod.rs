@@ -5,6 +5,7 @@
 //! `ungated` and `card` run experts of two matrices on the CPU and on a GPU.
 pub(crate) mod ahead;
 pub(crate) mod card;
+pub(crate) mod dispatch;
 pub(crate) mod host;
 pub(crate) mod pages;
 pub(crate) mod tune;

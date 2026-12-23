@@ -309,10 +309,9 @@ fn shapes_fit(m: &Inkling2Model, rank: usize) -> bool {
 /// The layer whose weights slot `il` runs.
 /// (slot, layer) of each layer run of a token, in the order it runs them.
 fn run_order(c: &Inkling2Config) -> Vec<(usize, usize)> {
-    let core = c.loop_end - c.loop_start;
     let mut runs: Vec<(usize, usize)> = (0..c.loop_start).map(|il| (il, il)).collect();
     for pass in 0..c.loop_count {
-        runs.extend((c.loop_start..c.loop_end).map(|ip| (if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start }, ip)));
+        runs.extend(crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass));
     }
     runs.extend((c.loop_end..c.n_layer).map(|il| (il, il)));
     runs
@@ -719,7 +718,7 @@ impl Device {
 
     fn step_fast(&mut self, m: &Inkling2Model, tok: u32, argmax: bool) -> (Vec<f32>, u32) {
         let (c, pos) = (&m.cfg, m.kv.toks.len());
-        let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
+        let (n, o) = (c.n_embd, self.scr.addr());
         let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
         m.tok_embd.row_into(tok as usize, &mut emb);
         rms_norm_w(&emb, &m.tok_norm, c.eps, &mut cur);
@@ -768,8 +767,7 @@ impl Device {
                             nb = n_pre;
                         }
                         let pt = tt;
-                        for ip in c.loop_start..c.loop_end {
-                            let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+                        for (il, ip) in crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass) {
                             if pass > 0 {
                                 let s = self.s;
                                 be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n)?;
@@ -821,8 +819,7 @@ impl Device {
                             be.dtod(&self.scr, (s.prelude - o) as usize, &self.scr, (s.cur - o) as usize, 4 * n)?;
                             nb = n_pre;
                         }
-                        for ip in c.loop_start..c.loop_end {
-                            let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+                        for (il, ip) in crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass) {
                             if pass > 0 {
                                 let s = self.s;
                                 be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n)?;
@@ -906,8 +903,7 @@ impl Device {
                         be.dtod(&self.scr, (s.prelude - o) as usize, &self.scr, (s.cur - o) as usize, 4 * n)?;
                         nb = n_pre;
                     }
-                    for ip in c.loop_start..c.loop_end {
-                        let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+                    for (il, ip) in crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass) {
                         if pass > 0 {
                             let s = self.s;
                             be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n)?;
@@ -932,7 +928,7 @@ impl Device {
 
     fn step_layers(&mut self, m: &Inkling2Model, tok: u32) -> usize {
         let (c, pos) = (&m.cfg, m.kv.toks.len());
-        let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
+        let (n, o) = (c.n_embd, self.scr.addr());
         let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
         m.tok_embd.row_into(tok as usize, &mut emb);
         rms_norm_w(&emb, &m.tok_norm, c.eps, &mut cur);
@@ -966,8 +962,7 @@ impl Device {
                 copy(be, &self.scr, s.prelude, s.cur);
                 nb = n_pre;
             }
-            for ip in c.loop_start..c.loop_end {
-                let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+            for (il, ip) in crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass) {
                 if pass > 0 {
                     let s = self.s;
                     lock().parts[0].be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n).unwrap();
@@ -1217,7 +1212,6 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     fn all_layers(&mut self, m: &Inkling2Model, pos0: usize, nt: usize, verify: bool, capture_dspark: bool, cur_a: &mut u64, x_a: &mut u64) -> Result<usize> {
         let (c, n) = (&m.cfg, m.cfg.n_embd);
-        let core = c.loop_end - c.loop_start;
         let mut nb = 0usize;
         let mut visit = 0usize;
         for il in 0..c.loop_start {
@@ -1248,8 +1242,7 @@ impl Device {
                 be.dtod(&pf.buf, (pf.p.prelude - o) as usize, &pf.buf, (*cur_a - o) as usize, 4 * nt * n)?;
                 nb = n_pre;
             }
-            for ip in c.loop_start..c.loop_end {
-                let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
+            for (il, ip) in crate::engine::forward::repeated(c.loop_start..c.loop_end, c.n_layer, pass) {
                 if pass > 0 {
                     let d = dev::get().unwrap().lock().unwrap();
                     let be = &*d.parts[0].be;

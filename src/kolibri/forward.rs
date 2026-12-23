@@ -348,18 +348,14 @@ impl<'a> KolibriModel<'a> {
         let (n, nt, eps) = (self.cfg.n_embd, toks.len(), self.cfg.eps);
         let p0 = self.kv.toks.len();
         self.kv.toks.extend_from_slice(toks);
-        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            emb
-        }).collect();
+        let mut xs = crate::engine::forward::embeddings(&self.tok_embd, toks, 1);
         let normed = |xs: &[Vec<f32>], w: &[f32]| -> Vec<Vec<f32>> {
             xs.iter().map(|x| { let mut h = vec![0f32; n]; rms_norm_w(x, w, eps, &mut h); h }).collect()
         };
         let mut pools: Vec<Option<Vec<u32>>> = vec![None; nt];
         let mut cur = vec![0f32; n];
         let (mut t_attn, mut t_ffn) = (0f64, 0f64);
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             let t = std::time::Instant::now();
             let hs = normed(&xs, &self.layers[il].attn_norm);
             if nt == 1 { self.tr("attn_norm", il as i32, &hs[0]); }
@@ -382,7 +378,7 @@ impl<'a> KolibriModel<'a> {
             }
             if nt == 1 { self.tr("l_out", il as i32, &xs[0]); } else if self.trace { self.tr("l_out", il as i32, &xs.concat()); }
             t_ffn += t.elapsed().as_secs_f64();
-        }
+        });
         // A sliding layer keeps the rows its window still reaches.
         let (hd, keep) = (self.cfg.head_dim, self.cfg.n_swa);
         for il in (0..self.cfg.n_layer).filter(|&il| self.cfg.swa[il]) {

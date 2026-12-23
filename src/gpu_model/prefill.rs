@@ -288,10 +288,11 @@ impl GpuModel<'_> {
         if self.pipe_ok(0, tokens.len().div_ceil(chunk)) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
-            for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-                self.stretch_read(ch)?;
-            }
+            use crate::engine::forward::{feed, Tail};
+            feed(tokens, chunk, Tail::Inline, |ch, part| {
+                if !part.first { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                self.stretch_read(ch)
+            })?;
         }
         drop(ahead);
         self.stretch_close()
@@ -903,7 +904,10 @@ impl GpuModel<'_> {
             })?;
             Ok(())
         };
-        for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+        let plan = Self::layer_plan(self.first..self.first + self.layers.len(), None, self.mtp.as_ref().filter(|_| fill), self.dflash.as_ref());
+        for layer in plan.steps(mtp.map(|_| c.n_layer)) {
+            let il = layer.il;
+            let ly = if il == c.n_layer { &mtp.unwrap().layer } else { &self.layers[il - self.first] };
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -921,13 +925,9 @@ impl GpuModel<'_> {
             } else {
                 Vec::new()
             };
-            if il < c.n_layer {
-                if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
-                    if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
-                        for r in 0..t {
-                            g.dtod(&pf.slab, 4 * r * ne, pff, 4 * (r * 3 + idx) * ne, 4 * ne)?;
-                        }
-                    }
+            if let (Some(pff), Some(idx)) = (&pf.feat, layer.input) {
+                for r in 0..t {
+                    g.dtod(&pf.slab, 4 * r * ne, pff, 4 * (r * 3 + idx) * ne, 4 * ne)?;
                 }
             }
             if let Some(mh) = mtp.filter(|_| il == c.n_layer && c.hc_n > 0) {
@@ -1550,12 +1550,8 @@ impl GpuModel<'_> {
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;
-            if il < c.n_layer {
-                if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
-                    if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
-                        g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
-                    }
-                }
+            if let (Some(dff), Some(df), Some(idx)) = (&pf.dflash_feat, self.dflash.as_ref(), layer.output) {
+                g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
             }
             g.kick()?;
         }

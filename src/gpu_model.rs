@@ -89,6 +89,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 
 mod arena;
 mod host_share;
+pub(crate) mod slots;
 mod prefill;
 pub use prefill::Ahead;
 #[cfg(test)]
@@ -3947,17 +3948,25 @@ impl<'a> GpuModel<'a> {
         } else { self.forward(nt, gq, None) }
     }
 
+    fn layer_plan<'p>(layers: std::ops::Range<usize>, resume: Option<usize>, mtp: Option<&'p MtpHead>,
+        dflash: Option<&'p DFlashGpu>) -> crate::engine::forward::Plan<'p> {
+        crate::engine::forward::Plan {
+            layers, resume,
+            inputs: mtp.and_then(|h| h.eagle.as_ref()).map_or(&[], |e| &e.cfg.extract_layers),
+            outputs: dflash.map_or(&[], |d| &d.cfg.target_layer_ids),
+        }
+    }
+
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
-        let (g, eps, ne, step) = (&self.gpu, c.eps, c.n_embd, self.step_buf.addr());
+        let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
         let x = self.x.addr();
         let vg = self.verify_gemm(nt);
-        let mut res = 0;
         // Nothing reads the stacks between layers but the next layer (no EAGLE features, no DFlash taps, no resume).
         self.hc_defer.set(c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
         let flush = || -> anyhow::Result<()> {
@@ -3966,29 +3975,9 @@ impl<'a> GpuModel<'a> {
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
-        for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
-            let il = self.first + i;
-            if from != Some(il) {
-                if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
-                    if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
-                        if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
-                        g.batch(&mut || {
-                            for r in 0..nt {
-                                g.dtod(&self.x, 4 * r * ne, &eg.feat, 4 * (r * 3 + idx) * ne, 4 * ne)?;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                }
-            }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
-            if let Some(df) = &self.dflash {
-                if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
-                    if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
-                    g.dflash_capture(&self.x, &df.feat, &df.dfg, &df.dfm, ne, c.hc_n, nt, idx, df.cfg.target_layer_ids.len())?;
-                }
-            }
-        }
+        let mut pass = Decode { model: self, nt, gq, residual: 0 };
+        Self::layer_plan(self.first..self.first + self.layers.len(), from, self.mtp.as_ref(), self.dflash.as_ref()).run(&mut pass)?;
+        let res = pass.residual;
         flush()?;
         // A part without the head (one before another part, or an `rpc-worker`'s) leaves its rows in `x`.
         if self.output.is_none() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
@@ -6466,4 +6455,53 @@ fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyh
     if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
+}
+
+/// Device operations for a decode, a batch of sequences or verification of draft tokens.
+struct Decode<'m, 'a> {
+    model: &'m GpuModel<'a>,
+    nt: usize,
+    gq: i32,
+    residual: u64,
+}
+
+impl Decode<'_, '_> {
+    fn materialize(&mut self) -> anyhow::Result<()> {
+        let m = self.model;
+        if self.residual != 0 {
+            m.gpu.add(m.x.addr(), self.residual, self.nt * m.m.cfg.n_embd)?;
+            self.residual = 0;
+        }
+        Ok(())
+    }
+}
+
+impl crate::engine::forward::Stack for Decode<'_, '_> {
+    fn input(&mut self, idx: usize) -> anyhow::Result<()> {
+        self.materialize()?;
+        let m = self.model;
+        let eg = m.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
+        let bytes = 4 * m.m.cfg.n_embd;
+        m.gpu.batch(&mut || {
+            for r in 0..self.nt {
+                m.gpu.dtod(&m.x, bytes * r, &eg.feat, bytes * (r * 3 + idx), bytes)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn layer(&mut self, il: usize, resume: bool) -> anyhow::Result<()> {
+        let m = self.model;
+        self.residual = m.layer(il, &m.layers[il - m.first], m.x.addr(), m.step_buf.addr(),
+            m.worker.as_ref(), self.nt, self.residual, self.gq, resume, false)?;
+        Ok(())
+    }
+
+    fn output(&mut self, idx: usize) -> anyhow::Result<()> {
+        self.materialize()?;
+        let m = self.model;
+        let df = m.dflash.as_ref().unwrap();
+        let c = &m.m.cfg;
+        m.gpu.dflash_capture(&m.x, &df.feat, &df.dfg, &df.dfm, c.n_embd, c.hc_n, self.nt, idx, df.cfg.target_layer_ids.len())
+    }
 }

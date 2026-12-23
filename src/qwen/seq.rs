@@ -1,14 +1,9 @@
 //! One token sequence: a slot of a `GpuModel` that all sequences share, or the state of the CPU model.
 use crate::engine::kv::Sequence as _;
 use super::{cpu::Text, load::Loaded};
-use crate::{engine::{Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, gguf::Gguf, gpu_model::{Ahead, GpuModel, KvNoRoom, step_rows_max}, model, ops::Sampler, tokenizer::Tokenizer, vision};
+use crate::{engine::{Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, gguf::Gguf, gpu_model::{Ahead, KvNoRoom, slots::Slots as Gpu}, model, ops::Sampler, tokenizer::Tokenizer, vision};
 use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, MutexGuard};
-
-/// A sequence whose K/V waits in RAM for VRAM, and when it was admitted.
-struct Parked { slot: usize, since: u64, kv: Vec<Vec<u8>> }
-
-struct Gpu<'a> { g: Box<GpuModel<'a>>, parked: Vec<Parked>, busy: Vec<Option<u64>>, clock: u64 }
 
 enum Run<'a> { Gpu(Mutex<Gpu<'a>>), Cpu(Mutex<Box<Text>>) }
 
@@ -171,78 +166,6 @@ impl<'a> Seq<'a> {
     fn is_space(&self, toks: &[u32]) -> bool { self.tok.decode(toks).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) }
 }
 
-impl<'a> Gpu<'a> {
-    fn new(g: Box<GpuModel<'a>>) -> Self { let n = g.slots(); Gpu { g, parked: vec![], busy: vec![None; n], clock: 0 } }
-
-    /// Free VRAM for `slot`: the K/V of an idle slot, else of the request that came last, which waits in RAM.
-    fn make_room(&mut self, slot: usize) -> Result<bool> {
-        for s in 0..self.busy.len() { if s != slot && self.busy[s].is_none() && self.g.release_idle_kv(s)? { return Ok(true); } }
-        let used: usize = self.parked.iter().flat_map(|p| &p.kv).map(Vec::len).sum();
-        let limit = self.g.cache_ram.saturating_sub(used);
-        let mut others: Vec<(u64, usize)> = self.busy.iter().enumerate()
-            .filter(|&(s, _)| s != slot && !self.parked.iter().any(|p| p.slot == s)).filter_map(|(s, b)| Some(((*b)?, s))).collect();
-        others.sort_unstable_by(|a, b| b.cmp(a));
-        for (since, s) in others {
-            // A prompt that is being read keeps its K/V: only a reply can wait between two tokens.
-            if since & 1 == 0 || limit == 0 { continue; }
-            if let Some(kv) = self.g.suspend_kv(s, limit)? {
-                crate::say!("parallel: suspended slot {s} to RAM for slot {slot}");
-                self.parked.push(Parked { slot: s, since, kv });
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Takes the oldest waiting sequence of `slots` back when nothing else runs.
-    fn unpark(&mut self, slots: &[usize]) -> Result<()> {
-        if slots.iter().any(|s| !self.parked.iter().any(|p| p.slot == *s)) { return Ok(()); }
-        let Some(i) = (0..self.parked.len()).min_by_key(|&i| self.parked[i].since) else { return Ok(()) };
-        let p = self.parked.remove(i);
-        for s in 0..self.busy.len() { if self.busy[s].is_none() { self.g.release_idle_kv(s)?; } }
-        self.g.resume_kv(p.slot, &p.kv)?;
-        crate::say!("parallel: resumed slot {} from RAM", p.slot);
-        Ok(())
-    }
-
-    /// Slot `s` starts a prompt, a reply (odd times) or nothing.
-    fn set_busy(&mut self, s: usize, reply: Option<bool>) {
-        self.clock += 2;
-        self.busy[s] = reply.map(|r| match self.busy[s] { Some(t) if r => t | 1, _ => self.clock | r as u64 });
-        if reply.is_none() { self.parked.retain(|p| p.slot != s); }
-    }
-
-    fn step(&mut self, slots: &[usize], asks: &[Ask]) -> Result<Vec<Next>> {
-        self.unpark(slots)?;
-        let mut out: Vec<Next> = slots.iter().map(|_| Next::Wait).collect();
-        for (i, &s) in slots.iter().enumerate() {
-            if self.g.slot_shifted(s) || self.parked.iter().any(|p| p.slot == s) { continue; }
-            while let Err(e) = self.g.kv_step(s) {
-                if !e.is::<KvNoRoom>() || !self.make_room(s)? { out[i] = Next::Failed(e); break; }
-            }
-        }
-        let ready: Vec<usize> = (0..slots.len()).filter(|&i| matches!(out[i], Next::Wait) && !self.parked.iter().any(|p| p.slot == slots[i])).collect();
-        // An image prompt's positions are offset from its rows, which the shared forwards do not know.
-        let (lone, rows): (Vec<usize>, Vec<usize>) = ready.into_iter().partition(|&i| self.g.serial_decode_only() || self.g.slot_shifted(slots[i]));
-        for i in lone {
-            self.g.use_slot(slots[i]);
-            out[i] = Next::Logits(self.g.step(asks[i].id)?);
-        }
-        // From some row count on the GEMM forward of the prefill is faster than the decode step's. With experts 16:
-        // below it the step whose missed experts the CPU runs beside the GPU was faster (Qwen3.6-35B-A3B, RTX 3060).
-        // Dense 4 (Qwen3-4B: 15.9 ms against 17.0), and from 5 rows on the other needs two forwards.
-        let big = self.g.batch_cap() > 0 && rows.len() >= if self.g.is_moe() { 16 } else { 4 };
-        for c in rows.chunks(if big { self.g.batch_cap() } else { step_rows_max() }) {
-            // The forwards read the current slot's RoPE offset, which is 0 for these.
-            self.g.use_slot(slots[c[0]]);
-            let ask: Vec<_> = c.iter().map(|&i| (slots[i], asks[i].id, !asks[i].greedy)).collect();
-            let got = if big { self.g.step_batch(&ask)? } else { self.g.step_rows(&ask)? };
-            for (&i, (t, l)) in c.iter().zip(got) { out[i] = if asks[i].greedy { Next::Token(t) } else { Next::Logits(l) }; }
-        }
-        Ok(out)
-    }
-}
-
 impl<'a> Model for Seq<'a> {
     const SAVES: bool = true;
     fn toks(&self) -> &[u32] { &self.keys }
@@ -383,15 +306,13 @@ impl<'a> Model for Seq<'a> {
         (1..self.core.slots.min(n + 1)).map(|i| Seq::on(self.core.clone(), self.tok, i, self.ctx, self.dims)).collect()
     }
     fn step_batch(slots: &mut [&mut Self], asks: &[Ask]) -> Result<Vec<Next>> {
-        let ids: Vec<usize> = slots.iter().map(|s| s.slot).collect();
-        let r = match slots[0].gpu() { Some(mut g) => g.step(&ids, asks), None => anyhow::bail!("the CPU runs one sequence") };
-        match r {
-            Ok(next) => {
-                for ((s, a), n) in slots.iter_mut().zip(asks).zip(&next) { if matches!(n, Next::Logits(_) | Next::Token(_)) { s.fed(&[a.id]); } }
-                Ok(next)
-            }
-            Err(e) => { for s in slots { s.reset(); } Err(e) }
-        }
+        crate::engine::forward::batch(slots, asks, |slots, asks| {
+            let ids: Vec<usize> = slots.iter().map(|s| s.slot).collect();
+            let Some(mut g) = slots[0].gpu() else { anyhow::bail!("the CPU runs one sequence") };
+            g.step(&ids, asks).map(Some)
+        }, |_, _| unreachable!(), |s, a, n| {
+            if matches!(n, Next::Logits(_) | Next::Token(_)) { s.fed(&[a.id]); }
+        })
     }
     /// Models with a batched forward read the prompts that fit in one of it.
     fn read_batch(slots: &mut [&mut Self], wants: &[Want]) -> Result<Vec<Vec<f32>>> {
@@ -476,6 +397,7 @@ impl<'a> Model for Seq<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::gpu_model::GpuModel;
 
     /// `n` sequences on `g`.
     fn seqs<'a>(g: GpuModel<'a>, m: model::Model<'a>, tok: &'a Tokenizer, n: usize) -> Vec<Seq<'a>> {

@@ -32,7 +32,33 @@ const KEPT: usize = 4;
 
 /// Where the experts of a layer in VRAM are: expert `e` at `up + 256 * at[e]` and `down + 256 * at[e]`.
 #[derive(Default)]
-struct Slots { version: u64, up: u64, down: u64, types: Option<[GgmlType; 2]> }
+struct Slots { ready: bool, version: u64, up: u64, down: u64, types: Option<[GgmlType; 2]> }
+
+/// Every resident pair must be addressable by the same 256-byte offset from both origins.
+/// Keep the old origins when possible so recorded graphs can be reused.
+fn slot_table(at: &[Option<[u64; 2]>], old: [u64; 2]) -> Option<([u64; 2], Vec<i32>)> {
+    let Some(first) = at.iter().flatten().min().copied() else {
+        // Even a new table at version zero needs an explicit miss for every expert.
+        return Some(([0, 0], vec![-1; at.len()]));
+    };
+    let offset = |x: [u64; 2], base: [u64; 2]| {
+        let bytes = x[0].checked_sub(base[0])?;
+        if x[1].checked_sub(base[1])? != bytes || !bytes.is_multiple_of(256) { return None; }
+        i32::try_from(bytes / 256).ok()
+    };
+    let base = if old[0] != 0 && offset(first, old).is_some() { old } else { first };
+    let table = at.iter().map(|x| x.map_or(Some(-1), |x| offset(x, base))).collect::<Option<Vec<_>>>()?;
+    Some((base, table))
+}
+
+#[test]
+fn slot_table_keeps_host_only_layers_queueable() {
+    let old = [1024, 2048];
+    assert_eq!(slot_table(&[None, None], [0, 0]), Some(([0, 0], vec![-1, -1])));
+    assert_eq!(slot_table(&[None, None], old), Some(([0, 0], vec![-1, -1])));
+    assert_eq!(slot_table(&[None, Some([1280, 2304])], old), Some((old, vec![-1, 1])));
+    assert_eq!(slot_table(&[Some(old), Some([1280, 2560])], old), None);
+}
 
 /// Layers that may be due at once. CUDA lets a launch wait once about a thousand are queued, and the GPU may wait for the CPU.
 const DEPTH: usize = 16;
@@ -141,20 +167,15 @@ impl Ahead {
         for (il, l) in self.layers.iter_mut().enumerate() {
             let Some(l) = l else { continue };
             let t = super::lock(&l.table);
-            if t.version == l.slots.version { continue; }
+            if l.slots.ready && t.version == l.slots.version { continue; }
             let at: Vec<Option<[u64; 2]>> = t.exps.iter().map(|x| x.map(|x| [dev.tensor(x[0]).ptr, dev.tensor(x[1]).ptr])).collect();
-            let first = at.iter().flatten().min().copied();
-            // Both matrices of an expert are in one slot, and all slots of a layer have the same shape.
-            let even = |x: &[u64; 2], f: [u64; 2]| x[1].wrapping_sub(x[0]) == f[1].wrapping_sub(f[0]) && (x[0] - f[0]).is_multiple_of(256) && (x[0] - f[0]) / 256 <= i32::MAX as u64;
-            // The origin stays while it can, since the recordings contain it.
             let old = [l.slots.up, l.slots.down];
-            let first = first.map(|f| if old[0] != 0 && old[0] <= f[0] && even(&f, old) { old } else { f });
             l.slots = Slots { version: t.version, ..Slots::default() };
-            let Some(f) = first.filter(|&f| at.iter().flatten().all(|x| even(x, f))) else { continue };
-            let types = t.exps.iter().flatten().next().map(|x| [dev.tensor(x[0]).ty, dev.tensor(x[1]).ty]);
-            (l.slots.up, l.slots.down, l.slots.types) = (f[0], f[1], types);
-            let table: Vec<i32> = at.iter().map(|x| x.map_or(-1, |x| ((x[0] - f[0]) / 256) as i32)).collect();
+            let Some(([up, down], table)) = slot_table(&at, old) else { continue };
+            l.slots.types = t.exps.iter().flatten().next().map(|x| [dev.tensor(x[0]).ty, dev.tensor(x[1]).ty]);
+            (l.slots.up, l.slots.down) = (up, down);
             dev.parts[l.card].be.put(&table, &self.cards[l.card].as_ref().unwrap().table, il * self.shape.n_expert)?;
+            l.slots.ready = true;
         }
         Ok(())
     }
@@ -192,8 +213,8 @@ impl Ahead {
         Ok(())
     }
 
-    /// Whether layer `il` can be queued without the CPU.
-    pub fn takes(&self, il: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.slots.types.is_some()) }
+    /// Whether layer `il` can be queued with GPU routing.
+    pub fn takes(&self, il: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.slots.ready) }
 
     fn at(&self, il: usize) -> (&Queued, &Card) {
         let l = self.layers[il].as_ref().unwrap();
@@ -241,14 +262,15 @@ impl Ahead {
     /// Returns where the sums are, a row for each token.
     pub fn experts(&self, be: &dyn Backend, il: usize, input: u64, act: impl Fn(u64, usize) -> Result<()>) -> Result<u64> {
         let ((l, c), s, k, n) = (self.at(il), &self.shape, self.shape.n_used, self.n);
-        let [up, down] = l.slots.types.unwrap();
         let p = |i: usize| c.picks.addr() + (4 * i * k * n) as u64;
         let [sum, y, h, h_q, x_q] = s.work(n).0.map(|w| c.work.addr() + 4 * w as u64);
-        be.quant_xq(input, s.input, s.input, n, x_q)?;
-        be.moe_gemv(up, s.hidden, s.input, l.slots.up, 256, p(2), n * k, input, s.input, k, h, None, x_q)?;
-        act(h, n * k * s.hidden)?;
-        be.quant_xq(h, s.hidden, s.hidden, n * k, h_q)?;
-        be.moe_gemv(down, s.output, s.hidden, l.slots.down, 256, p(2), n * k, h, s.hidden, 1, y, None, h_q)?;
+        if let Some([up, down]) = l.slots.types {
+            be.quant_xq(input, s.input, s.input, n, x_q)?;
+            be.moe_gemv(up, s.hidden, s.input, l.slots.up, 256, p(2), n * k, input, s.input, k, h, None, x_q)?;
+            act(h, n * k * s.hidden)?;
+            be.quant_xq(h, s.hidden, s.hidden, n * k, h_q)?;
+            be.moe_gemv(down, s.output, s.hidden, l.slots.down, 256, p(2), n * k, h, s.hidden, 1, y, None, h_q)?;
+        }
         be.memset(&Buf::new(sum, 4 * n * s.output, ()))?;
         be.moe_combine(sum, y, p(3), k, 0, 0, l.mail.1, s.mailbox(n)[1], c.step.addr(), p(2), s.output, n)?;
         Ok(sum)

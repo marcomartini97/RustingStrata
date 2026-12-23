@@ -1,5 +1,7 @@
 //! Keep Nano's recurrent state on CUDA or Vulkan when every projection of the layer is resident.
 //! Only the normalized input and projected output cross PCIe per layer.
+#[cfg(test)]
+use crate::experts::dispatch::Device;
 use super::*;
 use crate::{
     engine::kv::CardState,
@@ -1953,25 +1955,20 @@ impl GpuPipe {
     /// Whether every GPU of the model runs EXL3 experts.
     pub(super) fn runs_exl3(&self) -> bool { self.parts.iter().flatten().all(|p| p.experts.runs_exl3()) }
 
+}
+
+impl crate::experts::dispatch::Device for GpuPipe {
     /// The GPU of layer `il`, what its experts use there, and their inputs for `n` tokens, which `router_input` left.
     fn experts_of<'d>(&mut self, dev: &'d dev::Dev, il: usize, s: &Shape, n: usize) -> (&'d dyn Backend, &mut card::Card, u64) {
         let card = self.layer_card[il];
         let p = self.parts[card].as_mut().unwrap();
         (&*dev.parts[card].be, &mut p.experts, p.io.addr() + (4 * n * s.n_expert) as u64)
     }
-    /// Queue experts of a chunk of `n` tokens on layer `il`'s GPU. True if it has sums for `finish_moe`.
-    pub(super) fn run_experts(&mut self, dev: &dev::Dev, il: usize, x: &Experts, jobs: &[card::Job], n: usize) -> Result<bool> {
-        let (be, card, input) = self.experts_of(dev, il, &x.shape, n);
-        card.chunk(dev, be, &x.shape, x.types(), jobs, input, n)
-    }
-    /// `run_experts` for one token.
-    pub(super) fn run_token(&mut self, dev: &dev::Dev, il: usize, x: &Experts, experts: &[(card::Held, f32)]) -> Result<()> {
-        let (be, card, input) = self.experts_of(dev, il, &x.shape, 1);
-        card.token(dev, be, &x.shape, experts, input)
-    }
+}
 
+#[cfg(test)]
+impl GpuPipe {
     /// The weighted sums that `run` leaves on the GPU, for inputs from the host.
-    #[cfg(test)]
     pub(super) fn sums_of(&mut self, dev: &dev::Dev, il: usize, x: &Experts, latent: &[f32], run: impl FnOnce(&mut Self) -> Result<()>) -> Result<Vec<f32>> {
         let (be, n) = (&*dev.parts[self.layer_card[il]].be, latent.len() / LAT);
         self.ensure(dev, n, x.shape.n_expert)?;
@@ -1992,7 +1989,7 @@ fn cuda_expert_formats_match_cpu() -> Result<()> {
     let (nrows, cols) = (256, 768);
     for ty in [MXFP4, NVFP4, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2K, Q3K, Q4K, Q5K, Q6K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
         Q2_0, TQ1_0, TQ2_0, PTQ1_0] {
-        ensure!(ungated::on_gpu(ty), "{ty:?}");
+        ensure!(crate::experts::ungated::on_gpu(ty), "{ty:?}");
         let w = crate::cpu_moe::fused::sample(ty, nrows, cols);
         let mut plain = vec![0f32; nrows * cols];
         for (y, b) in plain.chunks_exact_mut(cols).zip(w.chunks_exact(ty.row_bytes(cols as u64))) { crate::quant::dequant_row(ty, b, y); }

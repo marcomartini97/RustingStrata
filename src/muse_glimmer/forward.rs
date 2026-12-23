@@ -391,14 +391,14 @@ impl<'a> MuseModel<'a> {
         let kvw = nkv * hd;
         let angles = rope_table(p0, nt, hd, cfg.rope_base);
         let mut tmp_n = vec![0f32; n];
-        for il in 0..cfg.n_layer {
+        crate::engine::forward::host(0..cfg.n_layer, |il| {
             let l = &self.layers[il];
             // pre-attention norm
             let mut nrm = vec![0f32; nt * n];
             nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, xi)| rms_norm_w(xi, &l.attn_norm, eps, o));
             let [mut q, mut k, v, mut gate] = project([l.wq, l.wk, l.wv, l.wgate], &nrm, nt, verify);
             // Q/K norm per head, then NORM rope on local layers.
-            let roped = cfg.rope[il];
+            let roped = self.cfg.rope[il];
             let mut tmp = vec![0f32; hd];
             for t in 0..nt {
                 let row = &angles[t * (hd / 2)..(t + 1) * (hd / 2)];
@@ -444,7 +444,7 @@ impl<'a> MuseModel<'a> {
             if capture && self.capture_layers.contains(&il) {
                 for t in 0..nt { chunk_feats[t].extend_from_slice(&x[t * n..(t + 1) * n]); }
             }
-        }
+        });
         if capture { self.pending_feats.extend(chunk_feats); }
         // A verification batch can roll back to the anchor. Trim only committed rows.
         if want != Want::All { self.trim_cache(); }
@@ -532,7 +532,7 @@ impl<'a> MuseModel<'a> {
             .collect();
         let mut tmp_n = vec![0f32; n];
 
-        for il in 0..cfg.n_layer {
+        crate::engine::forward::host(0..cfg.n_layer, |il| {
             let roped = cfg.rope[il];
             // Pre-attention norm + batched Q, K, V, Gate projections (weights read ONCE for all B tokens).
             let (mut q, mut k, v, mut gate) = {
@@ -624,7 +624,7 @@ impl<'a> MuseModel<'a> {
                 }
             }
             x = xn;
-        }
+        });
 
         for s in slots.iter_mut() {
             s.trim_cache();
@@ -641,16 +641,12 @@ impl<'a> MuseModel<'a> {
     /// `flush` runs after every forwarded chunk when layer capture is enabled, so a drafter can
     /// consume captured features without holding the whole prompt in memory.
     pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
-        let Some((last, head)) = seq.split_last() else { return Vec::new() };
-        let chunk: usize = crate::engine::chunk(256);
-        for c in head.chunks(chunk) {
-            self.forward_seq(c, Want::None);
-            crate::term::prefilled(c.len());
+        crate::engine::forward::prompt(seq, crate::engine::chunk(256), crate::engine::forward::Tail::Separate, |c, part| {
+            let rows = self.forward_seq(c, if part.last { Want::Last } else { Want::None });
+            if !part.last { crate::term::prefilled(c.len()); }
             if !self.capture_layers.is_empty() { flush(self); }
-        }
-        let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
-        if !self.capture_layers.is_empty() { flush(self); }
-        logits
+            rows.into_iter().next().unwrap_or_default()
+        })
     }
 
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {

@@ -618,7 +618,7 @@ impl<'a> RaonModel<'a> {
         } else {
             Vec::with_capacity(self.capture_layers.len() * flat.len())
         };
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             let t0 = std::time::Instant::now();
             let (cur, post, h_res) = self.hc_pre(&flat, &self.layers[il].hc_attn);
             rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut normed);
@@ -646,7 +646,7 @@ impl<'a> RaonModel<'a> {
                 feat.extend_from_slice(&flat);
             }
             t_hc += (t1.duration_since(t0) + t3.duration_since(t2) + t4.elapsed()).as_secs_f64() * 1e3;
-        }
+        });
         if !self.capture_layers.is_empty() {
             self.pending_feats.push(feat);
         }
@@ -698,11 +698,7 @@ impl<'a> RaonModel<'a> {
             (0..nt).map(|_| Vec::with_capacity(self.capture_layers.len() * hc * n)).collect()
         };
 
-        let mut flats: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0.0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            emb.repeat(hc)
-        }).collect();
+        let mut flats = crate::engine::forward::embeddings(&self.tok_embd, toks, hc);
 
         let grouped = |gs: &[Mat<'a>], x: &[f32], nh: usize, w: usize| -> Vec<f32> {
             if nt < nh {
@@ -720,7 +716,7 @@ impl<'a> RaonModel<'a> {
             y
         };
 
-        for il in 0..self.cfg.n_layer {
+        crate::engine::forward::host(0..self.cfg.n_layer, |il| {
             // 1. Batched hc_attn pre + attn_norm
             let flat_refs: Vec<&[f32]> = flats.iter().map(Vec::as_slice).collect();
             let hc_mix_all = matvec_rows(&self.layers[il].hc_attn.f, &flat_refs);
@@ -909,7 +905,7 @@ impl<'a> RaonModel<'a> {
                     chunk_feats[t].extend_from_slice(&flats[t]);
                 }
             }
-        }
+        });
         if !self.capture_layers.is_empty() {
             self.pending_feats.extend(chunk_feats);
         }
