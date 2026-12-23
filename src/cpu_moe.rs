@@ -18,6 +18,8 @@ pub(crate) mod mxfp4;
 #[cfg_attr(not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni")), allow(dead_code))]
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod iq_moe;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+pub(crate) mod fused;
 
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
 #[derive(Clone)]

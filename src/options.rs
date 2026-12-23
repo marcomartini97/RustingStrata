@@ -30,7 +30,7 @@ pub struct Engine {
     /// The default where a GPU works: fails instead of falling back to the CPU. Taken for older scripts.
     #[arg(long, hide = true)]
     pub gpu: bool,
-    /// Copy the weights into anonymous RAM when they fit with 6 GiB to spare, pinned for CUDA when possible; `off`
+    /// Copy the weights into anonymous RAM when they fit with 4 GiB to spare, pinned for CUDA when possible; `off`
     /// keeps them mapped from the file. A separate n-gram table always stays mapped.
     #[arg(long, value_name = "on|off", hide_possible_values = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "on", overrides_with = "arena")]
     pub arena: bool,

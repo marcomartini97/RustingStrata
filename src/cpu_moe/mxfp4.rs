@@ -6,14 +6,7 @@ use super::{Q8K, avx2, quantize_q8k};
 use rayon::prelude::*;
 use std::arch::x86_64::*;
 
-#[cfg(any(
-    test,
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vnni"
-    ))
-))]
+#[cfg(test)]
 #[repr(C, align(64))]
 struct Block<const T: usize> {
     // Eight runs of four activation bytes per token, in VNNI lane order.
@@ -22,14 +15,7 @@ struct Block<const T: usize> {
     scale: [f32; T],
 }
 
-#[cfg(any(
-    test,
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vnni"
-    ))
-))]
+#[cfg(test)]
 fn pack<const T: usize>(inputs: &[&[Q8K]], blocks: usize) -> Vec<Block<T>> {
     (0..blocks)
         .map(|i| {
@@ -54,7 +40,7 @@ fn pack<const T: usize>(inputs: &[&[Q8K]], blocks: usize) -> Vec<Block<T>> {
         .collect()
 }
 
-const SCALES: [f32; 256] = {
+pub(super) const SCALES: [f32; 256] = {
     let mut scales = [0.; 256];
     let mut i = 0;
     while i < 256 {
@@ -64,14 +50,7 @@ const SCALES: [f32; 256] = {
     scales
 };
 
-#[cfg(any(
-    test,
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vnni"
-    ))
-))]
+#[cfg(test)]
 pub(crate) const TILE: usize = if cfg!(all(
     target_feature = "avx512f",
     target_feature = "avx512bw",
@@ -82,14 +61,7 @@ pub(crate) const TILE: usize = if cfg!(all(
     8
 };
 
-#[cfg(any(
-    test,
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vnni"
-    ))
-))]
+#[cfg(test)]
 #[inline(always)]
 fn dot8(row: &[u8], x: &[Block<8>]) -> [f32; 8] {
     unsafe {
@@ -190,14 +162,7 @@ fn dot16<const R: usize>(rows: &[u8], stride: usize, x: &[Block<16>]) -> [[f32; 
 }
 
 /// Project a run of tokens through one expert, returning token-major rows.
-#[cfg(any(
-    test,
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vnni"
-    ))
-))]
+#[cfg(test)]
 pub(crate) fn project(data: &[u8], rows: usize, scale: f32, inputs: &[&[Q8K]], out: &mut [f32]) {
     let stride = data.len() / rows;
     for (xs, dst) in inputs.chunks(TILE).zip(out.chunks_mut(rows * TILE)) {

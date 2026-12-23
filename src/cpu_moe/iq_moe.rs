@@ -16,7 +16,8 @@ use super::mxfp4::{
     target_feature = "avx512bw",
     target_feature = "avx512vnni"
 ))]
-use super::{Q8K, avx2, quantize_q8k, quantize_q8k_block};
+use super::{Q8K, quantize_q8k, quantize_q8k_block};
+use super::avx2;
 use crate::quant::GgmlType;
 #[cfg(all(
     target_feature = "avx512f",
@@ -33,10 +34,72 @@ use rayon::prelude::*;
 use std::arch::x86_64::*;
 
 pub(crate) fn supports_fused(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::MXFP4 | GgmlType::IQ3XXS | GgmlType::IQ2XS | GgmlType::IQ2XXS
-    )
+    #[cfg(all(target_feature = "fma", target_feature = "f16c"))]
+    return super::fused::supports(ty);
+    #[cfg(not(all(target_feature = "fma", target_feature = "f16c")))]
+    matches!(ty, GgmlType::MXFP4)
+}
+
+/// Whether a format has the AVX-512 kernels of this file (or of `mxfp4`).
+fn wide(ty: GgmlType) -> bool {
+    cfg!(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "bmi2"
+    )) && matches!(ty, GgmlType::MXFP4 | GgmlType::IQ3XXS | GgmlType::IQ2XS | GgmlType::IQ2XXS)
+}
+
+/// The most tokens of a job, and the multiple of them it runs best.
+pub(crate) const MAX_JOB: usize = if cfg!(target_feature = "avx512vnni") { 128 } else { 64 };
+pub(crate) const TILE: usize = if cfg!(target_feature = "avx512vnni") { 16 } else { 8 };
+
+/// A thread's buffers for `run_expert`.
+#[cfg(all(target_feature = "fma", target_feature = "f16c"))]
+pub(crate) struct Scratch {
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "bmi2"
+    ))]
+    wide: mxfp4::ExpertScratch,
+    any: super::fused::Scratch,
+}
+
+#[cfg(all(target_feature = "fma", target_feature = "f16c"))]
+impl Scratch {
+    pub(crate) fn new(lat: usize, ff: usize) -> Self {
+        let _ = (lat, ff);
+        Self {
+            #[cfg(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "bmi2"
+            ))]
+            wide: mxfp4::ExpertScratch::new(lat, ff),
+            any: Default::default(),
+        }
+    }
+}
+
+/// One expert's `up`, activation and `down` for up to `MAX_JOB` tokens, with the best kernels for its formats.
+#[cfg(all(target_feature = "fma", target_feature = "f16c"))]
+pub(crate) fn run_expert(
+    (up_ty, up, up_scale): (GgmlType, &[u8], f32), (down_ty, down, down_scale): (GgmlType, &[u8], f32),
+    (lat, ff): (usize, usize), inputs: &[&[super::Q8K]], scratch: &mut Scratch, out: &mut [f32],
+) {
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "bmi2"
+    ))]
+    if wide(up_ty) && wide(down_ty) {
+        return run_expert_fused_any(up_ty, up, up_scale, down_ty, down, down_scale, lat, ff, inputs, &mut scratch.wide, out);
+    }
+    super::fused::run((up_ty, up, up_scale), (down_ty, down, down_scale), (lat, ff), inputs, &mut scratch.any, out);
 }
 
 #[inline(always)]
@@ -1196,8 +1259,12 @@ pub(crate) fn decode_experts_any(
     ff: usize,
     weights: &[(&[u8], f32, &[u8], f32)],
 ) -> Option<Vec<f32>> {
-    if up_ty == GgmlType::MXFP4 && down_ty == GgmlType::MXFP4 {
+    if up_ty == GgmlType::MXFP4 && down_ty == GgmlType::MXFP4 && avx2::has_avx512_tq() {
         return mxfp4::decode_experts(x, ff, weights);
+    }
+    #[cfg(all(target_feature = "fma", target_feature = "f16c"))]
+    if !(wide(up_ty) && wide(down_ty)) {
+        return super::fused::decode(up_ty, down_ty, x, ff, weights);
     }
     #[cfg(not(all(
         target_feature = "avx512f",
@@ -1206,7 +1273,7 @@ pub(crate) fn decode_experts_any(
         target_feature = "bmi2"
     )))]
     {
-        let _ = (up_ty, down_ty, x, ff, weights);
+        let _ = (x, ff, weights);
         return None;
     }
     #[cfg(all(
@@ -1330,15 +1397,10 @@ pub(crate) fn decode_experts_any(
     }
 }
 
-#[cfg(all(
-    test,
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vnni",
-    target_feature = "bmi2"
-))]
+#[cfg(all(test, target_feature = "fma", target_feature = "f16c"))]
 mod tests {
     use super::*;
+    use super::super::{Q8K, quantize_q8k};
 
     fn make_weights(ty: GgmlType, rows: usize, cols: usize, seed0: u64) -> Vec<u8> {
         let stride = ty.row_bytes(cols as u64);
@@ -1422,21 +1484,23 @@ mod tests {
             (GgmlType::IQ2XS, GgmlType::IQ2XS),
             (GgmlType::IQ2XXS, GgmlType::IQ3XXS),
         ];
-        let mut scratch = ExpertScratch::new(lat, ff);
+        let mut scratch = Scratch::new(lat, ff);
+        let mut narrow = super::super::fused::Scratch::default();
         for (idx, &(up_ty, down_ty)) in pairs.iter().enumerate() {
             let up = make_weights(up_ty, ff, lat, 101 + idx as u64 * 17);
             let down = make_weights(down_ty, lat, ff, 907 + idx as u64 * 31);
             let exact = exact_expert(up_ty, &up, 0.85, down_ty, &down, 1.15, lat, ff, &xs);
             for n in [1, 2, 3, 5, 8, 9, 15, 16, 17, 32, 35] {
                 let mut got = vec![0f32; n * lat];
-                run_expert_fused_any(
-                    up_ty, &up, 0.85, down_ty, &down, 1.15, lat, ff, &refs[..n], &mut scratch, &mut got,
-                );
+                run_expert((up_ty, &up, 0.85), (down_ty, &down, 1.15), (lat, ff), &refs[..n], &mut scratch, &mut got);
                 let rel = rms_rel(&got, &exact[..n * lat]);
                 assert!(
                     rel < 0.015,
                     "prefill ({up_ty:?},{down_ty:?}) n={n}: rel RMS = {rel}"
                 );
+                super::super::fused::run((up_ty, &up, 0.85), (down_ty, &down, 1.15), (lat, ff), &refs[..n], &mut narrow, &mut got);
+                let rel = rms_rel(&got, &exact[..n * lat]);
+                assert!(rel < 0.015, "AVX2 prefill ({up_ty:?},{down_ty:?}) n={n}: rel RMS = {rel}");
             }
             let dec = decode_experts_any(
                 up_ty,
@@ -1445,13 +1509,21 @@ mod tests {
                 ff,
                 &[(&up, 0.85, &down, 1.15), (&up, 0.85, &down, 1.15)],
             )
-            .expect("decode_experts_any");
+            ;
+            assert!(dec.is_some() || !(wide(up_ty) && wide(down_ty)));
+            let Some(dec) = dec else { continue };
             let rel0 = rms_rel(&dec[..lat], &exact[..lat]);
             let rel1 = rms_rel(&dec[lat..], &exact[..lat]);
             assert!(rel0 < 0.015 && rel1 < 0.015, "decode ({up_ty:?},{down_ty:?}): rel={rel0}/{rel1}");
         }
     }
 
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "bmi2"
+    ))]
     #[test]
     fn decode_tile_q8k_matches_avx2_z() {
         let cols = 768;
@@ -1471,6 +1543,12 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "bmi2"
+    ))]
     #[test]
     #[ignore]
     fn bench_iq_kernels() {

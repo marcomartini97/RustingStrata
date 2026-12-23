@@ -511,24 +511,11 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Formats whose experts the GPU can run: the EXL3 ones, and those with GPU kernels that read int8 activations.
 fn gpu_expert_ty(ty: crate::quant::GgmlType) -> bool {
-    use crate::quant::GgmlType;
-    matches!(
-        ty,
-        GgmlType::MXFP4
-            | GgmlType::IQ3XXS
-            | GgmlType::IQ2XS
-            | GgmlType::IQ2XXS
-            | GgmlType::IQ3S
-            | GgmlType::IQ2S
-            | GgmlType::IQ4XS
-            | GgmlType::IQ4NL
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Q8_0
-            | GgmlType::EXL3
-    )
+    use crate::quant::GgmlType::*;
+    matches!(ty, MXFP4 | NVFP4 | IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | IQ4NL | Q2K | Q3K | Q4K | Q5K | Q6K
+        | Q8_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q2_0 | TQ1_0 | TQ2_0 | PTQ1_0 | EXL3)
 }
 
 fn nemo_prof_enabled() -> bool {
@@ -1248,6 +1235,19 @@ fn route(logits: &[f32], bias: &[f32], cfg: &Config) -> Vec<(usize, f32)> {
         .map(|i| (i, sigmoid(logits[i]) * cfg.scale / sum))
         .collect()
 }
+/// Experts' matrices in the RAM cache, some still being read from disk.
+#[derive(Clone, Copy)]
+struct Copies<'c>(&'c [(&'c [u8], Option<&'c std::sync::atomic::AtomicU32>)]);
+impl Copies<'_> {
+    /// Matrix `i`, once it is there.
+    fn get<'a>(&self, i: usize) -> &'a [u8] {
+        let (data, pending) = self.0[i];
+        if let Some(p) = pending { crate::experts::host::wait(p); }
+        // SAFETY: `cpu_rows` pins the copies until it returns, and no matrix over them outlives it.
+        unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) }
+    }
+}
+
 impl<'a> Moe<'a> {
     fn project_inputs(&self, x: &[f32], cfg: &Config) -> (Vec<f32>, Vec<f32>) {
         let n = x.len() / D;
@@ -1328,44 +1328,22 @@ impl<'a> Moe<'a> {
         routes: &[(usize, f32)],
         order: &[usize],
         cfg: &Config,
-        cached: bool,
+        cached: Option<Copies>,
         out_buf: &mut Vec<f32>,
     ) -> bool {
         if self.up.ty == crate::quant::GgmlType::EXL3 && self.down.ty == self.up.ty {
-            return self.grouped_exl3(latent, routes, order, cfg, cached, out_buf);
+            return self.grouped_exl3(latent, routes, order, cfg, cached.is_some(), out_buf);
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c")))]
         {
             let _ = (latent, routes, order, cfg, cached, out_buf);
             false
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
         {
-            let supported = if cfg!(all(
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vnni",
-                target_feature = "bmi2"
-            )) {
-                crate::cpu_moe::iq_moe::supports_fused(self.up.ty)
-                    && crate::cpu_moe::iq_moe::supports_fused(self.down.ty)
-            } else {
-                use crate::quant::GgmlType;
-                self.up.ty == GgmlType::MXFP4 && self.down.ty == GgmlType::MXFP4
-            };
-            let min_tok = if cfg!(all(
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vnni",
-                target_feature = "bmi2"
-            )) {
-                2
-            } else {
-                32
-            };
-            if latent.len() < min_tok * LAT
-                || cached
-                || !supported
+            use crate::cpu_moe::iq_moe::{self, MAX_JOB, Scratch, TILE};
+            let supported = iq_moe::supports_fused(self.up.ty) && iq_moe::supports_fused(self.down.ty);
+            if latent.len() < 2 * LAT || !supported
             {
                 return false;
             }
@@ -1384,25 +1362,17 @@ impl<'a> Moe<'a> {
                 out_buf.resize(need, 0.);
             }
             let out = &mut out_buf[..need];
-            #[cfg(all(
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vnni"
-            ))]
             {
-                #[cfg(not(target_feature = "bmi2"))]
-                use crate::cpu_moe::mxfp4::run_expert_fused;
-                use crate::cpu_moe::mxfp4::{ExpertScratch, MAX_FUSED};
-                let mut jobs: Vec<(&[usize], usize)> = Vec::new();
+                let mut jobs: Vec<(&[usize], usize, usize)> = Vec::new();
                 let mut off = 0usize;
-                for run in order.chunk_by(|&a, &b| routes[a].0 == routes[b].0) {
-                    // Split very hot experts evenly up to MAX_FUSED so DRAM reads stay minimal
+                for (k, run) in order.chunk_by(|&a, &b| routes[a].0 == routes[b].0).enumerate() {
+                    // Split very hot experts evenly up to MAX_JOB so DRAM reads stay minimal
                     // without creating a single-thread straggler tail.
-                    let pieces = run.len().div_ceil(MAX_FUSED);
+                    let pieces = run.len().div_ceil(MAX_JOB);
                     // Only the last job should pay for a partial SIMD tile.
-                    let chunk_len = run.len().div_ceil(pieces).next_multiple_of(16);
+                    let chunk_len = run.len().div_ceil(pieces).next_multiple_of(TILE).min(MAX_JOB);
                     for ids in run.chunks(chunk_len) {
-                        jobs.push((ids, off));
+                        jobs.push((ids, off, k));
                         off += ids.len() * LAT;
                     }
                 }
@@ -1410,8 +1380,8 @@ impl<'a> Moe<'a> {
                 // tail imbalance and Rayon binary-split skew.
                 jobs.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()));
                 thread_local! {
-                    static SCRATCH: std::cell::RefCell<ExpertScratch> =
-                        std::cell::RefCell::new(ExpertScratch::new(LAT, FF));
+                    static SCRATCH: std::cell::RefCell<Scratch> =
+                        std::cell::RefCell::new(Scratch::new(LAT, FF));
                 }
                 #[derive(Clone, Copy)]
                 struct OutPtr(*mut f32);
@@ -1423,10 +1393,10 @@ impl<'a> Moe<'a> {
                     let out_ptr = out_ptr;
                     SCRATCH.with(|cell| {
                         let mut scratch = cell.borrow_mut();
-                        let mut xs_buf: [&[crate::cpu_moe::Q8K]; MAX_FUSED] = [&[]; MAX_FUSED];
+                        let mut xs_buf: [&[crate::cpu_moe::Q8K]; MAX_JOB] = [&[]; MAX_JOB];
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(ids, dst_off)) = jobs.get(idx) else {
+                            let Some(&(ids, dst_off, nth)) = jobs.get(idx) else {
                                 break;
                             };
                             let dst = unsafe {
@@ -1436,74 +1406,19 @@ impl<'a> Moe<'a> {
                                 )
                             };
                             let e = routes[ids[0]].0;
-                            let up = self.up.expert_host(e, cfg.n_expert);
-                            let down = self.down.expert_host(e, cfg.n_expert);
+                            let mut up = self.up.expert_host(e, cfg.n_expert);
+                            let mut down = self.down.expert_host(e, cfg.n_expert);
+                            if let Some(copies) = cached {
+                                (up.data, down.data) = (copies.get(nth), copies.get(copies.0.len() / 2 + nth));
+                            }
                             for (k, &i) in ids.iter().enumerate() {
                                 xs_buf[k] = input(i);
                             }
                             let xs = &xs_buf[..ids.len()];
-                            #[cfg(target_feature = "bmi2")]
-                            crate::cpu_moe::iq_moe::run_expert_fused_any(
-                                up.ty,
-                                up.data,
-                                up.scale,
-                                down.ty,
-                                down.data,
-                                down.scale,
-                                LAT,
-                                FF,
-                                xs,
-                                &mut scratch,
-                                dst,
-                            );
-                            #[cfg(not(target_feature = "bmi2"))]
-                            run_expert_fused(
-                                up.data,
-                                up.scale,
-                                down.data,
-                                down.scale,
-                                LAT,
-                                FF,
-                                xs,
-                                &mut scratch,
-                                dst,
-                            );
+                            iq_moe::run_expert((up.ty, up.data, up.scale), (down.ty, down.data, down.scale), (LAT, FF), xs, &mut scratch, dst);
                         }
                     });
                 });
-                return true;
-            }
-            #[cfg(not(all(
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vnni"
-            )))]
-            {
-                use crate::cpu_moe::mxfp4::{TILE, project};
-                let mut rest = out;
-                let mut jobs = Vec::new();
-                for run in order.chunk_by(|&a, &b| routes[a].0 == routes[b].0) {
-                    for ids in run.chunks(TILE) {
-                        let (dst, tail) = rest.split_at_mut(ids.len() * LAT);
-                        rest = tail;
-                        jobs.push((ids, dst));
-                    }
-                }
-                jobs.into_par_iter().for_each_init(
-                    || vec![0.; TILE * FF],
-                    |scratch, (ids, dst)| {
-                        let e = routes[ids[0]].0;
-                        let up = self.up.expert_host(e, cfg.n_expert);
-                        let down = self.down.expert_host(e, cfg.n_expert);
-                        let xs: Vec<_> = ids.iter().map(|&i| input(i)).collect();
-                        let a = &mut scratch[..ids.len() * FF];
-                        project(up.data, FF, up.scale, &xs, a);
-                        activate(a);
-                        let aq = crate::cpu_moe::quantize_q8k(a);
-                        let acts: Vec<_> = aq.chunks_exact(FF / 256).collect();
-                        project(down.data, LAT, down.scale, &acts, dst);
-                    },
-                );
                 true
             }
         }
@@ -1660,7 +1575,7 @@ impl<'a> Moe<'a> {
                 .collect::<Vec<_>>()
         };
         let fallback_b;
-        let b: &[f32] = if self.grouped(latent, &routes, &order, cfg, cached.is_some(), out_buf) {
+        let b: &[f32] = if self.grouped(latent, &routes, &order, cfg, cached.as_ref().map(|(copies, _)| Copies(copies)), out_buf) {
             &out_buf[..order.len() * LAT]
         } else {
             let mut a = if latent.len() == LAT {
@@ -1736,16 +1651,14 @@ impl<'a> Moe<'a> {
             *out = y;
             return &out[..len];
         }
-        if self.grouped(latent, routes, order, cfg, host.is_some(), out) {
-            return &out[..len];
-        }
-        // By position in `order`, the number of its expert among the distinct ones.
         let mut experts: Vec<usize> = Vec::new();
+        // By position in `order`, the number of its expert among the distinct ones.
         let at: Vec<usize> = order.iter().map(|&i| {
             let e = routes[i].0;
             if experts.last() != Some(&e) { experts.push(e); }
             experts.len() - 1
         }).collect();
+        // Both matrices of every distinct expert: all `up`, then all `down`. Held until this function returns.
         let cached = host.map(|cache| {
             let few = latent.len() <= 8 * LAT;
             let keep: Vec<bool> = experts.iter().map(|&e| few || lookup.is_some_and(|t| t.hot(il, e))).collect();
@@ -1753,15 +1666,13 @@ impl<'a> Moe<'a> {
                 .flat_map(|m| experts.iter().map(|&e| m.expert_host(e, cfg.n_expert).data)).collect();
             cache.fetch(&data, &keep.repeat(2))
         });
+        if self.grouped(latent, routes, order, cfg, cached.as_ref().map(|(copies, _)| Copies(copies)), out) {
+            return &out[..len];
+        }
         let gather = |m: Mat<'a>, side: usize| -> Vec<Mat<'a>> {
             order.iter().zip(&at).map(|(&i, &k)| {
                 let mut a = m.expert_host(routes[i].0, cfg.n_expert);
-                if let Some((copies, _)) = &cached {
-                    let (data, pending) = copies[side * experts.len() + k];
-                    if let Some(p) = pending { crate::experts::host::wait(p); }
-                    // SAFETY: `cached` pins the copy until this function returns, and no matrix outlives it.
-                    a.data = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-                }
+                if let Some((copies, _)) = &cached { a.data = Copies(copies).get(side * experts.len() + k); }
                 a
             }).collect()
         };
@@ -1854,7 +1765,9 @@ impl<'a> Model<'a> {
         let exl3 = moes.iter().any(|(_, m)| m.up.ty == crate::quant::GgmlType::EXL3);
         let vram = moes.iter().all(|(_, m)| fits(m)) && self.pipe.as_ref().is_some_and(|p| !exl3 || p.lock().unwrap().runs_exl3());
         let stacks = moes.iter().map(|(il, m)| m.stack(*il, self.layer_card[*il])).collect();
-        if vram && g.moe.pin && self.host.is_none() {
+        if vram && g.moe.pin && g.anon_spans().is_empty() {
+            crate::say!("NemoChonk: --pin does not speed up the copies to the GPU here: that needs the model in the arena (--arena on, and enough free RAM)");
+        } else if vram && g.moe.pin && self.host.is_none() {
             let t = std::time::Instant::now();
             self.locked = mat::lock_host(g.anon_spans()).map(std::sync::Arc::new);
             if self.locked.is_some() { crate::say!("NemoChonk: RAM locked for direct copies to the GPU in {:.1} s", t.elapsed().as_secs_f32()); }

@@ -1401,7 +1401,7 @@ pub fn convert_safetensors_dflash_to_gguf(
     Ok(())
 }
 
-/// Whether the file fits in anonymous memory with 6 GiB to spare. Anonymous memory can be pinned for the GPU, which then reads some missed
+/// Whether the file fits in anonymous memory with `ARENA_SPARE` left over. Anonymous memory can be pinned for the GPU, which then reads some missed
 /// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
 fn arena_wanted(len: usize) -> bool { arena_fits(len, "this file") }
 
@@ -1431,7 +1431,7 @@ fn arena_fits(len: usize, what: &str) -> bool {
 }
 
 /// RAM the arena leaves to the page cache, the engine's own buffers and the other programs.
-const ARENA_SPARE: usize = 6 << 30;
+const ARENA_SPARE: usize = 4 << 30;
 
 fn arena_fits_in(len: usize, free: usize) -> bool { len.checked_add(ARENA_SPARE).is_some_and(|n| n <= free) }
 
@@ -1517,8 +1517,8 @@ mod tests {
     #[test]
     fn arena_leaves_its_spare() {
         let g = 1usize << 30;
-        assert!(arena_fits_in(10 * g, 16 * g));
-        assert!(!arena_fits_in(10 * g + 1, 16 * g));
+        assert!(arena_fits_in(12 * g, 16 * g));
+        assert!(!arena_fits_in(12 * g + 1, 16 * g));
         // DeepSeek-V4.1-Flash-1214 IQ2_XXS: 139 GB besides the n-gram table, 56 GB available.
         assert!(!arena_fits_in(139 * g, 56 * g));
         assert!(!arena_fits_in(usize::MAX, usize::MAX));

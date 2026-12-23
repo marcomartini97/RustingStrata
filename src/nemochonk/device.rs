@@ -2278,48 +2278,46 @@ impl GpuPipe {
     }
 }
 
+/// The products of an expert on the GPU, for one token and for a prompt's tiles, in every format that `gpu_expert_ty` takes.
 #[test]
 #[ignore = "run alone with CUDA"]
-fn cuda_mxfp4_gemv_and_gemm_match_cpu() -> Result<()> {
-    use crate::quant::GgmlType;
+fn cuda_expert_formats_match_cpu() -> Result<()> {
+    use crate::quant::GgmlType::*;
+    crate::settings::update(|s| { (s.gpu, s.backend) = (Some(true), Some("cuda".into())); });
     let dev_mtx = dev::get().context("GPU unavailable")?;
-    let mut dev = dev_mtx.lock().unwrap();
-    anyhow::ensure!(dev.parts[0].be.name() == "cuda", "CUDA only");
+    anyhow::ensure!(dev_mtx.lock().unwrap().parts[0].be.name() == "cuda", "CUDA only");
     let (nrows, cols) = (256, 768);
-    let stride = GgmlType::MXFP4.row_bytes(cols as u64);
-    let mut w: Vec<u8> = (0..nrows * stride)
-        .map(|i| (i * 37 + i / 5) as u8)
-        .collect();
-    for (i, b) in w.chunks_exact_mut(17).enumerate() {
-        b[0] = [118, 121, 123, 125, 119, 122][i % 6];
-    }
-    let id = dev
-        .upload_on(0, &w, GgmlType::MXFP4, nrows, cols, 1.0)
-        .context("MXFP4 upload")?;
-    let m_gpu = Mat {
-        data: &w,
-        ty: GgmlType::MXFP4,
-        rows: nrows,
-        cols,
-        scale: 1.0,
-        cpu: false,
-        gpu: Some(id),
-        expert_stride: 0,
-        nvfp4_scale_off: None,
-    };
-    let m_cpu = Mat { gpu: None, ..m_gpu };
-    drop(dev);
-    for n in [1, 3, 16, 48] {
-        let x: Vec<f32> = (0..n * cols)
-            .map(|i| ((i * 19 % 97) as f32 - 48.0) / 30.0)
-            .collect();
-        let got = rows(&m_gpu, &x);
-        let want = rows(&m_cpu, &x);
-        let err: f32 = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
-        let norm: f32 = want.iter().map(|a| a * a).sum();
-        let rel = (err / norm.max(1e-12)).sqrt();
-        eprintln!("CUDA MXFP4 n={n}: rel RMS = {rel:.6}");
-        ensure!(rel < 0.015, "CUDA MXFP4 mismatch at n={n}: {rel}");
+    for ty in [MXFP4, NVFP4, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2K, Q3K, Q4K, Q5K, Q6K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
+        Q2_0, TQ1_0, TQ2_0, PTQ1_0] {
+        ensure!(super::gpu_expert_ty(ty), "{ty:?}");
+        let w = crate::cpu_moe::fused::sample(ty, nrows, cols);
+        let mut plain = vec![0f32; nrows * cols];
+        for (y, b) in plain.chunks_exact_mut(cols).zip(w.chunks_exact(ty.row_bytes(cols as u64))) { crate::quant::dequant_row(ty, b, y); }
+        let mut dev = dev_mtx.lock().unwrap();
+        let id = dev.upload_on(0, &w, ty, nrows, cols, 1.0).with_context(|| format!("{ty:?} upload"))?;
+        let (ptr, m) = (dev.tensor(id).ptr, Mat { data: &w, ty, rows: nrows, cols, scale: 1.0, cpu: false, gpu: Some(id), expert_stride: 0, nvfp4_scale_off: None });
+        drop(dev);
+        for n in [1, 3, 48] {
+            let x: Vec<f32> = (0..n * cols).map(|i| ((i * 19 % 97) as f32 - 48.0) / 30.0).collect();
+            let want: Vec<f32> = x.chunks_exact(cols).flat_map(|x| plain.chunks_exact(cols).map(|w| w.iter().zip(x).map(|(a, b)| a * b).sum::<f32>()).collect::<Vec<_>>()).collect();
+            let check = |what: &str, got: &[f32]| -> Result<()> {
+                let err: f32 = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+                let rel = (err / want.iter().map(|a| a * a).sum::<f32>().max(1e-12)).sqrt();
+                ensure!(rel < 0.015, "{ty:?} {what} n={n}: {rel}");
+                Ok(())
+            };
+            check("rows", &rows(&m, &x))?;
+            if n > 1 { continue; }
+            let dev = dev_mtx.lock().unwrap();
+            let be = &*dev.parts[0].be;
+            // As `launch_experts_decode`: the expert as slot 0, reading int8 activations.
+            let (xb, xq, yb, slot) = (be.alloc(4 * cols)?, be.alloc(4 * cols)?, be.alloc(4 * nrows)?, be.alloc(16)?);
+            be.put(&x, &xb, 0)?;
+            be.put(&[0i32], &slot, 0)?;
+            be.quant_xq(xb.addr(), cols, cols, 1, xq.addr())?;
+            be.moe_gemv(ty, nrows, cols, ptr, 256, slot.addr(), 1, xb.addr(), cols, 1, yb.addr(), None, xq.addr())?;
+            check("moe_gemv", &be.get(&yb, 0, nrows)?)?;
+        }
     }
     Ok(())
 }
