@@ -122,6 +122,53 @@ pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     for (((o, &v), &wv), &bv) in out.iter_mut().zip(x).zip(w).zip(b) { *o = (v - mean) * inv * wv + bv; }
 }
 
+/// `rms_norm` in place.
+pub(crate) fn rms_norm_mut(x: &mut [f32], w: &[f32], eps: f32) {
+    let scale = (dot(x, x) / x.len() as f32 + eps).sqrt().recip();
+    for (a, b) in x.iter_mut().zip(w) { *a *= scale * b; }
+}
+
+/// `layer_norm` in place.
+pub(crate) fn layer_norm_mut(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    let mean = x.iter().sum::<f32>() / x.len() as f32;
+    for a in &mut *x { *a -= mean; }
+    let scale = (dot(x, x) / x.len() as f32 + eps).sqrt().recip();
+    for ((a, w), b) in x.iter_mut().zip(w).zip(b) { *a = *a * scale * w + b; }
+}
+
+/// The product of two rows of a multiple of 8 values, in SIMD lanes.
+#[inline]
+pub(crate) fn dot(x: &[f32], y: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if x.len() >= 64 && x.len() % 64 == 0 && y.len() >= x.len() {
+        unsafe {
+            use std::arch::x86_64::*;
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let xp = x.as_ptr();
+            let yp = y.as_ptr();
+            let mut i = 0;
+            while i < x.len() {
+                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(xp.add(i)), _mm512_loadu_ps(yp.add(i)), a0);
+                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(xp.add(i + 16)), _mm512_loadu_ps(yp.add(i + 16)), a1);
+                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(xp.add(i + 32)), _mm512_loadu_ps(yp.add(i + 32)), a2);
+                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(xp.add(i + 48)), _mm512_loadu_ps(yp.add(i + 48)), a3);
+                i += 64;
+            }
+            return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+        }
+    }
+    let mut lanes = [0.; 8];
+    for (a, b) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+        for i in 0..8 {
+            lanes[i] += a[i] * b[i];
+        }
+    }
+    lanes.iter().sum()
+}
+
 /// Quick GELU used by llama.cpp's `ggml_gelu_quick`: `x * sigmoid(1.702 * x)`.
 pub fn gelu_quick(x: f32) -> f32 { x * sigmoid(1.702 * x) }
 

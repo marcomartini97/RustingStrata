@@ -1,4 +1,5 @@
-// Compiled separately on first use of the CUDA NemoChonk prediction head.
+// A model's output layer in 2 bits, to pick drafts quickly. Compiled separately on first use, with GROUPS, the groups of 32
+// columns, in front.
 typedef unsigned short halfbits;
 __device__ float unpack(halfbits a) {
     float x;
@@ -48,10 +49,10 @@ extern "C" __global__ void screen_head(const uint2 *codes, const halfbits *scale
                                       const int *xq, float *scores, int rows) {
     const int row = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
     if (row>=rows) return;
-    const float *dx = (const float*)(xq+768);
+    const float *dx = (const float*)(xq+8*GROUPS);
     float sum=0;
-    for (int g=lane; g<96; g+=32) {
-        int i = row*96+g;
+    for (int g=lane; g<GROUPS; g+=32) {
+        int i = row*GROUPS+g;
         uint2 w = codes[i];
         int dot=0;
         #pragma unroll

@@ -3,7 +3,7 @@ use super::*;
 use crate::engine::draft::{Head, Verify};
 
 pub(super) struct Drafter<'a> {
-    pub(super) cards: Vec<Option<mtp_cuda::Card>>,
+    pub(super) screen: Option<crate::cuda::draft_head::Head>,
     pub(super) depth: usize,
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
@@ -54,7 +54,7 @@ impl<'a> Drafter<'a> {
         );
         Ok(Self {
             depth,
-            cards: mtp_cuda::Card::load(output),
+            screen: crate::cuda::draft_head::Head::load(output),
             enorm: v("enorm", D)?,
             hnorm: v("hnorm", D)?,
             norm: v("norm", D)?,
@@ -77,19 +77,22 @@ impl<'a> Drafter<'a> {
             qkv: [m("q", D, 4096)?, m("k", D, 256)?, m("v", D, 256)?],
             out: m("attn_out", 4096, D)?,
             moe: Moe {
-                mapped: g.anon_spans().is_empty(),
                 read: Read {
                     w: vec![],
                     norm: v("moe_norm", D)?,
                 },
                 router: m("moe_router", D, cfg.n_expert)?,
-                bias: v("moe_router_bias", cfg.n_expert)?,
                 compress: m("moe_lat_down", D, LAT)?,
                 expand: m("moe_lat_up", LAT, D)?,
                 norm: v("moe_lat_norm", LAT)?,
-                up: expert("up", LAT, FF)?,
-                down: expert("down", FF, LAT)?,
-                gpu_exps: super::Table::new(cfg.n_expert),
+                experts: Experts {
+                    shape: cfg.experts(),
+                    up: expert("up", LAT, FF)?,
+                    down: expert("down", FF, LAT)?,
+                    bias: v("moe_router_bias", cfg.n_expert)?,
+                    table: Table::new(cfg.n_expert),
+                    mapped: g.anon_spans().is_empty(),
+                },
             },
             ffn_norm: v("ffn_norm", D)?,
             up: m("shexp_up", D, FF)?,
@@ -139,12 +142,8 @@ impl<'a> Drafter<'a> {
             layer_norm(r, &a.kn, &a.kb)
         }
         a.index.extend(idx);
-        kv::Cache::append_kv_split(
-            &mut a.keys,
-            &mut a.values,
-            &rows(&self.qkv[1], &x),
-            &rows(&self.qkv[2], &x),
-        );
+        a.keys.append(&rows(&self.qkv[1], &x), 256, 0);
+        a.values.append(&rows(&self.qkv[2], &x), 256, 0);
     }
 
     fn predict(&mut self, emb: &[f32], h: &[f32], cfg: &Config) -> Vec<f32> {
@@ -166,15 +165,7 @@ impl<'a> Drafter<'a> {
         let mut y = rows(&self.up, &shared);
         activate(&mut y);
         let shared = rows(&self.down, &y);
-        let z = self.moe.run_cpu(
-            &logits,
-            &latent,
-            cfg,
-            None,
-            cfg.n_layer,
-            None,
-            &mut Vec::new(),
-        );
+        let z = self.moe.run_cpu(&logits, &latent, cfg.n_layer, None, &mut vec![]);
         let routed = rows(&self.moe.expand, &z);
         for i in 0..D {
             res[i] += shared[i] + routed[i]
@@ -192,7 +183,7 @@ impl Model<'_> {
         self.kv.toks.truncate(base);
         for l in &mut self.layers {
             match &mut l.mixer {
-                Mixer::Delta(d) => d.resident.as_mut().unwrap().undo_window(),
+                Mixer::Delta(d) => d.resident.as_mut().unwrap().state.undo(),
                 Mixer::Attention(a) => a.truncate(base),
             }
         }
@@ -209,7 +200,7 @@ impl Model<'_> {
 
     /// Back to the first `n` of the `read` tokens of the last pass, if all recurrent layers kept that state.
     fn step_back(&mut self, read: usize, n: usize) -> Result<bool> {
-        let kept = |l: &Layer| match &l.mixer { Mixer::Delta(d) => d.resident.as_ref().is_some_and(|r| r.stepped(read)), _ => true };
+        let kept = |l: &Layer| match &l.mixer { Mixer::Delta(d) => d.resident.as_ref().is_some_and(|r| r.state.stepped(read)), _ => true };
         let Some(dev) = mat::dev::get().filter(|_| self.layers.iter().all(kept)) else { return Ok(false) };
         let dev = dev.lock().unwrap();
         let len = self.kv.toks.len() - read + n;
@@ -267,7 +258,7 @@ impl Head for Model<'_> {
             let ids = (0..if h.is_empty() { 0 } else { n }).map(|_| {
                 m.emb.row_into(next as usize, &mut emb);
                 h = d.predict(&emb, &h, &m.cfg);
-                next = mtp_cuda::Card::pick(&mut d.cards, &h).unwrap_or_else(|| ops::argmax(&rows(&m.output, &h)) as u32);
+                next = d.screen.as_mut().and_then(|s| s.pick(&h)).unwrap_or_else(|| ops::argmax(&rows(&m.output, &h)) as u32);
                 next
             }).collect();
             // The head reads the tokens that stay again, after the target's rows.
@@ -297,7 +288,7 @@ fn checkpoint_reject_and_resume() -> Result<()> {
     }
     let mut m = Model::new(&g)?;
     if gguf.is_none() {
-        mtp_cuda::check_checkpoint(&mut m)?;
+        m.mtp.as_ref().unwrap().screen.as_ref().context("no fast draft head")?.check(&m.output)?;
     }
     let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
     let prefix = tok.encode("The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships came")?;
@@ -384,7 +375,7 @@ fn checkpoint_drafts_go_back() -> Result<()> {
         let queued = m.pipe.as_ref().unwrap().lock().unwrap().queued().map(|(h, x)| h + x);
         // The first pass sets up what the next ones find.
         if drafts < crate::experts::ahead::TOKENS && right > 0 { assert_eq!(queued, Some(28 * 10 * (drafts + 1)), "not queued"); }
-        let stepped = m.layers.iter().all(|l| !matches!(&l.mixer, Mixer::Delta(d) if !d.resident.as_ref().unwrap().stepped(drafts + 1)));
+        let stepped = m.layers.iter().all(|l| !matches!(&l.mixer, Mixer::Delta(d) if !d.resident.as_ref().unwrap().state.stepped(drafts + 1)));
         assert!(stepped, "no states to go back to");
         m.keep(&toks, right + 1)?;
         assert_eq!(m.kv.toks, ids[..start + right + 1]);
