@@ -29,16 +29,18 @@ three residual streams, the indexer and its sparse attention, the order of a lay
 template. No behaviour was meant to change, and no other model uses the moved parts yet.
 
 ### Checks
-No GPU and no model were at hand: **the CUDA, HIP and Vulkan sides were compiled, but nothing ran on a GPU, and no speed was
-measured.**
-- Old and new code were compared with small made-up models. Outputs and states on the CPU are the same bit for bit. So are
-  the calls to a stand-in for the GPU, which records them, for prompts, single tokens, batches and drafts with 0, 5 or all
-  16 experts in VRAM, copies on and off, in f16, q8 and turbo4. Not in that comparison: EXL3 experts, the host cache,
-  `--gpu-picks` (layers queued ahead) and the learned CPU/GPU share.
-- Library tests without a GPU: 523 pass. `fused_iq_prefill_and_decode_match_exact` and
-  `simd_products_differ_from_scalar_by_the_codebook_rounding` fail on that cloud CPU, with the old code too.
-- To run on a GPU: the CUDA and model commands under "Build and test", also with `checkpoint_reject_and_resume`,
-  `checkpoint_experts_follow_the_routing` and `checkpoint_gpu_picks`.
+- On an RTX 2080 SUPER against the code before, with a 2613-token prompt at `--temp 0` (IQ3_XXS and EXL3): the same text with
+  `--fixed-experts --gpu-picks off`. With the GPU's picks the old code already alternates between two texts, and the new
+  code gives the same two. Speed with `--fixed-experts`, tok/s, two runs each: prompt 1055 and 1057 before, 1049 and 1058
+  after; reply 47.3 and 47.0 before, 47.1 and 47.2 after.
+- **Open:** `--fixed-experts --cpu-frac 0.5` (experts copied to the GPU) gave different texts in one run each. It was not
+  repeated. `--gpu-picks off` would take the known variation out of it.
+- Pass on that card: `nemochonk_dev`, `sequences`, the CUDA library tests, and with real models
+  `checkpoint_gpu_picks_match_cpu_picks`, `checkpoint_drafts_go_back`, `checkpoint_experts_follow_the_routing`,
+  `checkpoint_step_batch_matches_solo` and `checkpoint_reject_and_resume`.
+- Without a GPU, old and new code were compared with small made-up models: CPU outputs and the calls to a stand-in for the GPU
+  are the same.
+- Not run: HIP, Vulkan, a live server, more than one GPU.
 
 ## Before that: MTP on the shared path
 - `experts::ahead` queues up to 4 tokens at once, so checking drafts no longer stops the GPU at each layer.
@@ -86,6 +88,9 @@ Possible without a GPU: anything in `src/engine/` with its unit tests, and these
   before the refactor. `vulkan_type_matrix` fails too.
 - Vulkan: Qwen4 split onto an integrated AMD GPU hits the driver's time limit with chunks above 2048 tokens; some 16-bit
   conversions round differently on NVIDIA; five tests need `--kv turbo*`, which Vulkan refuses.
+- `checkpoint_prefill_matches_steps` fails when it uses the GPU (logits differ by up to 0.57), from before the move of
+  NemoChonk's parts. Several ignored NemoChonk tests do not select a GPU, so they fail with "GPU unavailable" or pass without
+  testing it.
 - Tests that share the GPU can fail at random when run together: use `--test-threads 1`.
 - The first run after a kernel change compiles the GPU code, which can take a minute. Ignore its speed.
 
