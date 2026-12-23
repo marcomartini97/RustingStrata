@@ -2,6 +2,7 @@
 //! Only the normalized input and projected output cross PCIe per layer.
 use crate::cuda::exl3::experts;
 use super::*;
+use crate::experts::ahead::{Ahead, Shape};
 use crate::{
     backend::{Backend, Buf},
     deepseek::mat::dev,
@@ -106,9 +107,11 @@ impl Resident {
     ) -> Result<()> {
         let (b, o) = dev::sections(&dev.parts[self.part], &delta_scratch(n)).context("Nano GPU scratch")?;
         self.project_chunk(dev, ms, x_addr, y_addr, n, &b, &o)?;
-        std::mem::swap(&mut self.current, &mut self.next);
+        self.turn();
         Ok(())
     }
+    /// What `next` was computed into is the state.
+    fn turn(&mut self) { std::mem::swap(&mut self.current, &mut self.next); }
 
     fn project_chunk(
         &self,
@@ -968,10 +971,6 @@ struct PipePart {
     exl3: bool,
 }
 
-impl Resident {
-    pub(super) fn on(&self, card: usize) -> bool { self.part == card }
-}
-
 impl PipePart {
     /// Adds the mixer's output (`y`) to the streams, then runs the dense FFN on them, whose output is added too when
     /// `add_ffn` (it stays in `y` otherwise).
@@ -1009,7 +1008,7 @@ pub(super) struct GpuPipe {
     head: HcReadOff,
     parts: Vec<Option<PipePart>>,
     /// None before the first token; then the queue-ahead state, if the model and the GPU take it.
-    ahead: Option<Option<super::ahead::Ahead>>,
+    ahead: Option<Option<Ahead>>,
 }
 
 /// Hidden rows of GPU experts computed at once in a prompt chunk (64 MiB).
@@ -1270,38 +1269,62 @@ impl GpuPipe {
     }
 
     /// The state for `queue_layer`, ready for a token.
-    pub(super) fn ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<super::ahead::Ahead>> {
+    pub(super) fn ahead(&mut self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<Ahead>> {
         let ahead = match self.ahead.take() {
             Some(a) => a,
-            None => super::ahead::Ahead::new(dev, layers, &self.layer_card, cfg).unwrap_or_else(|e| {
+            None => self.new_ahead(dev, layers, cfg).unwrap_or_else(|e| {
                 crate::detail!("NemoChonk: the CPU picks the experts ({e:#})");
                 None
             }),
         };
         let Some(mut a) = ahead else { self.ahead = Some(None); return Ok(None) };
-        a.begin(dev, layers, &self.layer_card, cfg.n_expert)?;
+        a.begin(dev)?;
         Ok(Some(a))
     }
+    fn new_ahead(&self, dev: &dev::Dev, layers: &[Layer], cfg: &Config) -> Result<Option<Ahead>> {
+        if cfg.logit_bias { return Ok(None); }
+        let fits = |m: &Mat| gpu_expert_ty(m.ty) && m.ty != crate::quant::GgmlType::EXL3 && m.scale == 1.0;
+        let shape = Shape { input: LAT, hidden: FF, output: LAT, n_expert: cfg.n_expert, n_used: cfg.n_used, scale: cfg.scale };
+        Ahead::new(dev, shape, layers.iter().zip(&self.layer_card).map(|(l, &card)| {
+            let m = l.ffn.as_ref()?.moe.as_ref().filter(|m| matches!(l.mixer, Mixer::Delta(_)) && fits(&m.up) && fits(&m.down))?;
+            Some(crate::experts::ahead::Layer { card, bias: &m.bias, table: m.gpu_exps.clone() })
+        }).collect())
+    }
+    /// Whether all of layer `il` can be queued: its recurrent state is on the card already.
+    pub(super) fn queues(&self, a: &Ahead, il: usize, l: &Layer) -> bool {
+        a.takes(il) && matches!(&l.mixer, Mixer::Delta(d) if !d.disabled && d.resident.as_ref().is_some_and(|r| r.part == self.layer_card[il]))
+    }
+
     /// Hits and misses of the last token that was queued ahead.
     #[cfg(test)]
     pub(super) fn queued(&self) -> Option<(usize, usize)> { self.ahead.as_ref()?.as_ref().map(|a| (a.hits, a.misses)) }
-    pub(super) fn keep_ahead(&mut self, a: super::ahead::Ahead) { self.ahead = Some(Some(a)); }
+    pub(super) fn keep_ahead(&mut self, a: Ahead) { self.ahead = Some(Some(a)); }
 
-    /// Queue all of a Delta layer with experts for one token, without waiting for anything (see `ahead`).
-    pub(super) fn queue_layer(&self, dev: &dev::Dev, a: &mut super::ahead::Ahead, il: usize, l: &mut Layer, cfg: &Config) -> Result<()> {
+    /// Queue all of a Delta layer with experts for one token, without waiting for anything. False when all queued ones have to
+    /// be served first (see `Ahead::queue`).
+    pub(super) fn queue_layer(&self, dev: &dev::Dev, a: &mut Ahead, il: usize, l: &mut Layer, cfg: &Config) -> Result<bool> {
         let card = self.layer_card[il];
         let (pp, be, hc) = (self.parts[card].as_ref().unwrap(), &*dev.parts[card].be, self.layers[il]);
         let ffn = l.ffn.as_ref();
         let m = ffn.unwrap().moe.as_ref().unwrap();
         let Mixer::Delta(d) = &mut l.mixer else { unreachable!() };
         let (logits, latent) = (pp.io.addr(), pp.io.addr() + (4 * cfg.n_expert) as u64);
-        self.router_input(dev, il, m, 1, cfg.n_expert)?;
-        a.route(be, il, card, cfg, logits, latent)?;
-        d.gpu_dev(dev, l.qkv, l.output, pp.x.addr(), pp.y.addr(), 1)?;
-        pp.add_mixer(dev, be, hc, ffn, false, 1)?;
-        let sum = a.experts(be, il, card, latent)?;
-        be.rms_norm_q(sum, LAT, pp.hc_addr(hc.moe_norm.unwrap()), pp.io.addr(), LAT, LAT, 1, EPS, 0, 0)?;
-        self.add_moe(dev, il, m, 1)
+        let ms = [l.qkv[0], l.qkv[1], l.qkv[2], d.gate, d.alpha, d.beta, l.output];
+        ensure!(ms.iter().all(|m| dev.resident_on(m, card)), "delta weights split across GPUs");
+        let r = d.resident.as_mut().context("no recurrent state on the GPU")?;
+        let (scratch, o) = dev::sections(&dev.parts[card], &delta_scratch(1)).context("Nano GPU scratch")?;
+        let at = [&pp.hc, &pp.s, &pp.x, &pp.y, &pp.io, &r.weights, &r.current, &r.next, &scratch].map(|b| b.addr());
+        let queued = a.queue(be, il, &at, |a| {
+            self.router_input(dev, il, m, 1, cfg.n_expert)?;
+            a.route(be, il, logits, latent)?;
+            r.project_chunk(dev, ms, pp.x.addr(), pp.y.addr(), 1, &scratch, &o)?;
+            pp.add_mixer(dev, be, hc, ffn, false, 1)?;
+            let sum = a.experts(be, il, latent, |h, n| be.nemo_act(h, n))?;
+            be.rms_norm_q(sum, LAT, pp.hc_addr(hc.moe_norm.unwrap()), pp.io.addr(), LAT, LAT, 1, EPS, 0, 0)?;
+            self.add_moe(dev, il, m, 1)
+        })?;
+        if queued { r.turn(); }
+        Ok(queued)
     }
 
     /// The router's logits and the experts' input of layer `il`, into `io`; the mixer's input into `x`.

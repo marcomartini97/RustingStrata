@@ -1,0 +1,240 @@
+//! A decoded token's layers queued ahead of the CPU: the GPU picks a layer's experts itself, runs those in VRAM, and
+//! asks for the others through a mailbox in host memory, where it waits for the CPU's sum. A layer without a miss needs
+//! no CPU at all. The model says how large its experts are, what lies between their two matrices, and what else a layer
+//! runs; its hidden state has to stay on the GPU. Whatever reads from the GPU has to `serve` all layers first, or it
+//! would wait for a GPU that waits.
+use super::Table;
+use crate::{backend::{Backend, Buf}, cpu_worker::{DONE, IDS, REQ, SKIP}, deepseek::mat::dev, quant::GgmlType};
+use anyhow::{Result, ensure};
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, atomic::{AtomicU32, Ordering::*}};
+use std::time::{Duration, Instant};
+
+/// Experts of two matrices, `down(act(up x))`, picked by `sigmoid(logit) + bias` and weighted by the normalized sigmoids
+/// times `scale`.
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    /// Columns of up, rows of up, rows of down.
+    pub input: usize,
+    pub hidden: usize,
+    pub output: usize,
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub scale: f32,
+}
+
+/// The routed experts of a layer that may be queued ahead, and the card they and the rest of the layer are on.
+pub(crate) struct Layer<'a> { pub card: usize, pub bias: &'a [f32], pub table: Arc<Mutex<Table>> }
+
+/// What a layer asks of the CPU: `missed` are the ranks in `picks` (expert, weight) that are not in VRAM.
+pub(crate) struct Ask<'a> { pub layer: usize, pub input: &'a [f32], pub picks: &'a [(usize, f32)], pub missed: &'a [usize] }
+
+/// Recordings kept for a layer: both directions of a recurrent state, for two sequences that take turns.
+const KEPT: usize = 4;
+
+/// Where the experts of a layer in VRAM are: expert `e` at `up + 256 * at[e]` and `down + 256 * at[e]`.
+#[derive(Default)]
+struct Slots { version: u64, up: u64, down: u64, types: Option<[GgmlType; 2]> }
+
+/// The buffers of one card. `step`: the token's number; `picks`: ids, weights, slots and weights of the hits.
+struct Card { step: Buf, picks: Buf, table: Buf, bias: Buf, work: Buf }
+
+struct Queued {
+    card: usize,
+    table: Arc<Mutex<Table>>,
+    slots: Slots,
+    /// The mailbox for the CPU and for the GPU.
+    mail: (*mut u32, u64),
+    /// The recordings the card keeps, the oldest first.
+    recorded: VecDeque<u64>,
+}
+
+pub(crate) struct Ahead {
+    shape: Shape,
+    cards: Vec<Option<Card>>,
+    layers: Vec<Option<Queued>>,
+    _mem: Vec<Buf>,
+    seq: u32,
+    waiting: VecDeque<usize>,
+    pub hits: usize,
+    pub misses: usize,
+    pub cpu_ms: f64,
+}
+// SAFETY: the mailboxes live as long as `_mem`, and only the owner touches them.
+unsafe impl Send for Ahead {}
+
+impl Shape {
+    /// Words of a mailbox: header and picks, the input row, the CPU's sum.
+    fn mailbox(&self) -> [usize; 3] {
+        let x = (IDS + 3 * self.n_used).next_multiple_of(16);
+        let y = (x + self.input).next_multiple_of(16);
+        [x, y, (y + self.output).next_multiple_of(16)]
+    }
+    /// Words of the scratch, and where its parts begin: the sum, the experts' outputs, the hidden rows, both quantized inputs.
+    fn work(&self) -> ([usize; 5], usize) {
+        let quantized = |n: usize| (n + n / 8).div_ceil(4);
+        let (k, mut at, mut end) = (self.n_used, [0; 5], 0);
+        for (a, n) in at.iter_mut().zip([self.output, k * self.output, k * self.hidden, quantized(k * self.hidden), quantized(self.input)]) { *a = end; end += n; }
+        (at, end)
+    }
+}
+
+impl Ahead {
+    /// None when the picks have to stay on the CPU.
+    pub fn new(dev: &dev::Dev, shape: Shape, layers: Vec<Option<Layer>>) -> Result<Option<Self>> {
+        let n = shape.n_expert;
+        // `--profile-kernels` waits after each launch, also for the CPU's answer.
+        if shape.n_used > 32 || n > 512 || crate::settings::get().profile_kernels || layers.iter().all(Option::is_none) { return Ok(None); }
+        let [_, _, words] = shape.mailbox();
+        let (mut cards, mut mem) = (vec![], vec![]);
+        let mut queued: Vec<Option<Queued>> = layers.iter().map(|_| None).collect();
+        for (c, part) in dev.parts.iter().enumerate() {
+            let here: Vec<(usize, &Layer)> = layers.iter().enumerate().filter_map(|(il, l)| Some((il, l.as_ref().filter(|l| l.card == c)?))).collect();
+            let be = &*part.be;
+            if here.is_empty() { cards.push(None); continue; }
+            if be.name() != "cuda" { return Ok(None); }
+            let (buf, host) = be.host_mailbox(words * here.len())?;
+            let card = Card {
+                step: be.alloc(16)?, picks: be.alloc(16 * shape.n_used)?, table: be.alloc(4 * n * layers.len())?,
+                bias: be.alloc(4 * n * layers.len())?, work: be.alloc(4 * shape.work().1)?,
+            };
+            for (i, &(il, l)) in here.iter().enumerate() {
+                be.put(l.bias, &card.bias, il * n)?;
+                // SAFETY: inside the `words * here.len()` words just allocated.
+                let mail = (unsafe { host.add(i * words) }, buf.addr() + 4 * (i * words) as u64);
+                queued[il] = Some(Queued { card: c, table: l.table.clone(), slots: Slots::default(), mail, recorded: VecDeque::new() });
+            }
+            be.graph_room(KEPT * here.len());
+            mem.push(buf);
+            cards.push(Some(card));
+        }
+        Ok(Some(Self { shape, cards, layers: queued, _mem: mem, seq: 0, waiting: VecDeque::new(), hits: 0, misses: 0, cpu_ms: 0.0 }))
+    }
+
+    /// Before a token: the number its mailboxes answer to, and the experts that moved since the last one.
+    pub fn begin(&mut self, dev: &dev::Dev) -> Result<()> {
+        ensure!(self.waiting.is_empty(), "experts of the last token are still due");
+        self.seq = self.seq.wrapping_add(1).max(1);
+        (self.hits, self.misses, self.cpu_ms) = (0, 0, 0.0);
+        for (c, card) in self.cards.iter().enumerate() {
+            if let Some(card) = card { dev.parts[c].be.put(&[0, self.seq], &card.step, 0)?; }
+        }
+        for (il, l) in self.layers.iter_mut().enumerate() {
+            let Some(l) = l else { continue };
+            let t = super::lock(&l.table);
+            if t.version == l.slots.version { continue; }
+            let at: Vec<Option<[u64; 2]>> = t.exps.iter().map(|x| x.map(|x| [dev.tensor(x[0]).ptr, dev.tensor(x[1]).ptr])).collect();
+            let first = at.iter().flatten().min().copied();
+            // Both matrices of an expert are in one slot, and all slots of a layer have the same shape.
+            let even = |x: &[u64; 2], f: [u64; 2]| x[1].wrapping_sub(x[0]) == f[1].wrapping_sub(f[0]) && (x[0] - f[0]).is_multiple_of(256) && (x[0] - f[0]) / 256 <= i32::MAX as u64;
+            // The origin stays while it can, since the recordings contain it.
+            let old = [l.slots.up, l.slots.down];
+            let first = first.map(|f| if old[0] != 0 && old[0] <= f[0] && even(&f, old) { old } else { f });
+            l.slots = Slots { version: t.version, ..Slots::default() };
+            let Some(f) = first.filter(|&f| at.iter().flatten().all(|x| even(x, f))) else { continue };
+            let types = t.exps.iter().flatten().next().map(|x| [dev.tensor(x[0]).ty, dev.tensor(x[1]).ty]);
+            (l.slots.up, l.slots.down, l.slots.types) = (f[0], f[1], types);
+            let table: Vec<i32> = at.iter().map(|x| x.map_or(-1, |x| ((x[0] - f[0]) / 256) as i32)).collect();
+            dev.parts[l.card].be.put(&table, &self.cards[l.card].as_ref().unwrap().table, il * self.shape.n_expert)?;
+        }
+        Ok(())
+    }
+
+    /// Whether layer `il` can be queued without the CPU.
+    pub fn takes(&self, il: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.slots.types.is_some()) }
+
+    fn at(&self, il: usize) -> (&Queued, &Card) {
+        let l = self.layers[il].as_ref().unwrap();
+        (l, self.cards[l.card].as_ref().unwrap())
+    }
+
+    /// Queue what `f` launches for layer `il`, with `route` and `experts` among it, as one recorded graph. The launches
+    /// may differ only in the addresses `at`: a recording holds for as long as these and the layer's slots stay.
+    /// False, with nothing queued, when it has to record while layers are due: CUDA then waits for the GPU, which waits
+    /// for the CPU. `serve` all of them and call again.
+    pub fn queue(&mut self, be: &dyn Backend, il: usize, at: &[u64], f: impl Fn(&Self) -> Result<()>) -> Result<bool> {
+        let due = !self.waiting.is_empty();
+        let l = self.layers[il].as_mut().unwrap();
+        let mut h = std::hash::DefaultHasher::new();
+        ("layer ahead", il, at, l.slots.up, l.slots.down).hash(&mut h);
+        let key = h.finish();
+        if !l.recorded.contains(&key) {
+            if due { return Ok(false); }
+            if l.recorded.len() == KEPT { be.graph_drop(l.recorded.pop_front().unwrap())?; }
+            l.recorded.push_back(key);
+        }
+        be.graph(key, &mut || f(self))?;
+        self.waiting.push_back(il);
+        Ok(true)
+    }
+
+    /// Pick the experts from `logits`; the CPU gets `input` when one of them is not in VRAM.
+    pub fn route(&self, be: &dyn Backend, il: usize, logits: u64, input: u64) -> Result<()> {
+        let ((l, c), s) = (self.at(il), &self.shape);
+        let (p, at) = (|i: usize| c.picks.addr() + (4 * i * s.n_used) as u64, (4 * il * s.n_expert) as u64);
+        be.minicpm5_moe_route(logits, c.bias.addr() + at, s.n_expert, s.n_used, s.scale, c.table.addr() + at, p(0), p(1), p(2), p(3),
+            input, l.mail.1, s.input, s.mailbox()[0], c.step.addr(), 1, 0, 0, 0)
+    }
+
+    /// Run the picked experts that are in VRAM and add what the CPU sends. `act` works in place on that many values.
+    /// Returns where the sum is.
+    pub fn experts(&self, be: &dyn Backend, il: usize, input: u64, act: impl Fn(u64, usize) -> Result<()>) -> Result<u64> {
+        let ((l, c), s, k) = (self.at(il), &self.shape, self.shape.n_used);
+        let [up, down] = l.slots.types.unwrap();
+        let p = |i: usize| c.picks.addr() + (4 * i * k) as u64;
+        let [sum, y, h, h_q, x_q] = s.work().0.map(|w| c.work.addr() + 4 * w as u64);
+        be.quant_xq(input, s.input, s.input, 1, x_q)?;
+        be.moe_gemv(up, s.hidden, s.input, l.slots.up, 256, p(2), k, input, s.input, k, h, None, x_q)?;
+        act(h, k * s.hidden)?;
+        be.quant_xq(h, s.hidden, s.hidden, k, h_q)?;
+        be.moe_gemv(down, s.output, s.hidden, l.slots.down, 256, p(2), k, h, s.hidden, 1, y, None, h_q)?;
+        be.memset(&Buf::new(sum, 4 * s.output, ()))?;
+        be.moe_combine(sum, y, p(3), k, 0, 0, l.mail.1, s.mailbox()[1], c.step.addr(), p(2), s.output, 1)?;
+        Ok(sum)
+    }
+
+    /// Answer the layers that have asked, in order: all that are queued with `all`, else until one has not run yet.
+    /// `picked` gets the experts of each layer, and `run` returns the outputs of the missed ones, a row each.
+    pub fn serve(&mut self, all: bool, mut picked: impl FnMut(usize, &[(usize, f32)]), mut run: impl FnMut(Ask) -> Vec<f32>) -> Result<()> {
+        let (s, k) = (self.shape, self.shape.n_used);
+        let [x, y, _] = s.mailbox();
+        while let Some(&il) = self.waiting.front() {
+            let mail = self.at(il).0.mail.0;
+            // SAFETY: flag words of a live mailbox, which the GPU writes.
+            let flag = |w: usize| unsafe { AtomicU32::from_ptr(mail.add(w)) };
+            let asked = || if flag(REQ).load(Acquire) == self.seq { Some(true) } else if flag(SKIP).load(Acquire) == self.seq { Some(false) } else { None };
+            let mut now = asked();
+            if now.is_none() && !all { return Ok(()); }
+            let t0 = Instant::now();
+            while now.is_none() {
+                for _ in 0..64 { std::hint::spin_loop(); }
+                now = asked();
+                ensure!(now.is_some() || t0.elapsed() < Duration::from_secs(20), "the GPU does not answer at layer {il}");
+            }
+            // Without a miss the flag comes without a fence, so the picks may still be on their way: they only count uses.
+            // SAFETY: the words before the CPU's sum, written before the flag of a miss.
+            let word = |i: usize| unsafe { std::ptr::read_volatile(mail.add(i)) };
+            let picks: Vec<(usize, f32)> = (0..k).map(|j| (word(IDS + j) as usize % s.n_expert, f32::from_bits(word(IDS + k + j)))).collect();
+            picked(il, &picks);
+            let missed: Vec<usize> = if now == Some(true) { (0..k).filter(|&j| (word(IDS + 2 * k + j) as i32) < 0).collect() } else { vec![] };
+            self.hits += k - missed.len();
+            self.misses += missed.len();
+            if !missed.is_empty() {
+                let t0 = Instant::now();
+                let input: Vec<f32> = (0..s.input).map(|i| f32::from_bits(word(x + i))).collect();
+                let rows = run(Ask { layer: il, input: &input, picks: &picks, missed: &missed });
+                let mut sum = vec![0f32; s.output];
+                for (&j, row) in missed.iter().zip(rows.chunks_exact(s.output)) {
+                    for (v, a) in sum.iter_mut().zip(row) { *v += picks[j].1 * a; }
+                }
+                // SAFETY: the last words of the mailbox, which the GPU reads after DONE.
+                unsafe { std::ptr::copy_nonoverlapping(sum.as_ptr().cast::<u32>(), mail.add(y), s.output) };
+                self.cpu_ms += t0.elapsed().as_secs_f64() * 1e3;
+                flag(DONE).store(self.seq, Release);
+            }
+            self.waiting.pop_front();
+        }
+        Ok(())
+    }
+}

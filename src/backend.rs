@@ -352,6 +352,8 @@ pub trait Backend: Send {
     fn expert_graph(&self, mailbox: bool, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if mailbox && !crate::overlap::enabled() { f() } else { self.graph(key, f) }
     }
+    /// Keep up to `more` graphs beyond the usual number.
+    fn graph_room(&self, _more: usize) {}
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }

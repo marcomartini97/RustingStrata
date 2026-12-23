@@ -1,7 +1,6 @@
 //! NemoChonk Nano 95B. Dimensions fixed to the preview checkpoint, validated before inference.
 pub mod chat;
 pub use chat::NemoChonk;
-mod ahead;
 mod device;
 pub mod forward {
     pub use super::{IMAGE, Model as NemoModel, N_EMBD};
@@ -2513,17 +2512,24 @@ impl<'a> Model<'a> {
             pipe.ahead(&dev_mtx.lock().unwrap(), &self.layers, &self.cfg)?
         } else { None };
         macro_rules! serve { ($all:expr) => { if let Some(a) = &mut ahead {
-            a.serve(&self.layers, &self.cfg, self.host.as_deref(), self.experts.as_deref(), &mut self.expert_out, $all)?;
+            let (host, lookup) = (self.host.as_deref(), self.experts.as_deref());
+            a.serve($all, |il, picks| if let Some(t) = lookup { t.routed(il, 1, picks.iter().map(|p| p.0)); }, |q| {
+                let m = self.layers[q.layer].ffn.as_ref().unwrap().moe.as_ref().unwrap();
+                m.cpu_rows(q.input, q.picks, q.missed, &self.cfg, host, lookup, q.layer, &mut self.expert_out).to_vec()
+            })?;
         } } }
         for il in 0..self.layers.len() {
             let card = pipe.card_of(il);
-            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| a.takes(il, &self.layers[il], card)) {
+            if card == prev_card && let Some(a) = ahead.as_mut().filter(|a| pipe.queues(a, il, &self.layers[il])) {
                 let t0 = prof.then(std::time::Instant::now);
-                let queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
+                let mut queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
                 if let Some(t) = t0 { p_prep += t.elapsed().as_secs_f64() * 1e3; }
                 // After an error the GPU may still wait for the layers before.
-                serve!(queued.is_err());
-                queued.context("NemoChonk queued layer")?;
+                serve!(!matches!(queued, Ok(true)));
+                if let (Ok(false), Some(a)) = (&queued, &mut ahead) {
+                    queued = pipe.queue_layer(&dev_mtx.lock().unwrap(), a, il, &mut self.layers[il], &self.cfg);
+                }
+                ensure!(queued.context("NemoChonk queued layer")?, "NemoChonk: layer {il} was not queued");
                 continue;
             }
             let t0 = prof.then(std::time::Instant::now);

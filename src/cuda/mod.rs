@@ -145,6 +145,8 @@ pub struct Gpu {
     graphs: std::sync::Mutex<HashMap<u64, Graph>>,
     /// A graph found no device memory: new shapes run uncaptured until a graph is dropped.
     graphs_full: AtomicBool,
+    /// How many graphs `graph` keeps beyond `GRAPHS_MAX`.
+    graphs_more: AtomicUsize,
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
@@ -316,7 +318,7 @@ struct Tune {
     gemv_loadw: usize,
 }
 
-/// Graphs kept by `Gpu::graph`.
+/// Graphs kept by `Gpu::graph`, unless `graph_room` asked for more.
 const GRAPHS_MAX: usize = 32;
 
 impl Tune {
@@ -883,7 +885,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), late: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), decode_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), late: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), decode_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, vec_width, int8_mma, vit_tc: int8_mma || rtx_turing, turing, pascal, qsa_tc, qsa_half, dense_tc: Default::default(), exl3: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), graphs_more: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1519,7 +1521,7 @@ impl Backend for Gpu {
             tk_part: Default::default(),
             tk_out: Default::default(),
             graphs: Default::default(),
-            graphs_full: Default::default(),
+            graphs_full: Default::default(), graphs_more: Default::default(),
             capturing: Default::default(),
             ring,
             late: Default::default(),
@@ -1839,7 +1841,7 @@ impl Backend for Gpu {
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
-        if *KPROF || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
+        if *KPROF || self.graphs.lock().unwrap().len() >= GRAPHS_MAX + self.graphs_more.load(Relaxed)
             || self.graphs_full.load(Relaxed) { return f(); }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.capturing.store(true, Relaxed);
@@ -1869,6 +1871,7 @@ impl Backend for Gpu {
         Ok(())
     }
     fn capturing(&self) -> bool { self.capturing.load(Relaxed) }
+    fn graph_room(&self, more: usize) { self.graphs_more.fetch_add(more, Relaxed); }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         self.graphs.lock().unwrap().remove(&key);
         self.graphs_full.store(false, Relaxed);

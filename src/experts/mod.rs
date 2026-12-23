@@ -1,7 +1,8 @@
 //! The routed experts of a model between VRAM, RAM and disk. A model says where its experts are (`Stack`), which ones each
 //! chunk picked and when a chunk starts and ends; which expert lives where is decided here, the same way for all of them:
 //! `usage` ranks them, `vram` swaps the most used ones into the free VRAM, `host` keeps the next ones in RAM when the
-//! model is larger than that, and `tune` finds the side that runs the missing ones faster.
+//! model is larger than that, `ahead` lets the GPU pick a token's experts without waiting for the CPU, and `tune` finds the side that runs the missing ones faster.
+pub(crate) mod ahead;
 pub(crate) mod host;
 pub(crate) mod pages;
 pub(crate) mod tune;
