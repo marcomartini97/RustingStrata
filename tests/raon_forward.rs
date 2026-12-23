@@ -64,12 +64,12 @@ fn kv_str_arr(buf: &mut Vec<u8>, k: &str, vs: &[&str]) {
 
 /// Build a tiny valid `raon1` GGUF file on disk with 2 layers (layer 0 = RDA + Dense, layer 1 = MLA + MoE + effort steering).
 fn build_synthetic_raon_gguf(path: &std::path::Path) {
-    let (n_layer, n_embd, n_vocab, n_head) = (2usize, 32usize, 48usize, 2usize);
-    let (d_conv, dt_rank, rda_hd) = (4usize, 8usize, 16usize);
-    let d_inner = n_head * rda_hd; // 32
-    let (q_rank, kv_rank, rope_hd, mla_kl, mla_vl) = (16usize, 16usize, 8usize, 24usize, 16usize);
-    let nope = mla_kl - rope_hd; // 16
-    let (hc, n_ff, n_ff_exp, n_exp, n_used) = (4usize, 48usize, 16usize, 4usize, 2usize);
+    let (n_layer, n_embd, n_vocab, n_head) = (2usize, 128usize, 48usize, 2usize);
+    let (d_conv, dt_rank, rda_hd) = (4usize, 8usize, 64usize);
+    let d_inner = n_head * rda_hd; // 128
+    let (q_rank, kv_rank, rope_hd, mla_kl, mla_vl) = (64usize, 64usize, 32usize, 96usize, 64usize);
+    let nope = mla_kl - rope_hd; // 64
+    let (hc, n_ff, n_ff_exp, n_exp, n_used) = (4usize, 192usize, 64usize, 4usize, 2usize);
     let hc_mix = 2 * hc + (hc - 1) * (hc - 1); // 17
 
     let mut kv = Vec::new();
@@ -281,6 +281,11 @@ fn synthetic_raon_chunked_prefill_matches_step_and_effort_steers() {
 
     common::goes_back_like_fresh(&mut m, 48, 1e-3, |m, ids| m.prefill(ids));
     common::forks_are_apart(&m, 48, 1e-3, |m, ids| m.prefill(ids));
+
+    {
+        let gpu = common::gpu_lock();
+        common::split_is_like_one(&gpu, 48, 5e-3, || RaonModel::new(&g).unwrap(), |m, ids| m.prefill(ids));
+    }
 
     // 3. Effort steering changes logits when alpha changes ("none" = 0.0 vs "low" = 0.3)
     m.clear();

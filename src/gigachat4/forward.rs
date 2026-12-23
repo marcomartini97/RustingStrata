@@ -168,6 +168,10 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
     ms.iter().map(|m| matvec_rows(m, xs)).collect()
 }
 
+impl crate::engine::slots::Forks for GigaChat4Model<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for GigaChat4Model<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
@@ -300,7 +304,7 @@ impl<'a> GigaChat4Model<'a> {
         let scale = 1.0 / (dk as f32).sqrt();
         // A prompt chunk scans on the GPU; the norm and gate stay here.
         if hs.len() > 1 && !self.trace {
-            if let Some(o) = crate::deepseek::mat::gdn_scan(&p[0], &p[2], &p[3], &w.conv, &w.dt_bias, &w.a, &mut st.conv, &mut st.s, nk, dk, dv, eps) {
+            if let Some(o) = crate::deepseek::mat::gdn_scan(crate::deepseek::mat::card(&w.out), &p[0], &p[2], &p[3], &w.conv, &w.dt_bias, &w.a, &mut st.conv, &mut st.s, nk, dk, dv, eps) {
                 out.par_chunks_exact_mut(dv).zip(o.par_chunks_exact(dv)).enumerate().for_each(|(i, (oh, o))| {
                     rms_norm_w(o, &w.norm, eps, oh);
                     for (x, zz) in oh.iter_mut().zip(&p[1][i * dv..(i + 1) * dv]) { *x *= 2.0 * sigmoid(*zz); }
@@ -416,7 +420,7 @@ impl<'a> GigaChat4Model<'a> {
                 // On the GPU: the scores of every query over all the keys, then each query's top keys among its own.
                 let ik = &self.state[il].ik;
                 let key = &self.state[il] as *const _ as usize + 1;
-                let gpu = (!self.trace).then(|| crate::deepseek::mat::idx_score(key, p0, ik, &iq, &iw, c.idx_n_head, hd)).flatten();
+                let gpu = (!self.trace).then(|| crate::deepseek::mat::idx_score(crate::deepseek::mat::card(&ix.q_b), key, p0, ik, &iq, &iw, c.idx_n_head, hd)).flatten();
                 if let Some(scores) = gpu {
                     let nk = ik.len() / hd;
                     let got: Vec<Vec<u32>> = long.par_iter().enumerate().map(|(i, &t)| {
@@ -491,9 +495,9 @@ impl<'a> GigaChat4Model<'a> {
         let on_gpu = gpu.then(|| {
             let q: Vec<f32> = qc.iter().map(|v| v * scale).collect();
             let kc: &[u16] = cache[..(p0 + nt) * row].reinterpret_cast();
-            if sels.iter().all(|s| s.is_none()) { return crate::deepseek::mat::mla_attn(key, p0, &q, kc, None, &causal(), nh, row, kl); }
+            if sels.iter().all(|s| s.is_none()) { return crate::deepseek::mat::mla_attn_on(crate::deepseek::mat::card(&w.k_b[0]), key, p0, &q, kc, None, &causal(), nh, row, kl); }
             let (idx, ns, cnt) = lists();
-            crate::deepseek::mat::mla_attn(key, p0, &q, kc, Some((&idx, ns)), &cnt, nh, row, kl)
+            crate::deepseek::mat::mla_attn_on(crate::deepseek::mat::card(&w.k_b[0]), key, p0, &q, kc, Some((&idx, ns)), &cnt, nh, row, kl)
         }).flatten();
         // Else one task per token and group of 4 heads; V is the first kl dims of each row.
         const G: usize = 4;

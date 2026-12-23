@@ -212,7 +212,7 @@ pub fn goes_back_like_fresh<M: rusting_strata::engine::kv::Sequence>(m: &mut M, 
 }
 
 /// Forks that take turns do not see each other's text.
-pub fn forks_are_apart<M: rusting_strata::engine::kv::Sequence + Clone>(m: &M, vocab: u32, tol: f32, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
+pub fn forks_are_apart<M: rusting_strata::engine::slots::Forks>(m: &M, vocab: u32, tol: f32, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
     let text = |k: u32| (0..24u32).map(|i| 1 + (i * i * 5 + i * k + k) % (vocab - 1)).collect::<Vec<_>>();
     let alone: Vec<Vec<f32>> = (2..5).map(|k| { let mut s = m.fork(); text(k).chunks(6).map(|c| read(&mut s, c)).last().unwrap() }).collect();
     let mut slots: Vec<M> = (0..3).map(|_| m.fork()).collect();
@@ -221,4 +221,35 @@ pub fn forks_are_apart<M: rusting_strata::engine::kv::Sequence + Clone>(m: &M, v
     for (a, b) in last.iter().zip(&alone) {
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tol), "a fork saw another's text");
     }
+}
+
+/// A weak check of `--split` on one GPU: it stands in for two cards (`backend::cards`), which panic when they get memory
+/// of each other, and the model must compute what it does on one. `load` runs once for each. Skipped unless
+/// `STRATA_TEST_BACKENDS` or `STRATA_TEST_GPU` names a backend.
+pub fn split_is_like_one<M: rusting_strata::engine::slots::Forks>(gpu: &std::sync::MutexGuard<'static, ()>, vocab: u32, tol: f32, load: impl Fn() -> M, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
+    use rusting_strata::deepseek::mat::{dev_bytes, dev_free};
+    let Some(kind) = std::env::var("STRATA_TEST_GPU").ok().or_else(|| selected_backends()?.into_iter().next()) else { return eprintln!("SKIP: no GPU backend named") };
+    struct Free;
+    impl Drop for Free { fn drop(&mut self) { dev_free() } }
+    let text: Vec<u32> = (0..76u32).map(|i| 1 + (i * i * 7 + i * 3 + 2) % (vocab - 1)).collect();
+    let all: Vec<Vec<f32>> = [vec![0], vec![0, 0]].into_iter().map(|devices| {
+        let cards = devices.len();
+        let _set = Set::new(gpu, |s| { s.gpu = Some(true); s.backend = Some(kind.clone()); s.devices = devices; s.fixed_experts = true; });
+        dev_free();
+        let _free = Free;
+        let mut m = load();
+        let bytes = dev_bytes();
+        assert!(bytes.len() == cards && bytes.iter().all(|&b| b > 0), "{cards} card(s) hold {bytes:?} bytes");
+        let mut out = read(&mut m, &text[..40]);
+        out.extend(read(&mut m, &text[40..70]));
+        for t in &text[70..] { out.extend(read(&mut m, &[*t])); }
+        if cards > 1 {
+            goes_back_like_fresh(&mut m, vocab, tol, &read);
+            forks_are_apart(&m, vocab, tol, &read);
+        }
+        out
+    }).collect();
+    let d = all[0].iter().zip(&all[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    eprintln!("two cards are {d} from one");
+    assert!(all[0].len() == all[1].len() && d <= tol, "two cards are {d} from one");
 }

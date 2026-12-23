@@ -172,7 +172,6 @@ pub struct MuseModel<'a> {
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     layers: Vec<Layer<'a>>,
-    layer_card: Vec<usize>,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
     /// Absolute position of row 0 of each layer's K/V cache (sliding-window layers drop old rows).
@@ -211,6 +210,10 @@ fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> 
     })
 }
 
+impl crate::engine::slots::Forks for MuseModel<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for MuseModel<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
@@ -228,37 +231,9 @@ impl Sequence for MuseModel<'_> {
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
-        let budgets: Vec<usize> = crate::deepseek::mat::dev::get()
-            .map(|d| d.lock().unwrap().part_budgets())
-            .unwrap_or_default();
-        let split_env = crate::settings::get().split.clone();
-        let layer_card = crate::nemochonk::plan_layer_cards(cfg.n_layer, &budgets, split_env.as_deref())?;
-        if budgets.len() > 1 {
-            let mut summary = Vec::new();
-            for c in 0..budgets.len() {
-                let first = layer_card.iter().position(|&x| x == c);
-                let last = layer_card.iter().rposition(|&x| x == c);
-                if let (Some(a), Some(b)) = (first, last) {
-                    summary.push(format!("GPU {c} [{a}..={b}] ({} layers)", b - a + 1));
-                }
-            }
-            crate::say!(
-                "muse-glimmer: tensor split across {} GPUs: {}",
-                budgets.len(),
-                summary.join(", ")
-            );
-        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
-            let card = layer_card[il];
-            let m = |n: &str| {
-                let name = format!("blk.{il}.{n}");
-                if budgets.len() > 1 {
-                    Mat::load_dense_budgeted_on(g, &name, card).with_context(|| name)
-                } else {
-                    Mat::load(g, &name).with_context(|| name)
-                }
-            };
+            let m = |n: &str| { let name = format!("blk.{il}.{n}"); Mat::load(g, &name).with_context(|| name) };
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
@@ -277,29 +252,13 @@ impl<'a> MuseModel<'a> {
                 post_ffw_norm: v("post_ffw_norm.weight")?,
             });
         }
-        let last_card = layer_card.last().copied().unwrap_or(0);
-        let out_w = if budgets.len() > 1 {
-            let mut ow = Mat::load_dense_budgeted_on(g, "output.weight", last_card)?;
-            if ow.gpu.is_none() {
-                ow = Mat::load_dense_budgeted(g, "output.weight")?;
-            }
-            ow
-        } else {
-            Mat::load(g, "output.weight")?
-        };
-        if budgets.len() > 1 {
-            let off = layers.iter().filter(|l| [&l.wq, &l.wk, &l.wv, &l.wgate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down].iter().any(|m| m.gpu.is_none())).count();
-            if off > 0 {
-                crate::say!("warning: the weights of {off} of {} layers do not all fit in the weight budget of their GPU and run on the CPU: change --split", cfg.n_layer);
-            }
-        }
+        let out_w = Mat::load(g, "output.weight")?;
         let n = cfg.n_layer;
         Ok(Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
             layers,
-            layer_card,
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
             cache_base: vec![0; n],
@@ -308,11 +267,6 @@ impl<'a> MuseModel<'a> {
             pending_feats: Vec::new(),
             cfg,
         })
-    }
-
-    /// GPU index assigned to each layer (`0..n_layer`).
-    pub fn layer_cards(&self) -> &[usize] {
-        &self.layer_card
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -795,7 +749,6 @@ mod tests {
         let rows = cfg.window + 255;
         let mut m = MuseModel {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
-            layer_card: vec![0],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
             cache_base: vec![0], kv: Kv::of(vec![0; rows]), capture_layers: vec![0], pending_feats: vec![],
         };
@@ -883,7 +836,6 @@ mod tests {
                     ffn_up: m(&b_fu1, 8, 8), ffn_down: m(&b_fd1, 8, 8), post_ffw_norm: norm(8),
                 },
             ],
-            layer_card: vec![0, 1],
             k_cache: vec![vec![], vec![]],
             v_cache: vec![vec![], vec![]],
             cache_base: vec![0, 0],
@@ -896,8 +848,8 @@ mod tests {
         let prefixes: [&[u32]; 3] = [&[1], &[2, 5, 3], &[0, 4, 6, 2, 7, 1]];
         let step_toks: [[u32; 3]; 3] = [[3, 6, 4], [7, 1, 2], [5, 0, 3]];
 
-        let mut solo: Vec<MuseModel> = (0..3).map(|_| base.fork()).collect();
-        let mut batched: Vec<MuseModel> = (0..3).map(|_| base.fork()).collect();
+        let mut solo: Vec<MuseModel> = (0..3).map(|_| crate::engine::slots::copy(&base)).collect();
+        let mut batched: Vec<MuseModel> = (0..3).map(|_| crate::engine::slots::copy(&base)).collect();
         for (i, p) in prefixes.iter().enumerate() {
             solo[i].prefill(p);
             batched[i].prefill(p);

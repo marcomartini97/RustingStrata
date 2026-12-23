@@ -5,8 +5,10 @@ use crate::{chat::{Json, Template, IMAGE_MARK}, engine::{self, Arch, Calls, Imag
 #[derive(Default)]
 pub struct DeepSeek;
 
+impl engine::slots::Forks for DsModel<'_> { fn fork(&self) -> Self { self.new_slot() } }
+
 impl engine::Model for DsModel<'_> {
-    engine::sequence!(self);
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> {
@@ -16,7 +18,6 @@ impl engine::Model for DsModel<'_> {
     }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
     fn chunk(&self) -> usize { self.chunk_limit(self.kv.toks.len()) }
-    fn slots(&mut self, n: usize) -> Vec<Self> { (0..n).map(|_| self.new_slot()).collect() }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, 0)) }
     fn describe(&self) -> String { describe(&self.cfg) }
 }

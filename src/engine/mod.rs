@@ -11,6 +11,8 @@ mod reply;
 mod run;
 mod sched;
 mod serve;
+pub mod slots;
+pub mod split;
 mod steer;
 #[cfg(test)]
 mod tests;

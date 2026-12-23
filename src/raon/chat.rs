@@ -31,8 +31,15 @@ impl Sequence for Seq<'_> {
     fn moved(&mut self) { self.m.moved(); }
 }
 
+impl engine::slots::Forks for Seq<'_> {
+    fn fork(&self) -> Self { Seq { m: self.m.fork(), dflash: None, suffix: (0, 0) } }
+    fn before_forks(&mut self, n: usize) {
+        if self.dflash.take().is_some() { crate::say!("note: --parallel {} turns the DFlash drafts of raon1 off", n + 1); }
+    }
+}
+
 impl engine::Model for Seq<'_> {
-    engine::sequence!(self);
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { self.m.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Raon::CHUNK) }

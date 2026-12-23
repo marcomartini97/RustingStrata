@@ -168,38 +168,21 @@ impl Sequence for Model<'_> {
     }
 }
 
-/// Slots of `each` bytes that fit in `free` bytes of VRAM after `first` bytes for everything else.
-fn slots_in(free: usize, first: usize, each: usize) -> usize {
-    free.saturating_sub(first).checked_div(each).unwrap_or(usize::MAX)
-}
-
-/// Assign each of `n_layer` layers to a GPU index in `0..budgets.len()`, honoring an explicit
-/// `--split` / `--split` spec when given, else splitting proportionally to per-GPU budgets.
-pub(crate) fn plan_layer_cards(
-    n_layer: usize,
-    budgets: &[usize],
-    split_spec: Option<&str>,
-) -> Result<Vec<usize>> {
-    if budgets.len() <= 1 || n_layer == 0 {
-        return Ok(vec![0; n_layer]);
+impl crate::engine::slots::Forks for Model<'_> {
+    fn fork(&self) -> Self { self.new_slot() }
+    /// The scratch of a whole prompt chunk comes before the sequences.
+    fn before_forks(&mut self, _n: usize) {
+        let (Some(pipe), Some(dev)) = (&self.pipe, mat::dev::get()) else { return };
+        let chunk = self.chunk_size(); // takes the device lock itself
+        let (mut pipe, dev) = (pipe.lock().unwrap(), dev.lock().unwrap());
+        // On failure the prompt path runs without the pipe, and the free VRAM is what is left.
+        let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
     }
-    let shares: Vec<f64> = match split_spec.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => crate::gpu_model::split_shares(spec, budgets.len())?,
-        None => budgets.iter().map(|&b| b.max(1) as f64).collect(),
-    };
-    let ends = crate::gpu_model::split_ends(&shares, n_layer);
-    let mut cards = Vec::with_capacity(n_layer);
-    for card in 0..budgets.len() {
-        let start = ends[card].min(n_layer);
-        let end = ends[card + 1].min(n_layer);
-        for _ in start..end {
-            cards.push(card);
-        }
+    /// The recurrent state of each Delta layer. The indexer keys and staged attention fall back to the CPU.
+    fn vram_on(&self, card: usize) -> usize {
+        let deltas = self.layers.iter().zip(&self.layer_card).filter(|(l, c)| **c == card && matches!(l.mixer, Mixer::Delta(_)));
+        if self.pipe.is_some() { deltas.count() * device::SLOT_LAYER_BYTES } else { 0 }
     }
-    while cards.len() < n_layer {
-        cards.push(budgets.len() - 1);
-    }
-    Ok(cards)
 }
 
 fn shape(g: &Gguf, name: &str, dims: &[usize]) -> Result<()> {
@@ -312,30 +295,12 @@ impl<'a> Model<'a> {
         }
         // On a small card the sparse indices and attention scratch of a long text need the rest.
         crate::settings::update(|s| { s.place.share.get_or_insert("0.7,0.9"); });
-        let budgets: Vec<usize> = crate::deepseek::mat::dev::get()
-            .map(|d| d.lock().unwrap().part_budgets())
-            .unwrap_or_default();
-        let split_env = crate::settings::get().split.clone();
-        let layer_card = plan_layer_cards(cfg.n_layer, &budgets, split_env.as_deref())?;
-        if budgets.len() > 1 {
-            let mut summary = Vec::new();
-            for c in 0..budgets.len() {
-                let first = layer_card.iter().position(|&x| x == c);
-                let last = layer_card.iter().rposition(|&x| x == c);
-                if let (Some(a), Some(b)) = (first, last) {
-                    summary.push(format!("GPU {c} [{a}..={b}] ({} layers)", b - a + 1));
-                }
-            }
-            crate::say!(
-                "nemochonk: tensor split across {} GPUs: {}",
-                budgets.len(),
-                summary.join(", ")
-            );
-        }
+        let mut layer_card = match mat::dev::get() { Some(d) => crate::engine::split::cards(&mut d.lock().unwrap(), g)?.to_vec(), None => vec![] };
+        layer_card.resize(cfg.n_layer, 0);
         let emb = Mat::load_host(g, "token_embd.weight")?;
         let last_card = layer_card.last().copied().unwrap_or(0);
         let mut output = Mat::load_dense_budgeted_on(g, "output.weight", last_card)?;
-        if output.gpu.is_none() && budgets.len() > 1 {
+        if output.gpu.is_none() && last_card > 0 {
             output = Mat::load_dense_budgeted(g, "output.weight")?;
         }
         let vector = |name: &str, n: usize| -> Result<Vec<f32>> {
@@ -905,7 +870,7 @@ impl Attention<'_> {
             let scores = mat::dev::get().and_then(|d| {
                 d.lock()
                     .unwrap()
-                    .idx_score_on(0, key, new, &self.index, qt, wt, 4, K, first, 1)
+                    .idx_score_on(mat::card(&self.ik), key, new, &self.index, qt, wt, 4, K, first, 1)
             });
             let batch: Vec<_> = (lo..hi)
                 .into_par_iter()
@@ -1007,6 +972,7 @@ impl Attention<'_> {
                 .flat_map(|z| z[..4096].iter().copied())
                 .collect();
             if let Some(y) = mat::attn_rows(
+                mat::card(&self.ik),
                 &q,
                 k.reinterpret_cast(),
                 v.reinterpret_cast(),
@@ -1034,6 +1000,7 @@ impl Attention<'_> {
                 .collect();
             let ids: Vec<_> = selections.iter().flatten().map(|&i| i as u32).collect();
             if let Some(y) = mat::attn_sel(
+                mat::card(&self.ik),
                 &queries,
                 k.reinterpret_cast(),
                 v.reinterpret_cast(),
@@ -1860,28 +1827,6 @@ impl<'a> Model<'a> {
         };
         s.clear();
         s
-    }
-
-    /// How many of `want` slots fit in VRAM. A slot keeps its recurrent state on the card of each Delta layer, outside
-    /// the weight budget. The hot experts still to be loaded and the scratch of a whole prompt chunk come first.
-    pub fn fit_slots(&self, want: usize) -> usize {
-        // For the caches that come and go: the indexer keys and staged attention, which fall back to the CPU.
-        const ROOM: usize = 256 << 20;
-        let (Some(pipe), Some(dev)) = (&self.pipe, mat::dev::get()) else { return want };
-        let chunk = self.chunk_size(); // takes the device lock itself
-        let (mut pipe, dev) = (pipe.lock().unwrap(), dev.lock().unwrap());
-        // On failure the prompt path runs without the pipe, and the free VRAM read below is what is left.
-        let _ = pipe.ensure(&dev, chunk, self.cfg.n_expert);
-        let mut fit = want;
-        for (card, part) in dev.parts.iter().enumerate() {
-            let on_card = || self.layers.iter().zip(&self.layer_card).filter(|&(_, &c)| c == card).map(|(l, _)| l);
-            let deltas = on_card().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count();
-            let Ok((free, _)) = part.be.mem_info() else { continue };
-            // Slots may take up to half of the VRAM that experts fill.
-            let experts = self.experts.as_ref().and_then(|c| c.vram.as_ref()).map_or(0, |v| v.lock().unwrap().bytes_on(card));
-            fit = fit.min(slots_in(free + experts / 2, ROOM, deltas * device::SLOT_LAYER_BYTES));
-        }
-        fit.max(1)
     }
 
     /// Layers with a dense matrix that is not on their card. One of them is enough to turn the GPU pipe off.
@@ -3340,13 +3285,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn slots_fit_after_everything_else() {
-        assert_eq!(slots_in(1000, 400, 100), 6);
-        assert_eq!(slots_in(300, 400, 100), 0);
-        assert_eq!(slots_in(300, 400, 0), usize::MAX); // a card without recurrent layers limits nothing
-    }
-
     /// Batched decode on the real weights: a sequence must not depend on what it shares the batch with, and must stay
     /// as close to its own steps as the same tokens read as one prompt do (other kernels, other rounding).
     #[test]
@@ -3359,7 +3297,7 @@ mod tests {
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;
         let mut a = Model::new(&g)?;
         assert!(a.layers_off_card().is_empty(), "the weights do not fit: the batched path would not run");
-        assert_eq!(a.fit_slots(2), 2);
+        assert_eq!(crate::engine::slots::forks(&mut a, 1).len(), 1);
         let mut b = a.new_slot();
         let texts = ["The lighthouse keeper climbed the stairs every evening and lit the lamp before the ships",
             "A hash map stores each key in a bucket. To find a key, it computes the hash of the key and then looks"];
@@ -3565,39 +3503,6 @@ mod tests {
             ensure!(mean <= noise && sorted[1] <= 2. * noise, "VRAM experts change the logits by more than rounding");
         }
         Ok(())
-    }
-
-    #[test]
-    fn plan_layer_cards_handles_single_proportional_and_explicit_splits() {
-        // Single GPU or CPU-only -> all layers on 0.
-        assert_eq!(plan_layer_cards(40, &[], None).unwrap(), vec![0; 40]);
-        assert_eq!(plan_layer_cards(40, &[8 << 30], None).unwrap(), vec![0; 40]);
-
-        // Two equal GPUs -> 20 / 20 split.
-        let eq = plan_layer_cards(40, &[8 << 30, 8 << 30], None).unwrap();
-        assert_eq!(eq.iter().filter(|&&c| c == 0).count(), 20);
-        assert_eq!(eq.iter().filter(|&&c| c == 1).count(), 20);
-        assert!(eq[..20].iter().all(|&c| c == 0) && eq[20..].iter().all(|&c| c == 1));
-
-        // Explicit --split 30,70 -> 12 / 28 split.
-        let sp = plan_layer_cards(40, &[8 << 30, 8 << 30], Some("30,70")).unwrap();
-        assert_eq!(sp.iter().filter(|&&c| c == 0).count(), 12);
-        assert_eq!(sp.iter().filter(|&&c| c == 1).count(), 28);
-        assert!(sp[..12].iter().all(|&c| c == 0) && sp[12..].iter().all(|&c| c == 1));
-
-        // Proportional to unequal VRAM budgets (1:3 -> 10 / 30).
-        let un = plan_layer_cards(40, &[4 << 30, 12 << 30], None).unwrap();
-        assert_eq!(un.iter().filter(|&&c| c == 0).count(), 10);
-        assert_eq!(un.iter().filter(|&&c| c == 1).count(), 30);
-
-        // Three GPUs with explicit 1,2,1 -> 10 / 20 / 10.
-        let three = plan_layer_cards(40, &[8 << 30; 3], Some("1,2,1")).unwrap();
-        assert_eq!(three.iter().filter(|&&c| c == 0).count(), 10);
-        assert_eq!(three.iter().filter(|&&c| c == 1).count(), 20);
-        assert_eq!(three.iter().filter(|&&c| c == 2).count(), 10);
-
-        // Wrong count of split shares must fail.
-        assert!(plan_layer_cards(40, &[8 << 30; 2], Some("30,30,40")).is_err());
     }
 
     #[test]

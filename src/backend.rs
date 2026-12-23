@@ -5,6 +5,10 @@ use crate::quant::GgmlType;
 use crate::weights::Tensor;
 use std::any::Any;
 
+#[macro_use]
+mod cards;
+pub use cards::open_all;
+
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
 pub const ATT_SPLITS: usize = 32;
 /// Splits of the one-head-per-block decode attention used below ATT_GQA_MIN positions.
@@ -105,12 +109,6 @@ pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()
         anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
     }
     Ok(())
-}
-
-/// Opens every device of a `--device` list, after the check above. Callers open a list through this, not one device at a time.
-pub fn open_all(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<Vec<Box<dyn Backend>>> {
-    check_devices(kind, devices)?;
-    devices.iter().map(|&d| open(kind, d)).collect()
 }
 
 pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend>> {
@@ -266,6 +264,7 @@ pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> 
 /// See `Backend::read_later`. It may run on another thread.
 pub type LateRead = Box<dyn FnOnce(usize, &mut [u8]) -> bool + Send>;
 
+cards::backend! {
 pub trait Backend: Send {
     /// Optional access for separately compiled CUDA model extensions.
     fn cuda_gpu(&self) -> Option<&crate::cuda::Gpu> { None }
@@ -1129,6 +1128,7 @@ pub trait Backend: Send {
         self.moe_gemv(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq)?;
         self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
+}
 }
 
 /// Typed copies. Positions and counts are in elements of `T`.

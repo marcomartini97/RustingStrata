@@ -981,21 +981,15 @@ pub struct GpuModel<'a> {
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
 }
 
-/// Layer shares of `--split`: one positive number per device, such as `60,40`.
-pub fn split_shares(spec: &str, n: usize) -> anyhow::Result<Vec<f64>> {
-    let v = spec.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0)
-        .with_context(|| format!("--split {spec}: `{}` is not a positive number", s.trim()))).collect::<anyhow::Result<Vec<_>>>()?;
-    ensure!(v.len() == n, "--split {spec}: {} share(s) for {n} device(s) (give one per device in --device order)", v.len());
-    Ok(v)
-}
+pub use crate::engine::split::{ends as split_ends, shares as split_shares};
 
-/// The ends of the layer ranges (after a leading 0) of `n` layers split in proportion to `share`.
-pub fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
-    let total: f64 = share.iter().sum();
-    let (mut ends, mut acc) = (vec![0], 0.0);
-    for f in share { acc += f; ends.push((acc / total * n as f64).round() as usize); }
-    ends
+/// The devices of a split do not fit the same number of slots: this many fit on each.
+#[derive(Debug)]
+pub struct FewerSlots(pub usize);
+impl std::fmt::Display for FewerSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "only {} slots fit on every device", self.0) }
 }
+impl std::error::Error for FewerSlots {}
 
 fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
     if let Ok(t) = t { *total += t.data.len(); }
@@ -1149,7 +1143,7 @@ impl<'a> GpuModel<'a> {
         }
         // Every part holds the state of every slot (a part short of VRAM takes fewer).
         let fit: Vec<usize> = parts.iter().map(|p| p.slots()).collect();
-        ensure!(fit.iter().all(|&s| s == fit[0]), "--parallel {ns}: the devices fit {fit:?} slots; lower --parallel or --ctx");
+        if let Some(&few) = fit.iter().min() && fit.iter().any(|&s| s != few) { return Err(FewerSlots(few).into()); }
         // One draft length for every part: each caps it by its own backend's verify rows.
         let k = parts.iter().map(|p| p.k).min().unwrap();
         let nsnap = parts.iter().map(|p| p.nsnap).min().unwrap();

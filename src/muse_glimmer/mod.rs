@@ -40,8 +40,18 @@ impl Sequence for Seq<'_> {
     fn moved(&mut self) { self.m.moved(); }
 }
 
+impl engine::slots::Forks for Seq<'_> {
+    fn fork(&self) -> Self { Seq { m: self.m.fork(), dflash: None } }
+    fn before_forks(&mut self, n: usize) {
+        if self.dflash.take().is_some() {
+            crate::say!("note: --parallel {} turns the DFlash drafts of muse-glimmer off", n + 1);
+            self.m.set_capture_layers(vec![]);
+        }
+    }
+}
+
 impl engine::Model for Seq<'_> {
-    engine::sequence!(self);
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { self.m.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.m.cfg.n_vocab, self.m.cfg.n_embd) }
     fn chunk(&self) -> usize { engine::chunk(Muse::CHUNK) }
@@ -59,13 +69,6 @@ impl engine::Model for Seq<'_> {
         Ok(match &mut self.dflash { Some(d) if smp.is_greedy() => d.draft(&mut self.m, id, room, eos), _ => None })
     }
     fn drafts(&self) -> Drafts { self.dflash.as_ref().map(|d| ("DFlash", d.drafts.0, d.drafts.1)) }
-    fn slots(&mut self, n: usize) -> Vec<Self> {
-        if n > 0 && self.dflash.take().is_some() {
-            crate::say!("note: --parallel {} turns the DFlash drafts of muse-glimmer off", n + 1);
-            self.m.set_capture_layers(vec![]);
-        }
-        (0..n).map(|_| Seq { m: self.m.fork(), dflash: None }).collect()
-    }
     fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
         let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
         let logits = forward::MuseModel::step_batch(&mut slots.iter_mut().map(|s| &mut s.m).collect::<Vec<_>>(), &ids);

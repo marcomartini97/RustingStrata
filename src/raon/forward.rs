@@ -243,6 +243,10 @@ pub fn rda_recurrent_step(
     out
 }
 
+impl crate::engine::slots::Forks for RaonModel<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for RaonModel<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub struct NemoChonk;
 
 impl engine::Model for NemoModel<'_> {
-    engine::sequence!(self);
+    engine::sequence!(self, forks);
     fn ctx(&self) -> usize { self.cfg.n_ctx }
     fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, super::forward::N_EMBD) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> Result<Vec<f32>> {
@@ -26,10 +26,6 @@ impl engine::Model for NemoModel<'_> {
     }
     fn drafts(&self) -> Drafts { self.draft_stats() }
     fn chunk(&self) -> usize { self.chunk_size() }
-    fn slots(&mut self, n: usize) -> Vec<Self> {
-        if n == 0 { return vec![]; }
-        (1..self.fit_slots(n + 1)).map(|_| self.new_slot()).collect()
-    }
     fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
         let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
         Ok(Self::step_batch(slots, &ids)?.into_iter().map(engine::Next::Logits).collect())

@@ -166,6 +166,10 @@ fn kpool_select(ix: &Indexer, rope: &Rope, cfg: &Hy4Config, open: &mut Vec<f32>,
     sel
 }
 
+impl crate::engine::slots::Forks for Hy4Model<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for Hy4Model<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }

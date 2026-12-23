@@ -191,13 +191,6 @@ pub trait Sequence {
         self.kv_mut().marks.push(m);
         r
     }
-
-    /// Another, empty sequence on the same weights.
-    fn fork(&self) -> Self where Self: Clone {
-        let mut s = self.clone();
-        s.clear();
-        s
-    }
 }
 
 /// A copy on a device of something the sequence holds. A forked sequence makes its own.
@@ -207,12 +200,12 @@ impl<T> Clone for OnCard<T> { fn clone(&self) -> Self { OnCard(None) } }
 impl<T> std::ops::Deref for OnCard<T> { type Target = Option<T>; fn deref(&self) -> &Option<T> { &self.0 } }
 impl<T> std::ops::DerefMut for OnCard<T> { fn deref_mut(&mut self) -> &mut Option<T> { &mut self.0 } }
 
-/// The part of [`Model`](super::Model) that a [`Sequence`] answers. With `forks`, `--parallel` runs forks of it.
+/// The part of [`Model`](super::Model) that a [`Sequence`] answers. With `forks` (it is [`Forks`](super::slots::Forks)), `--parallel` works too.
 #[macro_export]
 macro_rules! engine_sequence {
     ($s:ident, forks) => {
         $crate::engine_sequence!($s);
-        fn slots(&mut $s, n: usize) -> Vec<Self> { (0..n).map(|_| $crate::engine::kv::Sequence::fork(&*$s)).collect() }
+        fn slots(&mut $s, n: usize) -> Vec<Self> { $crate::engine::slots::forks($s, n) }
     };
     ($s:ident) => {
         fn toks(&$s) -> &[u32] { &$crate::engine::kv::Sequence::kv(&*$s).toks }
@@ -297,7 +290,7 @@ mod tests {
         let mut m = Toy::new();
         for i in 1..=5 { m.read(&[i]); m.mark(None); }
         assert_eq!(m.kv.marks.iter().map(|m| m.len).collect::<Vec<_>>(), [1, 4, 5]);
-        let mut f = m.fork();
+        let mut f = crate::engine::slots::copy(&m);
         f.same_as(&[]);
         assert_eq!(f.reusable(&[1, 2]), 0);
         f.read(&[4]);

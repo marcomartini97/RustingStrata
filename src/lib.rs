@@ -1,3 +1,5 @@
+// `backend::cards` goes through the methods of `Backend` one by one.
+#![recursion_limit = "512"]
 pub mod memory;
 pub mod host_attn;
 pub mod term;

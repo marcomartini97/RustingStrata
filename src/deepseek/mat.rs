@@ -98,7 +98,7 @@ pub(crate) mod dev {
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
     pub(crate) struct Part {
         index: usize,
-        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
+        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, pub(super) bytes: usize,
         pub(crate) budget: usize, room: usize, pub(super) device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
@@ -120,9 +120,6 @@ pub(crate) mod dev {
     const CHUNK: usize = 64 << 20;
     /// Offset alignment of an expert in its chunk.
     const CHUNK_ALIGN: usize = 256;
-    /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
-    const SMALL_MAX: usize = 1 << 20;
-    const SMALL_CHUNK: usize = 4 << 20;
     /// The size of a new chunk for an expert of `len` bytes when `left` bytes of budget remain: `CHUNK`, or the 2 MiB
     /// multiples left below it; an expert over `CHUNK` gets a chunk of its own, its size rounded up to 2 MiB. None
     /// when the expert does not fit.
@@ -189,9 +186,6 @@ pub(crate) mod dev {
         rows: usize,
     }
 
-    /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
-    #[allow(dead_code)]
-    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
     /// One matrix of an expert slot (`Dev::add_slots`).
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) struct SlotMat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub len: usize, pub exl3: Option<crate::exl3::Exl3Slice> }
@@ -219,28 +213,24 @@ pub(crate) mod dev {
         uploaded: std::collections::HashMap<(usize, usize), u32>,
         slabs: std::collections::HashMap<(usize, usize), std::sync::Weak<SlabBuf>>,
         freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        /// The chunk `small_f32` carves its buffers from and the bytes used of it.
-        small: Mutex<Option<(Buf, usize)>>,
         now: u64,
         cur: usize,
         lookups: u64,
         /// Local patch (multi-GPU): the stacked expert tensor (base address, bytes) of the expert being looked up.
         group: Option<(usize, usize)>,
-        /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
-        #[allow(dead_code)]
-        nemo_scratch: std::sync::Mutex<Option<Buf>>,
         /// Local patch: stacked expert tensor base address -> GPU that holds all of its experts; bytes promised per GPU.
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
-        deepseek: bool,
+        pub(crate) deepseek: bool,
         pub(crate) traffic: ExpertTraffic,
         // Slots reserved by chunk-order replay. Their old bytes must not be
         // used until the requested matrix has actually been uploaded.
         pending: std::collections::HashSet<u32>,
-        /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
+        /// `mla_attn` key caches: caller key -> (buffer, rows uploaded).
         kv: std::collections::HashMap<usize, (Buf, usize)>,
-        /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
-        gdn: std::collections::HashMap<usize, Buf>,
+        /// `gdn_prompt` states: caller key -> their GPU and [s | conv] (f32).
+        gdn: std::collections::HashMap<usize, (usize, Buf)>,
+        pub(crate) split: crate::engine::split::Split,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
         pub(crate) expert_cache: std::sync::Weak<crate::experts::Cache>,
@@ -717,13 +707,10 @@ pub(crate) mod dev {
         // The weight budget (plain weights and expert cache) is the architecture's share of free VRAM (80% by default, 90% for GLM), which keeps the old defaults on a
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
-        let mut bes = vec![];
-        for &d in &ids {
-            match crate::backend::open(kind.as_deref(), d) {
-                Ok(be) => bes.push(be),
-                Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
-            }
-        }
+        let bes = match crate::backend::open_all(kind.as_deref(), &ids) {
+            Ok(b) => b,
+            Err(e) => { crate::say!("{e:#}; running without a GPU"); return None; }
+        };
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
         let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
@@ -781,8 +768,8 @@ pub(crate) mod dev {
         assert_ne!(be.kv_words_v(128, 128), 128);
         let q = [0.; 128];
         let kv = [0; 128];
-        assert!(dev.attn_rows(&q, &kv, &kv, 0, 1, 1, 1, 128, 0).is_none());
-        assert!(dev.attn_sel(&q, &kv, &kv, &[0], &[1], 1, 1, 1, 128).is_none());
+        assert!(dev.attn_rows(0, &q, &kv, &kv, 0, 1, 1, 1, 128, 0).is_none());
+        assert!(dev.attn_sel(0, &q, &kv, &kv, &[0], &[1], 1, 1, 1, 128).is_none());
     }
 
     #[test]
@@ -792,7 +779,7 @@ pub(crate) mod dev {
         assert!(!dev.parts[0].be.has_indexer());
         let keys = [0.; 128];
         let id = keys.as_ptr() as usize;
-        assert!(dev.idx_score(id, 0, &keys, &keys, &[1.], 1, 128).is_none());
+        assert!(dev.idx_score(0, id, 0, &keys, &keys, &[1.], 1, 128).is_none());
         assert!(dev.idx_topk_on(0, id, 0, &keys, &keys, &[1.], 1, 128, 0, 1, 1, 1, 0, &[]).is_none());
         assert!(!dev.kv.contains_key(&id));
     }
@@ -993,20 +980,28 @@ pub(crate) mod dev {
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, false)
+            self.upload_any(None, data, ty, rows, cols, scale, false)
+        }
+        /// `upload` on GPU `card` while it has room, else on one that does.
+        pub(crate) fn upload_near(&mut self, card: Option<usize>, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any(card, data, ty, rows, cols, scale, false)
         }
         /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
         /// never dropped like the pages of a mapped file.
         #[allow(dead_code)]
         pub fn upload_heap(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, ty, rows, cols, scale, true)
+            self.upload_any(None, data, ty, rows, cols, scale, true)
         }
-        fn upload_any(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+        /// `card` while its budget has room for `len` more bytes, else where `pick` finds it.
+        pub(crate) fn near(&mut self, card: Option<usize>, len: usize) -> usize {
+            match card { Some(c) if self.part_budget_left(c) >= len => c, _ => self.pick(len) }
+        }
+        fn upload_any(&mut self, card: Option<usize>, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             let key = (data.as_ptr() as usize, data.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
-            let d = self.pick(data.len());
+            let d = self.near(card, data.len());
             let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
                 Some(id) => id,
                 None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
@@ -1556,178 +1551,6 @@ pub(crate) mod dev {
             RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(y)
         }
-        /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
-        /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise
-        /// take ~870 MiB for 84 MiB of data. Larger vectors get their own allocation.
-        pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
-            let p = self.parts.first()?;
-            let bytes = 4 * v.len().max(1);
-            let b = if bytes > SMALL_MAX || !arena_on(&*p.be) { p.be.alloc(bytes).ok()? } else {
-                let mut cur = self.small.lock().unwrap();
-                let len = bytes.next_multiple_of(CHUNK_ALIGN);
-                if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
-                let (chunk, used) = cur.as_mut().unwrap();
-                let view = Buf::new(chunk.addr() + *used as u64, bytes, chunk.clone());
-                *used += len;
-                view
-            };
-            if !v.is_empty() { p.be.put(v, &b, 0).ok()?; } else { p.be.put(&[0f32], &b, 0).ok()?; }
-            Some(b)
-        }
-        /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
-        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
-        #[allow(dead_code)]
-        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize) -> Option<NemoGdp> {
-            self.parts.first()?;
-            let up = |v: &[f32]| self.small_f32(v);
-            let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
-            Some(NemoGdp { conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
-        }
-        /// NemoChonk's MoE projections of a prompt chunk of `nt` tokens in one round trip: the router `gate` and the
-        /// latent `lat` on the routed rows `xr`, the shared expert (`up_sh`, the clamped squared ReLU, `down_sh`) on
-        /// the conditioned rows `xc`. Returns (logits, latent, shared down rows), each token-major. None unless the
-        /// four matrices are in VRAM on the first GPU or the chunk does not fit the scratch.
-        #[allow(clippy::too_many_arguments)]
-        #[allow(dead_code)]
-        pub fn nemo_moe_chunk_in(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: &[f32], xc: &[f32], nt: usize, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-            let p = self.parts.first()?;
-            let all = [*gate, *lat, *up_sh, *down_sh];
-            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
-            if nt == 0 || xr.len() != nt * gate.cols || xc.len() != nt * up_sh.cols
-                || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
-            // Scratch floats: xr, xc, the up rows, then the logits, latent and shared down rows (contiguous outputs).
-            let sizes = [xr.len(), xc.len(), nt * nu, nt * ne, nt * nl, nt * nd];
-            let total: usize = sizes.iter().sum();
-            let mut sc = self.nemo_scratch.lock().unwrap();
-            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
-            let base = sc.as_ref()?.addr();
-            let at = |i: usize| base + 4 * sizes[..i].iter().sum::<usize>() as u64;
-            let (xa, xca, act, lg, la, sh) = (at(0), at(1), at(2), at(3), at(4), at(5));
-            let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            p.be.put(xr, sc.as_ref()?, 0).ok()?;
-            p.be.put(xc, sc.as_ref()?, sizes[0]).ok()?;
-            if nt <= 4 {
-                p.be.gemvn(&ts[0], xa, gate.cols, lg, ne, nt).ok()?;
-                p.be.gemvn(&ts[1], xa, lat.cols, la, nl, nt).ok()?;
-                p.be.gemvn(&ts[2], xca, up_sh.cols, act, nu, nt).ok()?;
-                p.be.relu_sqr(act, nt * nu, lim).ok()?;
-                p.be.gemvn(&ts[3], act, nu, sh, nd, nt).ok()?;
-            } else {
-                p.be.gemm_dense(&ts[0], nt, xa, gate.cols, lg, ne, 0).ok()?;
-                p.be.gemm_dense(&ts[1], nt, xa, lat.cols, la, nl, 0).ok()?;
-                p.be.gemm_dense(&ts[2], nt, xca, up_sh.cols, act, nu, 0).ok()?;
-                p.be.relu_sqr(act, nt * nu, lim).ok()?;
-                p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
-            }
-            trip();
-            let mut v = p.be.get(sc.as_ref()?, (lg - base) as usize / 4, nt * (ne + nl + nd)).ok()?;
-            drop(owned);
-            let shared = v.split_off(nt * (ne + nl));
-            let latent = v.split_off(nt * ne);
-            Some((v, latent, shared))
-        }
-        /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
-        #[allow(clippy::too_many_arguments)]
-        #[allow(dead_code)]
-        pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
-            let p = self.parts.first()?;
-            let (xa, ya) = (g.work.addr(), g.work.addr() + 4 * (x.len() + 2 * h * (dk + r * (dk + dv)) + h + r * h + h * dv + h * dv) as u64);
-            if (x.len() + 2 * h * (dk + r * (dk + dv)) + 2 * h * dv + h + r * h + o.rows) * 4 > g.work.len() { return None; }
-            p.be.put(x, &g.work, 0).ok()?;
-            self.nemo_gdp_dev(g, ms, o, xa, ya, x.len(), h, dk, dv, r, eps, conv_eps, dmin)?;
-            trip();
-            p.be.get(&g.work, (ya - xa) as usize / 4, o.rows).ok()
-        }
-        /// A NemoChonk recurrent layer, one token, queued without a readback: the six projections `ms` = q, k, v, alpha,
-        /// beta, gate of the `n_in` floats at device address `x`, the conv, the delta-net core with the gate and the norm,
-        /// then the output projection `o` into `y`. Scratch is the part of `g.work` after its first `n_in` floats. None
-        /// unless all seven matrices are in VRAM on the first GPU.
-        #[allow(clippy::too_many_arguments)]
-        #[allow(dead_code)]
-        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
-            let p = self.parts.first()?;
-            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
-            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let (owned, ts) = self.tensors(p, &[&all])?;
-            let ch = h * (dk + r * (dk + dv));
-            // work: (x's place), qkv, conv out, alpha, beta, gate, read, (y's place).
-            let offs = [n_in, n_in + ch, n_in + 2 * ch, n_in + 2 * ch + h, n_in + 2 * ch + h + r * h, n_in + 2 * ch + h + r * h + h * dv];
-            let at = |i: usize| g.work.addr() + 4 * offs[i] as u64;
-            if offs[5] + h * dv > g.work.len() / 4 { return None; }
-            let (qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5));
-            let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
-            for i in 0..6 { p.be.gemv(&ts[i], x, outs[i]).ok()?; }
-            p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
-            p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            p.be.gemv(&ts[6], rd, y).ok()?;
-            drop(owned);
-            Some(())
-        }
-        /// A NemoChonk recurrent layer on a chunk of `nt` tokens, all on the device: `x` is `nt` rows of the block input; the six
-        /// projections `ms` (q, k, v, alpha, beta, gate) land in [token][channel] buffers, then `nemo_conv_chunk`, `nemo_gdp_scan`
-        /// (the state and conv state of `g` advance by the chunk) and the output projection `o`. One upload and one readback.
-        /// None unless all seven matrices are in VRAM on the first GPU.
-        #[allow(clippy::too_many_arguments)]
-        #[allow(dead_code)]
-        pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
-            let p = self.parts.first()?;
-            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
-            if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let (owned, ts) = self.tensors(p, &[&all])?;
-            let (n_in, ch) = (x.len() / nt, h * (dk + r * (dk + dv)));
-            // Scratch floats: x, qkv, conv out, alpha, beta, gate, read, y (each a block of nt rows).
-            let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv, o.rows];
-            let total: usize = sizes.iter().map(|s| s * nt).sum();
-            let mut sc = self.nemo_scratch.lock().unwrap();
-            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
-            let base = sc.as_ref()?.addr();
-            let mut at = [0u64; 8];
-            let mut off = 0u64;
-            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
-            let [xa, qkv, mixed, al, be, gt, rd, ya] = at;
-            p.be.put(x, sc.as_ref()?, 0).ok()?;
-            // (matrix, output address, output row stride)
-            let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            for (i, (y, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0).ok()?; }
-            }
-            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).ok()?; }
-            trip();
-            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).ok();
-            drop(owned);
-            y
-        }
-        /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
-        /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
-        /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the
-        /// shape is outside its limits or does not fit the scratch.
-        #[allow(clippy::too_many_arguments)]
-        #[allow(dead_code)]
-        pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
-            let p = self.parts.first()?;
-            // CUDA currently uses host attention. Avoid uploading Q and the full
-            // prefix K/V only to hit the unsupported backend method.
-            if p.be.name() == "cuda" { return None; }
-            let n = p0 + nt;
-            if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
-                || kc.len() < n * hd || vc.len() < n * hd { return None; }
-            let qo = nt * nh * hd;
-            let total = 2 * qo + 2 * n * hd;
-            let mut sc = self.nemo_scratch.lock().unwrap();
-            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
-            let base = sc.as_ref()?.addr();
-            let (qa, oa, ka, va) = (base, base + 4 * qo as u64, base + 8 * qo as u64, base + 4 * (2 * qo + n * hd) as u64);
-            p.be.put(q, sc.as_ref()?, 0).ok()?;
-            p.be.put(&kc[..n * hd], sc.as_ref()?, 2 * qo).ok()?;
-            p.be.put(&vc[..n * hd], sc.as_ref()?, 2 * qo + n * hd).ok()?;
-            p.be.nemo_attn_chunk(qa, ka, va, oa, p0, nt, nh, hd, scale).ok()?;
-            trip();
-            p.be.get(sc.as_ref()?, qo, qo).ok()
-        }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
@@ -1760,13 +1583,13 @@ pub(crate) mod dev {
         /// Causal attention of `nt` consecutive queries (`q`: `nh` heads of `hd` each) over the f16 rows `k`, `v`
         /// (`nkv` heads a position; the first query sits at row `base`), a query seeing its last `win` keys
         /// (0: all). None when the backend has no kernel for it or the cache is not f16 there.
-        pub fn attn_rows(&self, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
-            let be = &self.parts.first()?.be;
+        pub fn attn_rows(&self, d: usize, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
+            let be = &self.parts.get(d)?.be;
             if nt == 0 || nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 ||
                 q.len() != nt.checked_mul(nh)?.checked_mul(hd)? || k.len() != v.len() ||
                 be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
             if k.len() < base.checked_add(nt)?.checked_mul(nkv)?.checked_mul(hd)? { return None; }
-            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
+            let (b, o) = sections(&self.parts[d], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
@@ -1778,14 +1601,14 @@ pub(crate) mod dev {
         }
         /// Attention of `nt` queries over their own key lists (`Backend::attn_sel`): `idx` holds `idx.len() / nt`
         /// positions a query, `cnt` how many of them count; `k`/`v` are all the f16 rows of the layer.
-        pub fn attn_sel(&self, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
-            let be = &self.parts.first()?.be;
+        pub fn attn_sel(&self, d: usize, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
+            let be = &self.parts.get(d)?.be;
             if nt == 0 || nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 ||
                 q.len() != nt.checked_mul(nh)?.checked_mul(hd)? || k.len() != v.len() ||
                 be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
             if idx.is_empty() || idx.len() % nt != 0 || cnt.len() != nt ||
                 cnt.iter().any(|&n| n <= 0 || n as usize > idx.len() / nt) { return None; }
-            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
+            let (b, o) = sections(&self.parts[d], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
@@ -1796,14 +1619,10 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[5] / 4, q.len()).ok()
         }
-        /// `Backend::mla_attn` on the first GPU: `sel` gives each query its `ns` key positions (the first `cnt[t]`
+        /// `Backend::mla_attn` on GPU `d`: `sel` gives each query its `ns` key positions (the first `cnt[t]`
         /// valid); without it query t sees rows 0..cnt[t] of `kc`.
         /// The key rows stay on the card under `key`: rows from `new` on (and any not yet uploaded) go up, the ones
         /// before are taken as unchanged since the last call.
-        pub fn mla_attn(&mut self, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-            self.mla_attn_on(0, KeyRows::append(key, new, kc), q, sel, cnt, nh, hd, vd)
-        }
-        /// `mla_attn` on GPU `d`, its key rows kept there.
         pub fn mla_attn_on(&mut self, d: usize, keys: KeyRows<'_>, q: &[f32], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
             self.mla_with_rows(d, keys, q, sel, cnt, nh, hd, vd, |be, b, at, n| be.get(b, at, n).ok())
         }
@@ -1866,27 +1685,28 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[4] / 4, nt * wo_b.rows).ok()
         }
-        /// A whole absorbed MLA attention of a prompt on the first GPU: `q` [t][head][kd] (nope dims, then rope dims,
+        /// A whole absorbed MLA attention of a prompt on the GPU of its matrices: `q` [t][head][kd] (nope dims, then rope dims,
         /// roped), `kb[h]` (kl x nope) absorbs head h's query, `mla_attn` runs on the cached rows `kc` (hd = kl + rope
         /// a row, scores times `scale`), `vb[h]` (vd x kl) maps head h's output. Returns [t][head][vd]. None when a
         /// matrix is not on that GPU or the backend lacks a kernel.
         pub fn mla_prompt(&mut self, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], kb: &[Mat], vb: &[Mat], hd: usize, scale: f32) -> Option<Vec<f32>> {
             let (nt, nh, kl, vd) = (cnt.len(), kb.len(), kb.first()?.rows, vb.first()?.rows);
             let kd = q.len() / (nt * nh);
-            if kb.iter().chain(vb).any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
-            let kaddr = self.rows_on_card(key, new, bytes_of(kc), 2 * hd)?;
+            let d = self.resident_part(kb.first()?)?;
+            if kb.iter().chain(vb).any(|m| self.resident_part(m) != Some(d)) { return None; }
+            let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
             let idx = sel.map_or(&[][..], |s| s.0);
             let sz = [4 * q.len(), 4 * nt * nh * hd, 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * kl, 4 * nt * nh * vd];
             // Short of VRAM (the expert cache took it): the two halves of the queries one after the other, as the CPU
             // fallback is far slower. Each query's result does not depend on the others.
-            let Some((b, o)) = sections(&self.parts[0], &sz) else {
+            let Some((b, o)) = sections(&self.parts[d], &sz) else {
                 if nt < 16 { return None; }
                 let (h, ns) = (nt / 2, sel.map_or(0, |s| s.1));
                 let mut y = self.mla_prompt(key, new, &q[..h * nh * kd], kc, sel.map(|s| (&s.0[..h * ns], ns)), &cnt[..h], kb, vb, hd, scale)?;
                 y.extend(self.mla_prompt(key, new, &q[h * nh * kd..], kc, sel.map(|s| (&s.0[h * ns..], ns)), &cnt[h..], kb, vb, hd, scale)?);
                 return Some(y);
             };
-            let be = &self.parts[0].be;
+            let be = &self.parts[d].be;
             be.put(q, &b, 0).ok()?;
             if !idx.is_empty() { be.put(idx, &b, o[2] / 4).ok()?; }
             be.put(cnt, &b, o[3] / 4).ok()?;
@@ -1897,7 +1717,7 @@ pub(crate) mod dev {
             };
             // nt <= 4: every (token, head) in one launch; the absorbed query rows are kl apart (`mla_attn` with qp).
             let per_head = |ms: &[Mat]| -> Option<Vec<&GpuTensor>> { (0..nt * nh).map(|j| Some(self.tensor(ms[j % nh].gpu?))).collect() };
-            let many = |ms: &[Mat], x: u64, xs: usize, y: u64| nt <= 4 && per_head(ms).and_then(|ws| self.parts[0].gemv_many(&ws, x, xs, 1, y)).is_some();
+            let many = |ms: &[Mat], x: u64, xs: usize, y: u64| nt <= 4 && per_head(ms).and_then(|ws| self.parts[d].gemv_many(&ws, x, xs, 1, y)).is_some();
             if !many(kb, a(0), kd, a(1)) {
                 for (h, m) in kb.iter().enumerate() { mm(m, a(0) + 4 * (h * kd) as u64, nh * kd, a(1) + 4 * (h * kl) as u64, nh * kl)?; }
             }
@@ -1909,12 +1729,8 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[5] / 4, nt * nh * vd).ok()
         }
-        /// The address of rows (`rb` bytes each) that stay on the first GPU under `key`: the rows from `new` on (and
+        /// The address of rows (`rb` bytes each) that stay on GPU `d` under `key` (always the same GPU): the rows from `new` on (and
         /// any not yet uploaded) go up, the ones before are taken as unchanged since the last call.
-        fn rows_on_card(&mut self, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
-            self.rows_on(0, key, new, data, rb)
-        }
-        /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
         fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
             self.sync_rows(d, key, new, data, rb, &[])
         }
@@ -1951,12 +1767,12 @@ pub(crate) mod dev {
         /// A Gated DeltaNet scan of `nt` tokens on the GPU (`conv_seq`, `l2_norm`, `deltanet` with raw gates): `qkv`
         /// [nt][ch] before the conv, `beta`/`alpha` [nt][nv] raw; the conv state `conv` and the state `s` are read and
         /// written back. Returns o [nt][nv * dv] (scaled, before the norm).
-        pub fn gdn_scan(&self, qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
-            let be = &self.parts.first()?.be;
+        pub fn gdn_scan(&self, d: usize, qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
+            let be = &self.parts.get(d)?.be;
             let (nv, nt) = (dtb.len(), beta.len() / dtb.len());
             let (ch, kw) = (qkv.len() / nt, w.len() / (qkv.len() / nt));
             let f = |v: &[f32]| 4 * v.len();
-            let (b, o) = sections(&self.parts[0], &[f(s), f(qkv), f(qkv), f(beta), f(alpha), f(conv), f(w), f(dtb), f(a), 4 * nt * nv * dv])?;
+            let (b, o) = sections(&self.parts[d], &[f(s), f(qkv), f(qkv), f(beta), f(alpha), f(conv), f(w), f(dtb), f(a), 4 * nt * nv * dv])?;
             for (i, v) in [&*s, qkv, &[][..], beta, alpha, &*conv, w, dtb, a].into_iter().enumerate() {
                 if !v.is_empty() { be.put(v, &b, o[i] / 4).ok()?; }
             }
@@ -1971,7 +1787,7 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[9] / 4, nt * nv * dv).ok()
         }
-        /// A whole Gated DeltaNet layer of a prompt chunk on the first GPU: `ms` = [qkv, z, beta, alpha, out] on the
+        /// A whole Gated DeltaNet layer of a prompt chunk on the GPU of its matrices: `ms` = [qkv, z, beta, alpha, out] on the
         /// token rows `x`, the scan as `gdn_scan`, then o = rms_norm(o) * `norm` * sigmoid(z) per head of `dv` (fold
         /// any constant gate factor into `norm`) and the out projection. Reads and writes back `conv` and `s`.
         /// `conv` and `s` stay on the card under `key`: `fresh` uploads them first, `back` reads them back after.
@@ -1979,23 +1795,24 @@ pub(crate) mod dev {
         /// matrix is staged.
         #[allow(clippy::too_many_arguments)]
         pub fn gdn_prompt(&mut self, key: usize, fresh: bool, back: bool, ms: &[Mat; 5], x: &[f32], w: &[f32], dtb: &[f32], a: &[f32], norm: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, eps: f32) -> Option<Vec<f32>> {
-            if ms.iter().any(|m| self.part_of(m) != Some(0)) { return None; }
+            let d = ms.iter().find_map(|m| self.resident_part(m)).unwrap_or(0);
+            if ms.iter().any(|m| m.gpu.is_none() || self.resident_part(m).is_some_and(|c| c != d)) { return None; }
             let (nt, nv, dv) = (x.len() / ms[0].cols, dtb.len(), norm.len());
             if nt <= 4 && ms.iter().any(|m| m.gpu == Some(STAGED)) { return None; }
             // [s | conv] and the same again for the state after the first token of a call (`gdn_rollback`)
             let sb = 4 * (s.len() + conv.len());
-            if fresh || self.gdn.get(&key).is_none_or(|b| b.len() < 2 * sb) {
+            if fresh || self.gdn.get(&key).is_none_or(|(_, b)| b.len() < 2 * sb) {
                 self.gdn.remove(&key);
-                let b = match self.parts[0].be.alloc(2 * sb) {
+                let b = match self.parts[d].be.alloc(2 * sb) {
                     Ok(b) => b,
-                    Err(_) => { self.release(0, 2 * sb); self.parts[0].be.alloc(2 * sb).ok()? }
+                    Err(_) => { self.release(d, 2 * sb); self.parts[d].be.alloc(2 * sb).ok()? }
                 };
-                self.parts[0].be.put(s, &b, 0).ok()?;
-                self.parts[0].be.put(conv, &b, s.len()).ok()?;
-                self.gdn.insert(key, b);
+                self.parts[d].be.put(s, &b, 0).ok()?;
+                self.parts[d].be.put(conv, &b, s.len()).ok()?;
+                self.gdn.insert(key, (d, b));
             }
-            let be = &self.parts[0].be;
-            let sbuf = &self.gdn[&key];
+            let be = &self.parts[d].be;
+            let sbuf = &self.gdn[&key].1;
             let (s_at, conv_at) = (sbuf.addr(), sbuf.addr() + 4 * s.len() as u64);
             let (snap, nsnap) = if nt <= 4 { (sbuf.addr() + sb as u64, 1) } else { (0, 0) };
             let ch = ms[0].rows;
@@ -2011,7 +1828,7 @@ pub(crate) mod dev {
             }).collect::<Option<_>>()?;
             let wt = |i: usize| owned[i].as_ref().unwrap_or_else(|| self.tensor(ms[i].gpu.unwrap()));
             let sz = [f(x), 0, 0, f(w), f(dtb), f(a), f(norm), 4 * nt * ch, 4 * nt * ch, 4 * nt * nv * dv, 4 * nt * nv, 4 * nt * nv, 4 * nt * nv * dv, 4 * nt * ms[4].rows];
-            let (b, o) = sections(&self.parts[0], &sz)?;
+            let (b, o) = sections(&self.parts[d], &sz)?;
             for (i, v) in [x, &[][..], &[][..], w, dtb, a, norm].into_iter().enumerate() { if !v.is_empty() { be.put(v, &b, o[i] / 4).ok()?; } }
             let at = |i: usize| match i { 1 => s_at, 2 => conv_at, _ => b.addr() + o[i] as u64 };
             let mm = |i: usize, x: u64, y: u64| -> Option<()> {
@@ -2039,12 +1856,14 @@ pub(crate) mod dev {
         /// Back to the state `gdn_prompt` kept after the first token of its last call (of 2 to 4 tokens) under `key`;
         /// `n` is the length of s plus conv.
         pub fn gdn_rollback(&self, key: usize, n: usize) -> bool {
-            let (Some(b), Some(p)) = (self.gdn.get(&key), self.parts.first()) else { return false };
+            let Some((d, b)) = self.gdn.get(&key) else { return false };
+            let p = &self.parts[*d];
             p.be.dtod(b, 4 * n, b, 0, 4 * n).is_ok()
         }
         /// The `conv` and `s` that `gdn_prompt` keeps under `key`; false when it keeps none.
         pub fn gdn_fetch(&self, key: usize, conv: &mut [f32], s: &mut [f32]) -> bool {
-            let (Some(b), Some(p)) = (self.gdn.get(&key), self.parts.first()) else { return false };
+            let Some((d, b)) = self.gdn.get(&key) else { return false };
+            let p = &self.parts[*d];
             trip();
             let (Ok(a), Ok(c)) = (p.be.get::<f32>(b, 0, s.len()), p.be.get::<f32>(b, s.len(), conv.len())) else { return false };
             s.copy_from_slice(&a);
@@ -2053,9 +1872,9 @@ pub(crate) mod dev {
         }
         /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
         /// on the card under `key` as in `rows_on_card`): [t][key].
-        pub fn idx_score(&mut self, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
+        pub fn idx_score(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
             let p0 = ik.len().checked_div(hd)?.saturating_sub(w.len().checked_div(nh)?);
-            self.idx_score_on(0, key, new, ik, q, w, nh, hd, p0, 1)
+            self.idx_score_on(d, key, new, ik, q, w, nh, hd, p0, 1)
         }
         /// One tile of sparse queries over compressed keys on their source GPU.
         pub fn idx_score_on(&mut self, d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize, p0: usize, ratio: usize) -> Option<Vec<f32>> {
@@ -2451,6 +2270,8 @@ fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 
+/// The GPU of `m` (0 when it is on none): where the rest of its layer should run.
+pub(crate) fn card(m: &Mat) -> usize { m.gpu.filter(|&i| i != dev::STAGED).map_or(0, dev::gpu_of) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
 /// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged
@@ -2467,21 +2288,20 @@ pub fn dev_info() -> Option<(&'static str, usize, usize)> {
     dev::get().map(|d| d.lock().unwrap().info())
 }
 /// `Dev::attn_rows` on the open GPU path (None without one).
-pub fn attn_rows(q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().attn_rows(q, k, v, base, nt, nh, nkv, hd, win))
+pub fn attn_rows(d: usize, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().attn_rows(d, q, k, v, base, nt, nh, nkv, hd, win))
 }
-/// `Dev::attn_sel` on the first GPU. None without a GPU or when the backend has no such kernel.
-pub fn attn_sel(q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().attn_sel(q, k, v, idx, cnt, nt, nh, nkv, hd))
+/// `Dev::attn_sel` on GPU `d`. None without a GPU or when the backend has no such kernel.
+pub fn attn_sel(d: usize, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().attn_sel(d, q, k, v, idx, cnt, nt, nh, nkv, hd))
 }
-/// `Dev::mla_attn` on the first GPU. None without a GPU or when the backend has no such kernel.
-/// `Dev::gdn_scan` on the first GPU. None without a GPU.
-pub fn gdn_scan(qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().gdn_scan(qkv, beta, alpha, w, dtb, a, conv, s, nk, dk, dv, eps))
+/// `Dev::gdn_scan` on GPU `d`. None without a GPU.
+pub fn gdn_scan(d: usize, qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32], a: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, dv: usize, eps: f32) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().gdn_scan(d, qkv, beta, alpha, w, dtb, a, conv, s, nk, dk, dv, eps))
 }
-/// `Dev::idx_score` on the first GPU. None without a GPU or when the backend has no such kernel.
-pub fn idx_score(key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().idx_score(key, new, ik, q, w, nh, hd))
+/// `Dev::idx_score` on GPU `d`. None without a GPU or when the backend has no such kernel.
+pub fn idx_score(d: usize, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().idx_score(d, key, new, ik, q, w, nh, hd))
 }
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prompt(key: usize, fresh: bool, back: bool, ms: &[Mat; 5], x: &[f32], w: &[f32], dtb: &[f32], a: &[f32], norm: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, eps: f32) -> Option<Vec<f32>> {
@@ -2495,9 +2315,6 @@ pub fn gdn_fetch(key: usize, conv: &mut [f32], s: &mut [f32]) -> bool {
 }
 pub fn mla_prompt(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], kb: &[Mat], vb: &[Mat], hd: usize, scale: f32) -> Option<Vec<f32>> {
     dev::get()?.lock().unwrap().mla_prompt(key, new, q, kc, sel, cnt, kb, vb, hd, scale)
-}
-pub fn mla_attn(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().mla_attn(key, new, q, kc, sel, cnt, nh, hd, vd))
 }
 /// `Dev::mla_attn_on` on the open GPU path.
 pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
@@ -2534,6 +2351,8 @@ pub fn chain_ok(nh: usize, hd: usize, w: usize, vd: usize, n_rot: usize, qr: usi
 /// `Dev::pick`: move the plain weights on to the next GPU unless `len` more bytes fit on the current one (a whole
 /// layer before loading it, so its matrices share a GPU).
 pub fn dev_pick(len: usize) { if let Some(d) = dev::get() { d.lock().unwrap().pick(len); } }
+/// Bytes of the model's matrices on each GPU.
+pub fn dev_bytes() -> Vec<usize> { dev::get().map_or(vec![], |d| d.lock().unwrap().parts.iter().map(|p| p.bytes).collect()) }
 /// `dev::free`, for a server that changes models.
 pub fn dev_free() { dev::free() }
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in
@@ -2625,7 +2444,11 @@ impl<'a> Mat<'a> {
         let data = g.bytes(t);
         let scale = name.strip_suffix(".weight").and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
             .filter(|st| st.ty == 0).and_then(|st| g.bytes(st).try_into().ok()).map_or(1.0, f32::from_le_bytes);
-        let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) || cols % 32 != 0 { None } else { dev::get().and_then(|d| d.lock().unwrap().upload(data, ty, rows, cols, scale)) };
+        let gpu = if cpu || !crate::gguf::is_matrix(&t.dims) || cols % 32 != 0 { None } else if let Some(d) = dev::get() {
+            let mut d = d.lock().unwrap();
+            let card = crate::engine::split::card(&mut d, g, name)?;
+            d.upload_near(card, data, ty, rows, cols, scale)
+        } else { None };
         Ok(Mat { data, ty, rows, cols, cpu, gpu, scale, expert_stride: t.expert_stride, nvfp4_scale_off: t.nvfp4_scale_off })
     }
 
@@ -2670,10 +2493,11 @@ impl<'a> Mat<'a> {
     pub fn load_groups(g: &'a Gguf, name: &str, n: usize) -> anyhow::Result<Self> {
         // From the host: `load` would upload the whole matrix too, a second copy no one reads.
         let mut m = Self::load_host(g, name)?;
-        if let Some(d) = dev::get() {
+        if m.cols % 32 == 0 && let Some(d) = dev::get() {
             let (gr, rb) = (m.rows / n, m.ty.row_bytes(m.cols as u64));
             let mut d = d.lock().unwrap();
-            let gpu = d.pick(m.data.len());  // the groups get consecutive ids on one GPU
+            let card = crate::engine::split::card(&mut d, g, name)?;
+            let gpu = d.near(card, m.data.len());  // the groups get consecutive ids on one GPU
             let ids: Vec<_> = (0..n).map(|i| d.upload_on(gpu, &m.data[i * gr * rb..(i + 1) * gr * rb], m.ty, gr, m.cols, m.scale)).collect();
             if ids.iter().all(|i| i.is_some()) { m.gpu = ids[0]; }
         }

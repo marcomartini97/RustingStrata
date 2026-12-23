@@ -127,7 +127,7 @@ impl Engine {
         let snapshots = (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1;
         settings::update(|s| s.draft_snapshots = snapshots);
         let mut mtp = mtp;
-        let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        let (mut ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
         let (remotes, start, split) = if self.rpc.is_empty() {
             // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
@@ -146,6 +146,11 @@ impl Engine {
         let mut bk = Some(bk);
         let mut g = loop {
             match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
+                Err(e) if let Some(few) = e.downcast_ref::<crate::gpu_model::FewerSlots>().map(|f| f.0.max(1)).filter(|&f| f < ns) => {
+                    say!("--parallel {ns}: {e}, loading again with {few}");
+                    ns = few;
+                    bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
+                }
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && vram_short(&e) => {

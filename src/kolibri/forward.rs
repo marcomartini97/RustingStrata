@@ -147,6 +147,10 @@ fn head_group(q: &[f32], k: &[f16], v: &[f16], hd: usize, scale: f32, o: &mut [f
     mix_h(o, &p, v, nk);
 }
 
+impl crate::engine::slots::Forks for KolibriModel<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for KolibriModel<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }
@@ -287,7 +291,7 @@ impl<'a> KolibriModel<'a> {
         };
         if gpu && sels.iter().all(|s| s.is_none()) {
             let from = if swa { (p0 + 1).saturating_sub(cfg.n_swa).max(first) } else { 0 };
-            if let Some(att) = crate::deepseek::mat::attn_rows(&q, &rows(ks, from), &rows(vs, from), p0 - from, nt, nh, nkv, hd, if swa { cfg.n_swa } else { 0 }) {
+            if let Some(att) = crate::deepseek::mat::attn_rows(crate::deepseek::mat::card(&l.out), &q, &rows(ks, from), &rows(vs, from), p0 - from, nt, nh, nkv, hd, if swa { cfg.n_swa } else { 0 }) {
                 return matvec_rows(&l.out, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
             }
         }
@@ -299,7 +303,7 @@ impl<'a> KolibriModel<'a> {
                 Some(s) => { row[..s.len()].copy_from_slice(s); s.len() as i32 }
                 None => { for (i, x) in row[..p0 + t + 1].iter_mut().enumerate() { *x = i as u32; } (p0 + t + 1) as i32 }
             }).collect();
-            if let Some(att) = crate::deepseek::mat::attn_sel(&q, &rows(ks, first), &rows(vs, first), &idx, &cnt, nt, nh, nkv, hd) {
+            if let Some(att) = crate::deepseek::mat::attn_sel(crate::deepseek::mat::card(&l.out), &q, &rows(ks, first), &rows(vs, first), &idx, &cnt, nt, nh, nkv, hd) {
                 return matvec_rows(&l.out, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
             }
         }
@@ -441,7 +445,7 @@ mod tests {
         let mut rnd = |n: usize| -> Vec<f32> { (0..n).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / (1 << 23) as f32 - 1.0 }).collect() };
         let (q, k, v) = (rnd(nt * nh * hd), rnd((base + nt) * nkv * hd), rnd((base + nt) * nkv * hd));
         let bits = |x: &[f32]| -> Vec<u16> { x.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
-        let Some(got) = crate::deepseek::mat::attn_rows(&q, &bits(&k), &bits(&v), base, nt, nh, nkv, hd, win) else { eprintln!("no GPU attention, skipping"); return };
+        let Some(got) = crate::deepseek::mat::attn_rows(0, &q, &bits(&k), &bits(&v), base, nt, nh, nkv, hd, win) else { eprintln!("no GPU attention, skipping"); return };
         let (per, scale) = (nh / nkv, 1.0 / (hd as f32).sqrt());
         let mut worst = 0f32;
         for t in 0..nt {
@@ -473,7 +477,7 @@ mod tests {
         }
         let cnt: Vec<i32> = lens.iter().map(|&n| n as i32).collect();
         let bits = |x: &[f32]| -> Vec<u16> { x.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
-        let Some(got) = crate::deepseek::mat::attn_sel(&q, &bits(&k), &bits(&v), &idx, &cnt, nt, nh, nkv, hd) else { eprintln!("no GPU attention, skipping"); return };
+        let Some(got) = crate::deepseek::mat::attn_sel(0, &q, &bits(&k), &bits(&v), &idx, &cnt, nt, nh, nkv, hd) else { eprintln!("no GPU attention, skipping"); return };
         let (per, scale) = (nh / nkv, 1.0 / (hd as f32).sqrt());
         let mut worst = 0f32;
         for t in 0..nt {

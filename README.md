@@ -127,13 +127,15 @@ rustingstrata bench --model $M --pp 512,4096 --tg 128
 ## Models
 
 Pass the first shard of a split file. Every model works with `chat`, `generate`, `serve`, `bench` and `score`.
+`--parallel` works for
+all but Inkling 2, Kaze-T1 and the Qwen family on the CPU; `--split` for every model that runs on a GPU but Inkling 2.
 
 | Family | Runs on | Notes |
 |---|---|---|
-| Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ternary Bonsai 2, Recursive Flint, SenseNova-Loop | CUDA, Vulkan, CPU | main engine; LoRA, MTP drafts, `--parallel` |
+| Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Ternary Bonsai 2, Recursive Flint, SenseNova-Loop | CUDA, Vulkan, CPU | LoRA, MTP drafts |
 | MiniCPM5 | CUDA, CPU | |
 | LFM3, Nanbeige4.3, Kaze-T1 | CPU | |
-| NemoChonk Nano | CUDA, Vulkan, CPU | images, tools, `--parallel`; `.basalt` packs too |
+| NemoChonk Nano | CUDA, Vulkan, CPU | images, tools; `.basalt` packs too |
 | DeepSeek-V4.1-Flash, Hy4-flash, Kolibri 1.1, Inkling 2 Mini, Raon-1 mini, Gemma 4 | CUDA, Vulkan, CPU | |
 | GLM-5.3-Flash, GigaChat 4 | CUDA, CPU | |
 | Muse Glimmer 1.5 | CPU with GPU offload | images, DFlash2 drafts |
@@ -148,7 +150,7 @@ know. The ones that matter most:
 
 | Option | What it does |
 |---|---|
-| `--backend NAME`, `--device 0,1`, `--split 30,70` | Where to run, and how several GPUs share the layers. |
+| `--backend NAME`, `--device 0,1`, `--split 30,70` | Where to run, and how several GPUs share the layers (by default in proportion to the VRAM they have free). `--device 0,0` lets one GPU stand in for two, to test a split. |
 | `--ctx N` | Context length. K/V memory grows with it. |
 | `--kv q8` | K/V cache format: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo3`, `turbo2`, or a pair such as `f16-q8`. |
 | `--kv-host all` | K/V cache in RAM, which leaves the VRAM to experts. |

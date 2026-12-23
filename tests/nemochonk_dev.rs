@@ -207,7 +207,7 @@ fn cuda_sparse_attention_matches_host_across_tile_tail() {
     let (k, v) = (cache(), cache());
     let ids: Vec<u32> = (0..34).map(|i| (i * 7) % 23).collect();
     let counts = [9, 17];
-    let got = mat::attn_sel(&q, &k, &v, &ids, &counts, 2, 16, 1, 256).unwrap();
+    let got = mat::attn_sel(0, &q, &k, &v, &ids, &counts, 2, 16, 1, 256).unwrap();
     let mut expected = vec![0.; q.len()];
     for (h, (query, out)) in q.chunks_exact(256).zip(expected.chunks_exact_mut(256)).enumerate() {
         let t = h / 16;

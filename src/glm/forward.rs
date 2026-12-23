@@ -104,6 +104,10 @@ pub fn max_ctx(cfg: &GlmConfig) -> usize {
     crate::ctx_limit(cfg.n_ctx_train)
 }
 
+impl crate::engine::slots::Forks for GlmModel<'_> {
+    fn fork(&self) -> Self { crate::engine::slots::copy(self) }
+}
+
 impl Sequence for GlmModel<'_> {
     fn kv(&self) -> &Kv { &self.kv }
     fn kv_mut(&mut self) -> &mut Kv { &mut self.kv }

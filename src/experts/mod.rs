@@ -213,6 +213,8 @@ impl Cache {
     /// Hold this while the GPU works with the slots.
     pub(crate) fn working(&self) -> MutexGuard<'_, ()> { lock(&self.guard) }
 
+    /// Bytes of GPU `card` that experts fill now.
+    pub(crate) fn vram_on(&self, card: usize) -> usize { self.vram.as_ref().map_or(0, |v| lock(v).bytes_on(card)) }
     /// Free `bytes` on GPU `card` for state that found no room. Nothing when the slots are being changed right now.
     pub(crate) fn yield_to(&self, d: &mut dev::Dev, card: usize, bytes: usize) {
         let (Some(v), Ok(free)) = (&self.vram, d.parts[card].be.mem_info()) else { return };
