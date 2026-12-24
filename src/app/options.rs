@@ -169,8 +169,8 @@ pub struct Engine {
     /// Let the GPU read the experts from the mapped model file instead of copying them to slots (integrated GPUs).
     #[arg(long)]
     pub map_experts: bool,
-    /// CUDA kernel set to use instead of the card's own: generic, ada or blackwell.
-    #[arg(long, value_name = "SET", hide_possible_values = true, value_parser = ["generic", "ada", "blackwell"])]
+    /// CUDA kernel set to use instead of the card's own: generic, ada, blackwell, or rust (the matrix-vector kernels of `kernels/`).
+    #[arg(long, value_name = "SET", hide_possible_values = true, value_parser = ["generic", "ada", "blackwell", "rust"])]
     pub cuda_kernels: Option<String>,
     /// Fewest and most tokens an image may take [default: the projector's].
     #[arg(long, value_name = "N")]

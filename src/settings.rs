@@ -48,7 +48,7 @@ pub struct Settings {
     pub sandbox_net: bool,
     /// Shared secret of `--rpc` and `rpc-worker`.
     pub rpc_key: String,
-    /// `generic`, `ada` or `blackwell` instead of what the card is.
+    /// `generic`, `ada`, `blackwell` or `rust` instead of what the card is.
     pub cuda_kernels: Option<String>,
     /// How the running architecture places its weights (`engine::place`).
     pub place: crate::engine::Place,

@@ -46,7 +46,9 @@ By default a model runs on CUDA when it loads, else on Vulkan, else on the CPU. 
 - Blackwell needs the CUDA toolkit (NVRTC) 12.8 or newer. CUDA 13 dropped Pascal and Volta, which need 12.x.
 - NVRTC is looked for on the library path, in `CUDA_PATH` and in the usual toolkit folders. Without it the run falls
   back to Vulkan.
-- The CUDA kernels follow the card. `--cuda-kernels generic|ada|blackwell` picks a set by hand, for comparisons.
+- The CUDA kernels follow the card. `--cuda-kernels generic|ada|blackwell` picks a set by hand, for comparisons;
+  `rust` replaces the matrix-vector ones with those in `kernels/` (RTX 20 or newer), written in Rust with
+  [cuda-oxide](https://github.com/NVIDIA/cuda-rust).
 
 ### Uninstall
 
@@ -200,6 +202,7 @@ Where things are:
 | `src/experts/` | Routed experts between VRAM, RAM and disk: caches, usage ranking, the CPU/GPU split. |
 | `src/tensor/` | Matrices on the CPU, a GPU or several, and the layer maths the models share. |
 | `src/backend/` | The GPU backends (`cuda/`, `hip/`, `vulkan/`) behind one trait. |
+| `kernels/` | GPU kernels in Rust, a crate of its own: `kernels/build.sh` compiles them to `src/backend/cuda/rust.ptx`. |
 | `src/cpu/` | The CPU kernels: maths, experts, attention. |
 | `src/files/`, `src/quant/` | Model files and their weight formats. |
 | `src/text/`, `src/vision/` | Tokens, chat templates, grammars and sampling; images. |

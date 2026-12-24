@@ -756,6 +756,7 @@ pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}
 mod dense_turing;
 pub(crate) mod draft_head;
 pub(crate) mod exl3;
+pub mod rust;
 
 /// Whether CUDA loads and has a device. No context is created.
 pub fn present() -> bool { !device_uuids().is_empty() }
@@ -777,7 +778,14 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 }
 
 impl Gpu {
-    pub fn new(device: usize) -> anyhow::Result<Gpu> { Self::with_vector_width(device, None) }
+    pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        let mut g = Self::with_vector_width(device, None)?;
+        if crate::settings::get().cuda_kernels.as_deref() == Some("rust") {
+            let n = g.use_rust_kernels()?;
+            crate::say!("cuda device {device}: {n} kernels written in Rust");
+        }
+        Ok(g)
+    }
 
     /// `width` picks the kernels of ada_blackwell.cu for any card (1: generic, 2: Ada, 4: Blackwell), so that tests
     /// can compare them; `None` goes by the card and `--cuda-kernels`.
