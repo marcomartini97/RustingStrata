@@ -1,6 +1,6 @@
 //! Mistral 5's MTP head, and how this model reads drafts and takes them back. `engine::draft` does the rest.
 use super::*;
-use crate::engine::draft::{Head, Verify};
+use crate::{cpu::ops::Sampler, engine::{Drafted, draft::{Head, Target, Verify, run}}};
 
 pub(super) struct Drafter<'a> {
     pub(super) screen: Option<crate::backend::cuda::draft_head::Head>,
@@ -215,9 +215,13 @@ impl Model<'_> {
     }
 }
 
-impl Verify for Model<'_> {
+impl Target for Model<'_> {
     fn toks(&self) -> &[u32] { &self.kv.toks }
     fn most(&self) -> usize { 8 }
+    fn check(&mut self, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)> { run(self, id, draft, eos, smp) }
+}
+
+impl Verify for Model<'_> {
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let mut emb = vec![0.; toks.len() * D];
         for (&t, row) in toks.iter().zip(emb.chunks_exact_mut(D)) { self.emb.row_into(t as usize, row) }
@@ -245,7 +249,7 @@ impl Verify for Model<'_> {
 }
 
 impl Head for Model<'_> {
-    fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>> {
+    fn propose(&mut self, id: u32, n: usize, _: &mut Sampler) -> Result<Vec<u32>> {
         let n = n.min(self.cfg.n_ctx.saturating_sub(self.kv.toks.len() + 1));
         Ok(self.pooled(|m| {
             let d = m.mtp.as_mut().unwrap();
@@ -292,7 +296,7 @@ fn checkpoint_reject_and_resume() -> Result<()> {
     for right in 0..=3 {
         m.clear();
         let first = ops::argmax(&m.prefill(&prefix)) as u32;
-        let draft = m.propose(first, 3)?;
+        let draft = m.propose(first, 3, &mut Sampler::greedy())?;
         assert_eq!(draft.len(), 3);
         let like = prefix[3];
         // As if the sampler had taken the first `right` of them.
@@ -304,13 +308,13 @@ fn checkpoint_reject_and_resume() -> Result<()> {
         assert_eq!(m.mtp.as_ref().unwrap().attn.index.len() / K, text.len() - 2);
         let after = m.try_step(like)?;
         // The head has seen the same rows as in plain steps, and drafts the same.
-        let next = m.propose(prefix[4], 1)?;
+        let next = m.propose(prefix[4], 1, &mut Sampler::greedy())?;
         m.clear();
         m.prefill(&prefix);
         let mut plain: Vec<Vec<f32>> = text[prefix.len()..].iter().map(|&t| m.try_step(t)).collect::<Result<_>>()?;
         let last = plain.pop().unwrap();
         let e: Vec<f32> = got.iter().zip(&plain).map(|(a, b)| err(a, b)).chain([err(&after, &last)]).collect();
-        eprintln!("{right} of 3 drafts kept: errors {e:.4?}, next draft {next:?}, after plain steps {:?}", m.propose(prefix[4], 1)?);
+        eprintln!("{right} of 3 drafts kept: errors {e:.4?}, next draft {next:?}, after plain steps {:?}", m.propose(prefix[4], 1, &mut Sampler::greedy())?);
         assert!(e.iter().all(|&e| e < 0.2), "{right} kept");
     }
     Ok(())

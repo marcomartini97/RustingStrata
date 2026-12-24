@@ -79,7 +79,7 @@ fn same_up_to_tie(what: &str, got: &[u32], want: &[u32], logits: &[Vec<f32>]) {
     assert!(gap < 1.0, "{what}: token {i} differs from the baseline at a logit gap of {gap}");
 }
 
-/// Greedy decode of `n_gen` tokens through `spec_step`.
+/// Greedy decode of `n_gen` tokens through the shared drafter.
 fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Vec<u32> {
     let mut next = rusting_strata::cpu::ops::argmax(&m.prefill(ids)) as u32;
     let (mut got, mut pending) = (vec![], std::collections::VecDeque::<u32>::new());
@@ -87,7 +87,13 @@ fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Ve
         if eos.contains(&next) { break; }
         got.push(next);
         if i + 1 < n_gen {
-            if pending.is_empty() { pending.extend(m.spec_step(next, n_gen - (i + 1), eos, &mut rusting_strata::cpu::ops::Sampler::greedy())); }
+            if pending.is_empty() {
+                let x = rusting_strata::engine::Model::draft(m, next, n_gen - (i + 1), eos, &mut rusting_strata::cpu::ops::Sampler::greedy()).unwrap();
+                match x {
+                    Some(x) => pending.extend(x.toks),
+                    None => pending.push_back(rusting_strata::cpu::ops::argmax(&m.step(next)) as u32),
+                }
+            }
             next = pending.pop_front().unwrap();
         }
     }
@@ -123,10 +129,11 @@ fn speculative_ngram_and_dspark_match_greedy() {
     ng_cfg.draft_max = 8;
     ng_cfg.n_vocab = 200058;
     let mut m = Inkling2Model::new_with_ctx(&g, 2048).unwrap();
-    m.ngram = Some(rusting_strata::engine::ngram::NgramDrafter::new(ng_cfg, Some(&tok)).unwrap());
+    m.drafter.copy(&ng_cfg, 200058, Some(&tok)).unwrap();
     let got = spec_run(&mut m, &ids, n_gen, &eos);
-    eprintln!("ngram-simple drafts: accepted {}/{}", m.drafts.1, m.drafts.0);
-    assert!(m.drafts.0 > 0, "ngram-simple proposed no drafts on a repeated sentence");
+    let (_, made, taken) = m.drafter.drafts().unwrap();
+    eprintln!("ngram-simple drafts: accepted {taken}/{made}");
+    assert!(made > 0, "ngram-simple proposed no drafts on a repeated sentence");
     same_up_to_tie("ngram-simple", &got, &want, &logits);
     drop(m);
 
@@ -134,7 +141,8 @@ fn speculative_ngram_and_dspark_match_greedy() {
     let opts = rusting_strata::engine::Opts { ctx: 2048, draft_model: Some(dspark.into()), ..Default::default() };
     let mut m = <rusting_strata::models::inkling2::Inkling2 as rusting_strata::engine::Arch>::load(&g, &tok, &opts).unwrap();
     let got = spec_run(&mut m, &ids, n_gen, &eos);
-    eprintln!("DSpark drafts: accepted {}/{}", m.drafts.1, m.drafts.0);
-    assert!(m.drafts.0 > 0, "DSpark proposed no drafts");
+    let (_, made, taken) = m.drafter.drafts().unwrap();
+    eprintln!("DSpark drafts: accepted {taken}/{made}");
+    assert!(made > 0, "DSpark proposed no drafts");
     same_up_to_tie("DSpark", &got, &want, &logits);
 }

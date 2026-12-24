@@ -475,7 +475,7 @@ impl<'a> Model<'a> {
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or(crate::settings::get().cpu_frac);
         Ok(Self {
-            drafter: mtp.as_ref().map(|d: &mtp::Drafter| crate::engine::draft::Drafter::head(d.depth)).unwrap_or_default(),
+            drafter: mtp.as_ref().map(|d: &mtp::Drafter| crate::engine::draft::Drafter::head(crate::engine::draft::Heads::new(crate::engine::draft::Kind::Mtp, d.depth))).unwrap_or_default(),
             mtp,
             pool,
             pipe,

@@ -9,7 +9,7 @@ use super::Inkling2Config;
 use crate::tensor::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::tensor::ops::{rms_norm, rms_norm_w};
 use crate::files::gguf::Gguf;
-use crate::{engine::draft::Gate, experts::tune::{Cost, Share}};
+use crate::{cpu::ops::Sampler, engine::{Drafted, draft::{Drafter, Head, Target, Verify, run}}, experts::tune::{Cost, Share}};
 use crate::files::weights::dot;
 use anyhow::{Context, Result, ensure};
 use crate::tensor::half_rows::{dots_h, mix_h};
@@ -105,16 +105,12 @@ pub struct Inkling2Model<'a> {
     /// The state of `step` in VRAM, made by the first `step`. `no_device`: it cannot be made, `run` does every token.
     device: Option<Box<device::Device>>,
     no_device: bool,
-    /// Optional context-lookup speculative drafter (`--spec-type`).
-    pub ngram: Option<crate::engine::ngram::NgramDrafter>,
     /// Optional Inkling 2 DSpark speculative draft model (`--draft-model`).
     pub dspark: Option<super::dspark::DsparkDrafter>,
-    /// Maximum draft tokens per speculative step (`1..=15`, default 3 for DSpark so `nt <= 4` stays on fast `gemvq`).
-    pub spec_draft_max: usize,
-    /// Speculative decoding stats: `(drafts_proposed, drafts_accepted)`.
-    pub drafts: (usize, usize),
-    /// DSpark's draft length, following its acceptance.
-    ds_gate: Gate,
+    /// Drafts from `dspark` and copies of earlier text.
+    pub drafter: Drafter,
+    /// The last checked rows until `keep`: where they start, and what DSpark learns from them.
+    checked: Option<(usize, Option<Vec<f32>>)>,
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
@@ -334,9 +330,42 @@ impl Sequence for Inkling2Model<'_> {
     fn moved(&mut self) {
         let empty = self.kv.toks.is_empty();
         if let Some(d) = self.device.as_mut().filter(|_| empty) { d.forget(); }
-        if let Some(ng) = &mut self.ngram { if empty { ng.reset(); } else { ng.begin(&self.kv.toks); } }
         if let Some(ds) = &mut self.dspark { if empty { ds.reset(); } else { ds.truncate(self.kv.toks.len()); } }
-        if empty { self.ds_gate = Gate::default(); }
+    }
+}
+
+impl Target for Inkling2Model<'_> {
+    fn toks(&self) -> &[u32] { &self.kv.toks }
+    /// Drafts are checked in one batch on the GPU; without one there is nothing to gain from them.
+    fn most(&self) -> usize { if self.device.is_none() && self.no_device { 1 } else { device::VERIFY_MAX } }
+    fn check(&mut self, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)> {
+        // The pick on the GPU, without reading the logits back.
+        if draft.is_empty() && smp.is_greedy() && smp.ban.is_none() { return Ok((0, Drafted { toks: vec![self.step_argmax(id)], logits: None })); }
+        run(self, id, draft, eos, smp)
+    }
+}
+
+impl Verify for Inkling2Model<'_> {
+    fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
+        if toks.len() == 1 { return Ok(vec![self.step(toks[0])]); }
+        let at = self.kv.toks.len();
+        let (logits, feats) = self.verify_batch(toks, self.dspark.is_some());
+        self.checked = Some((at, feats));
+        Ok(logits)
+    }
+    fn keep(&mut self, read: &[u32], n: usize) -> Result<()> {
+        if let Some((at, feats)) = self.checked.take() { self.commit_batch(at, n, read.len(), read, feats.as_deref()); }
+        Ok(())
+    }
+}
+
+impl Head for Inkling2Model<'_> {
+    fn propose(&mut self, id: u32, n: usize, _: &mut Sampler) -> Result<Vec<u32>> {
+        let Some(ds) = self.dspark.take() else { return Ok(vec![]) };
+        let at = self.kv.toks.len();
+        let toks = ds.draft(self, id, at, n);
+        self.dspark = Some(ds);
+        Ok(toks)
     }
 }
 
@@ -442,11 +471,9 @@ impl<'a> Inkling2Model<'a> {
             prof: Default::default(),
             device: None,
             no_device: false,
-            ngram: None,
             dspark: None,
-            spec_draft_max: 3,
-            drafts: (0, 0),
-            ds_gate: Gate::default(),
+            drafter: Drafter::default(),
+            checked: None,
             cfg,
         };
         if !m.trace && !crate::settings::get().dump.is_some() {
@@ -459,10 +486,6 @@ impl<'a> Inkling2Model<'a> {
     /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
     pub fn slab_layers(&self) -> usize {
         self.device.as_ref().map_or(0, |d| d.slab_layers())
-    }
-
-    pub fn has_spec(&self) -> bool {
-        self.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled()) || self.dspark.is_some()
     }
 
     /// Look up `tok` in `tok_embd`, writing the row to `out` (`[n_embd]`) with no norm.
@@ -943,7 +966,6 @@ impl<'a> Inkling2Model<'a> {
             return self.verify_one(tok);
         }
         let out = self.step_with(tok, |d, m| d.step(m, tok), |l| l);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
         out
     }
 
@@ -953,7 +975,6 @@ impl<'a> Inkling2Model<'a> {
             return crate::cpu::ops::argmax(&l) as u32;
         }
         let out = self.step_with(tok, |d, m| d.step_argmax(m, tok), |l| crate::cpu::ops::argmax(&l) as u32);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
         out
     }
 
@@ -998,62 +1019,9 @@ impl<'a> Inkling2Model<'a> {
             d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
             self.kv.toks.extend_from_slice(&cand[..keep]);
         }
-        if let Some(ng) = &mut self.ngram {
-            ng.accept(&cand[..keep]);
-        }
         if let (Some(ds), Some(f)) = (&mut self.dspark, feats) {
             ds.inject_subset(pos0, keep, nt, f);
         }
-    }
-
-    /// Drafts for the next verify, and whether DSpark made them (its acceptance then steers `ds_gate`).
-    fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, bool) {
-        // Drafts are verified in one batch on the GPU; without a device there is nothing to gain from them.
-        if self.device.is_none() && self.no_device { return (Vec::new(), false); }
-        let cap_ng = max_draft.min(device::VERIFY_MAX - 1);
-        let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1);
-        let mut draft = Vec::new();
-        if cap_ng > 0 && let Some(ng) = &mut self.ngram && ng.cfg.is_enabled() {
-            draft = ng.draft(anchor_tok, cap_ng);
-        }
-        let ds = draft.is_empty() && cap_ds > 0 && self.dspark.is_some();
-        if ds {
-            let n = self.ds_gate.take(cap_ds);
-            if n > 0 {
-                let pos0 = self.kv.toks.len();
-                let ds = self.dspark.take().unwrap();
-                draft = ds.draft(self, anchor_tok, pos0, n);
-                self.dspark = Some(ds);
-            }
-        }
-        if let Some(p) = draft.iter().position(|t| eos.contains(t)) {
-            draft.truncate(p + 1);
-        }
-        (draft, ds)
-    }
-
-    /// A step from `anchor_tok` with up to `max_draft` drafts, checked in one pass. Returns the tokens after it: the drafts
-    /// that were taken and one more, which is not in `toks` yet.
-    pub fn spec_step(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32], smp: &mut crate::cpu::ops::Sampler) -> Vec<u32> {
-        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
-        let pick = |smp: &mut crate::cpu::ops::Sampler, l: &[f32]| smp.pick(l).unwrap_or_else(|_| crate::cpu::ops::argmax(l)) as u32;
-        if draft.is_empty() {
-            if smp.is_greedy() { return vec![self.step_argmax(anchor_tok)]; }
-            let l = self.step(anchor_tok);
-            return vec![pick(smp, &l)];
-        }
-        let pos0 = self.kv.toks.len();
-        let cand: Vec<u32> = std::iter::once(anchor_tok).chain(draft).collect();
-        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
-        // The host fallback verifies the anchor only.
-        let nt = logits.len();
-        let (n, next) = crate::engine::draft::check(&cand[1..nt], &logits, eos, smp);
-        self.drafts.0 += nt - 1;
-        self.drafts.1 += n;
-        if from_ds { self.ds_gate.feedback(nt - 1, n, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
-        self.commit_batch(pos0, n + 1, nt, &cand[..nt], feats.as_deref());
-        let next = next.unwrap_or_else(|| pick(smp, &logits[n]));
-        cand[1..=n].iter().copied().chain([next]).collect()
     }
 
     /// Run prompt tokens on GPU via batched `Device::prefill_chunk` when available, else on CPU chunks (`--chunk`).
@@ -1103,7 +1071,6 @@ impl<'a> Inkling2Model<'a> {
                                 self.host_prompt(&seq[done..], 512)
                             }
                         };
-                        if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
                         return logits;
                     }
                     Err(e) => {
@@ -1118,7 +1085,6 @@ impl<'a> Inkling2Model<'a> {
         let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
         let logits = self.host_prompt(seq, chunk.max(1));
-        if let Some(ng) = &mut self.ngram { ng.begin(&self.kv.toks); }
         logits
     }
 

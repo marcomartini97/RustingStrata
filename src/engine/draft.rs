@@ -1,14 +1,22 @@
 //! Speculative decoding for every model: something proposes the next tokens, the model reads them in one pass, and those
 //! the sampler would have picked anyway stay. A model only has to say how it reads them and how it goes back ([`Verify`]).
 use super::Drafted;
+pub use crate::server::http::DraftModel as Kind;
 use crate::{engine::ngram::{NgramConfig, NgramDrafter}, cpu::ops::Sampler, text::tokenizer::Tokenizer};
 use anyhow::Result;
 
-/// A sequence that can read drafts and take some back.
-pub trait Verify {
+/// A sequence that drafts can speed up.
+pub trait Target {
     fn toks(&self) -> &[u32];
-    /// Most tokens `verify` reads at once.
+    /// Most tokens `check` reads at once.
     fn most(&self) -> usize;
+    /// Reads `id` and `draft` in one pass and keeps what the sampler takes: how many of `draft`, then these with what
+    /// follows them. [`run`] does it for a [`Verify`]; a model that picks on its GPU has its own.
+    fn check(&mut self, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)>;
+}
+
+/// A sequence that returns the logits of the drafts it reads, and can go back.
+pub trait Verify {
     /// Reads `toks` in one pass and returns the logits after each. It may read only the first few of them.
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>>;
     /// Goes back to the first `n` (at least 1) of `read`, the tokens the last `verify` read.
@@ -48,18 +56,36 @@ pub fn run(m: &mut impl Verify, id: u32, draft: &[u32], eos: &[u32], smp: &mut S
     Ok((n, Drafted { toks: read[1..=n].iter().copied().chain(next).collect(), logits: next.is_none().then(|| logits.swap_remove(n)) }))
 }
 
-/// A model with a head that guesses the tokens after the next one (MTP).
-pub trait Head: Verify {
-    /// At most `n` guesses at what follows `id`, which has not been read. A `verify` that starts with `id` comes next.
-    fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>>;
+/// A model with something that guesses the tokens after the next one: a head of its own (MTP) or a draft model.
+pub trait Head: Target {
+    /// At most `n` guesses at what follows `id`, which has not been read. A `check` of `id` comes next, perhaps with fewer.
+    fn propose(&mut self, id: u32, n: usize, smp: &mut Sampler) -> Result<Vec<u32>>;
+    /// Whether a copy of `len` tokens, found by the `order` tokens before it, may go before a guess.
+    fn yields(&self, _len: usize, _order: usize) -> bool { true }
 }
 
-/// Drafts from a model's own head (`--mtp`), as many as pay off: none while plain steps are faster.
+/// How many tokens a head drafts.
 #[derive(Clone)]
-pub struct Heads { most: usize, pace: Pace, pub drafts: (usize, usize) }
+enum Length {
+    /// As many as take the least time for a token: none while plain steps are faster.
+    Timed(Pace),
+    /// As acceptance goes.
+    Gated(Gate),
+    /// The head sees to it.
+    Own,
+}
+
+/// Drafts from a model's own head (`--mtp`) or its draft model (`--draft-model`).
+#[derive(Clone)]
+pub struct Heads { kind: Kind, most: usize, len: Length, pub drafts: (usize, usize) }
 
 impl Heads {
-    pub fn new(most: usize) -> Self { Heads { most, pace: Pace::default(), drafts: (0, 0) } }
+    /// As many drafts as pay off, up to `most`.
+    pub fn new(kind: Kind, most: usize) -> Self { Heads { kind, most, len: Length::Timed(Pace::default()), drafts: (0, 0) } }
+    /// The number of drafts follows how many are taken.
+    pub fn gated(kind: Kind, most: usize) -> Self { Heads { len: Length::Gated(Gate::default()), ..Self::new(kind, most) } }
+    /// The model sizes its drafts itself.
+    pub fn own(kind: Kind, most: usize) -> Self { Heads { len: Length::Own, ..Self::new(kind, most) } }
     pub fn most(&self) -> usize { self.most }
 
     /// Reads `id`, with drafts when they pay off. `None`: nothing was read.
@@ -67,14 +93,25 @@ impl Heads {
         let most = self.most.min(room.min(m.most()).saturating_sub(1));
         // The last token of a reply says nothing about the others.
         if most == 0 { return Ok(None); }
-        let depth = if crate::settings::get().fixed_experts { most } else { self.pace.take(most) };
+        let depth = match &mut self.len {
+            _ if crate::settings::get().fixed_experts => most,
+            Length::Timed(p) => p.take(most),
+            Length::Gated(g) => g.take(most),
+            Length::Own => most,
+        };
         let t = std::time::Instant::now();
-        let mut draft = if depth > 0 { m.propose(id, depth)? } else { vec![] };
+        let mut draft = if depth > 0 { m.propose(id, depth, smp)? } else { vec![] };
+        // The head may have nothing to say: that is a plain step.
+        let depth = if draft.is_empty() { 0 } else { depth };
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) { draft.truncate(p); }
-        let (n, x) = run(m, id, &draft, eos, smp)?;
+        let (n, x) = m.check(id, &draft, eos, smp)?;
         self.drafts.0 += draft.len();
         self.drafts.1 += n;
-        self.pace.took(depth, t.elapsed().as_secs_f32(), n + 1);
+        match &mut self.len {
+            Length::Timed(p) => p.took(depth, t.elapsed().as_secs_f32(), n + 1),
+            Length::Gated(g) => g.feedback(draft.len(), n, most),
+            Length::Own => {}
+        }
         Ok(Some(x))
     }
 }
@@ -183,7 +220,10 @@ impl Worth {
 pub struct Drafter { pub heads: Option<Heads>, copies: Option<Copies> }
 
 impl Drafter {
-    pub fn head(most: usize) -> Self { Drafter { heads: Some(Heads::new(most)), copies: None } }
+    pub fn head(heads: Heads) -> Self { Drafter { heads: Some(heads), copies: None } }
+    pub fn copies(&self) -> bool { self.copies.is_some() }
+    /// Writes what copies are looked up in to its file, if it has one.
+    pub fn save(&mut self) -> Result<()> { self.copies.as_mut().map_or(Ok(()), |c| c.from.save_dynamic()) }
 
     /// Adds copies of earlier text, unless the options turn them off.
     pub fn copy(&mut self, cfg: &NgramConfig, n_vocab: usize, tok: Option<&Tokenizer>) -> Result<()> {
@@ -204,12 +244,13 @@ impl Drafter {
         let fixed = crate::settings::get().fixed_experts;
         if c.from.follow(m.toks()) { c.pays.restart(); c.len = Gate::default(); }
         let most = room.min(m.most()).saturating_sub(1);
-        let mut draft = c.from.draft(id, most);
+        let (mut draft, order) = c.from.draft_with_order(id, most);
+        if self.heads.is_some() && !m.yields(draft.len(), order) { draft.clear(); }
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) { draft.truncate(p + 1); }
         if !draft.is_empty() && (fixed || c.pays.take()) { draft.truncate(if fixed { most } else { c.len.take(most) }); } else { draft.clear(); }
         let t = std::time::Instant::now();
         if !draft.is_empty() {
-            let (n, x) = run(m, id, &draft, eos, smp)?;
+            let (n, x) = m.check(id, &draft, eos, smp)?;
             c.drafts = (c.drafts.0 + draft.len(), c.drafts.1 + n);
             c.len.feedback(draft.len(), n, most);
             c.pays.took(true, t.elapsed().as_secs_f32(), n + 1);
@@ -217,7 +258,7 @@ impl Drafter {
         }
         let x = match &mut self.heads {
             Some(h) => h.draft(m, id, room, eos, smp)?,
-            None if !fixed && c.pays.wants_plain() => Some(run(m, id, &[], eos, smp)?.1),
+            None if !fixed && c.pays.wants_plain() => Some(m.check(id, &[], eos, smp)?.1),
             None => None,
         };
         if let Some(x) = &x { c.pays.took(false, t.elapsed().as_secs_f32(), x.toks.len() + x.logits.is_some() as usize); }
@@ -227,11 +268,12 @@ impl Drafter {
     /// What was drafted so far: by what, how many tokens, and how many of them were right.
     pub fn drafts(&self) -> super::Drafts {
         let copies = self.copies.as_ref().filter(|c| c.asked || c.drafts.0 > 0).map(|c| c.drafts);
-        match (self.heads.as_ref().map(|h| h.drafts), copies) {
-            (Some(h), Some(c)) => Some(("MTP and n-gram", h.0 + c.0, h.1 + c.1)),
-            (Some(h), None) => Some(("MTP", h.0, h.1)),
-            (None, c) => c.map(|c| ("n-gram", c.0, c.1)),
-        }
+        let ((kind, a, b), c) = match (&self.heads, copies) {
+            (None, None) => return None,
+            (h, c) => (h.as_ref().map_or((Kind::None, 0, 0), |h| (h.kind, h.drafts.0, h.drafts.1)), c),
+        };
+        let (x, y) = c.unwrap_or_default();
+        Some((crate::server::http::draft_kind(kind, c.is_some()), a + x, b + y))
     }
 }
 
@@ -268,9 +310,12 @@ mod tests {
     #[derive(Default)]
     struct Counter { toks: Vec<u32>, reads: usize }
     fn row(t: u32) -> Vec<f32> { (0..10).map(|i| if i == (t + 1) % 10 { 9.0 } else { 0.0 }).collect() }
-    impl Verify for Counter {
+    impl Target for Counter {
         fn toks(&self) -> &[u32] { &self.toks }
         fn most(&self) -> usize { 8 }
+        fn check(&mut self, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)> { run(self, id, draft, eos, smp) }
+    }
+    impl Verify for Counter {
         fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> { self.reads += 1; self.toks.extend(toks); Ok(toks.iter().map(|&t| row(t)).collect()) }
         fn keep(&mut self, read: &[u32], n: usize) -> Result<()> { self.toks.truncate(self.toks.len() - read.len() + n); Ok(()) }
     }
@@ -316,7 +361,7 @@ mod tests {
     fn copies_and_a_head_give_the_text_of_plain_steps() {
         for auto in [false, true] {
             let mut m = Counter::default();
-            let mut d = Drafter::head(3);
+            let mut d = Drafter::head(Heads::new(Kind::Mtp, 3));
             let types = if auto { vec![] } else { vec![crate::engine::ngram::SpecType::NgramSimple] };
             d.copy(&NgramConfig { types, auto, size_n: 3, ..Default::default() }, 10, None).unwrap();
             let mut text = vec![1u32];
@@ -357,13 +402,13 @@ mod tests {
 
     impl Head for Counter {
         /// Right, but for the token after a 5.
-        fn propose(&mut self, id: u32, n: usize) -> Result<Vec<u32>> { Ok((1..=n as u32).map(|i| if (id + i) % 10 == 6 { 0 } else { (id + i) % 10 }).collect()) }
+        fn propose(&mut self, id: u32, n: usize, _: &mut Sampler) -> Result<Vec<u32>> { Ok((1..=n as u32).map(|i| if (id + i) % 10 == 6 { 0 } else { (id + i) % 10 }).collect()) }
     }
 
     #[test]
     fn a_head_gives_the_text_of_plain_steps() {
         let mut m = Counter::default();
-        let mut h = Heads::new(3);
+        let mut h = Heads::new(Kind::Mtp, 3);
         let mut text = vec![1u32];
         while text.len() < 400 {
             let x = h.draft(&mut m, *text.last().unwrap(), 100, &[], &mut Sampler::greedy()).unwrap().unwrap();

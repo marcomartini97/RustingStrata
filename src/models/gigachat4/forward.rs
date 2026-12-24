@@ -3,13 +3,13 @@
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! With `MTP` on, the file's MTP block drafts one token a decode step and the trunk checks it with the step's own
 //! token (`engine::draft`).
-use crate::engine::{draft::{Head, Heads, Verify}, kv::{Kv, Parts, Sequence}};
+use crate::engine::{Drafted, draft::{Head, Heads, Kind, Target, Verify, run}, kv::{Kv, Parts, Sequence}};
 use super::GigaChat4Config;
 use crate::tensor::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use crate::tensor::ops::{Rope, rms_norm, rms_norm_w};
 use crate::files::gguf::Gguf;
 use crate::engine::moe::{Act, Balance, Block, route_sigmoid};
-use crate::cpu::ops::{sigmoid, silu, top_n};
+use crate::cpu::ops::{Sampler, sigmoid, silu, top_n};
 use crate::tensor::half_rows::{dots_h, mix_h};
 use anyhow::Result;
 use half::f16;
@@ -267,7 +267,7 @@ impl<'a> GigaChat4Model<'a> {
             rope,
             balance,
             mtp,
-            heads: Some(Heads::new(1)),
+            heads: Some(Heads::new(Kind::Mtp, 1)),
             layers: std::sync::Arc::new(layers),
             cfg,
             kv: Kv::default(),
@@ -685,9 +685,13 @@ impl<'a> GigaChat4Model<'a> {
     }
 }
 
-impl Verify for GigaChat4Model<'_> {
+impl Target for GigaChat4Model<'_> {
     fn toks(&self) -> &[u32] { &self.kv.toks }
     fn most(&self) -> usize { 2 }
+    fn check(&mut self, id: u32, draft: &[u32], eos: &[u32], smp: &mut Sampler) -> Result<(usize, Drafted)> { run(self, id, draft, eos, smp) }
+}
+
+impl Verify for GigaChat4Model<'_> {
     fn verify(&mut self, toks: &[u32]) -> Result<Vec<Vec<f32>>> {
         let (p, eps) = (self.kv.toks.len(), self.cfg.eps);
         let xs = self.trunk(toks);
@@ -725,7 +729,7 @@ impl Verify for GigaChat4Model<'_> {
 
 impl Head for GigaChat4Model<'_> {
     /// The MTP block's greedy guess at the token after `id`.
-    fn propose(&mut self, id: u32, _: usize) -> Result<Vec<u32>> {
+    fn propose(&mut self, id: u32, _: usize, _: &mut Sampler) -> Result<Vec<u32>> {
         let mt = self.mtp.as_mut().unwrap();
         let hs = std::mem::take(&mut mt.hs);
         let mut toks = self.kv.toks[mt.m..].to_vec();

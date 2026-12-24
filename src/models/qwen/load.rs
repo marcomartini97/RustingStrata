@@ -1,7 +1,6 @@
 //! Loading: which device, how many slots, which drafter and which chunk, from the options and the calibration file.
 use crate::engine::ExpertStats;
-use crate::{backend, detail, files::gguf::Gguf, models::qwen::{gpu::{GpuModel, rpc::Remote}, host::{Model, State}}, app::options::*, say, settings,
-    text::tokenizer::Tokenizer};
+use crate::{backend, detail, files::gguf::Gguf, models::qwen::{gpu::{GpuModel, rpc::Remote}, host::{Model, State}}, app::options::*, say, settings};
 use super::cpu::Text;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
@@ -40,8 +39,7 @@ impl Engine {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
             say!("draft model socket: registered candidate {}", dp.display());
         }
-        let mut ngram_cfg = self.ngram_config()?;
-        ngram_cfg.n_vocab = m.cfg.n_vocab;
+        let ngram_cfg = self.ngram_config()?;
         if m.cfg.arch == "minicpm5_moe" {
             anyhow::ensure!(
                 self.mtp_model.is_none()
@@ -194,10 +192,6 @@ impl Engine {
             say!("--mtp: capping default {mtp} to {actual} (partially offloaded MoE; pass --mtp {mtp} to override)");
             mtp = actual;
             self.mtp = Some(mtp);
-        }
-        if ngram_cfg.is_enabled() && self.parallel <= 1 {
-            let tok = Tokenizer::from_gguf(&m.w.g).ok();
-            g.ngram = Some(crate::engine::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
@@ -399,13 +393,6 @@ pub const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran 
 /// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
 /// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
 pub const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
-
-/// The label of the model's drafts in the statistics.
-pub fn draft_kind(g: &GpuModel) -> &'static str {
-    use crate::server::http::DraftModel::*;
-    let model = if g.has_dflash() { DFlash } else if g.has_ext_draft() { External } else { Mtp };
-    crate::server::http::draft_kind(model, crate::server::http::ngram_enabled(g.ngram.as_ref()))
-}
 
 impl GpuModel<'_> {
     /// The expert cache's counters over all cards.

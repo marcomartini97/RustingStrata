@@ -1,8 +1,8 @@
 //! Inkling 2 on the shared engine. A reply is a list of blocks, each `<|message_model|>`, a content token, the body and
 //! `<|end_message|>`; the model writes the block headers itself, so the prompt has no generation prefix.
 use super::forward::Inkling2Model;
-use crate::{text::{chat::{IMAGE_MARK, Json, Msg}, tokenizer::Tokenizer}, engine::{self, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Place,
-    Reply, Rows, Sink, Turn}, files::gguf::Gguf, cpu::ops::Sampler, server::http::DraftModel};
+use crate::{text::{chat::{IMAGE_MARK, Json, Msg}, tokenizer::Tokenizer}, engine::{self, draft::{Drafter, Heads, Kind}, Arch, Calls, Drafted, Drafts, ImageTokens, Marks, Opts, Part, Place,
+    Reply, Rows, Sink, Turn}, files::gguf::Gguf, cpu::ops::Sampler};
 use anyhow::{Context, bail};
 
 #[derive(Default)]
@@ -15,13 +15,14 @@ impl engine::Model for Inkling2Model<'_> {
     fn chunk(&self) -> usize { engine::chunk(Inkling2::CHUNK) }
     fn prefill(&mut self, ids: &[u32], rows: Rows) -> anyhow::Result<Vec<f32>> { Ok(self.prefill_embds(&rows.seq(ids))) }
     fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    const BANS: bool = true;
     fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> anyhow::Result<Option<Drafted>> {
-        Ok(self.has_spec().then(|| Drafted { toks: self.spec_step(id, room, eos, smp), logits: None }))
+        let mut d = std::mem::take(&mut self.drafter);
+        let r = d.draft(self, id, room, eos, smp);
+        self.drafter = d;
+        r
     }
-    fn drafts(&self) -> Drafts {
-        let model = if self.dspark.is_some() { DraftModel::Dspark } else { DraftModel::None };
-        Some((crate::server::http::draft_kind(model, crate::server::http::ngram_enabled(self.ngram.as_ref())), self.drafts.0, self.drafts.1))
-    }
+    fn drafts(&self) -> Drafts { self.drafter.drafts() }
     fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer, self.cfg.n_expert, self.slab_layers())) }
     fn describe(&self) -> String {
         let c = &self.cfg;
@@ -43,12 +44,9 @@ impl Arch for Inkling2 {
         m.dspark = dspark;
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
         // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
-        m.spec_draft_max = if o.ngram.draft_max != 16 { o.ngram.draft_max } else { 3 };
-        if o.ngram.is_enabled() {
-            let mut cfg = o.ngram.clone();
-            cfg.n_vocab = m.cfg.n_vocab;
-            m.ngram = Some(crate::engine::ngram::NgramDrafter::new(cfg, Some(tok))?);
-        }
+        let most = if o.ngram.draft_max != 16 { o.ngram.draft_max } else { 3 };
+        if m.dspark.is_some() { m.drafter = Drafter::head(Heads::gated(Kind::Dspark, most)); }
+        m.drafter.copy(&engine::ngram::NgramConfig { auto: false, ..o.ngram.clone() }, m.cfg.n_vocab, Some(tok))?;
         Ok(m)
     }
     fn render(&self, t: &Turn) -> anyhow::Result<String> {

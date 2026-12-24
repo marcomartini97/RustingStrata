@@ -477,11 +477,6 @@ pub enum DraftModel {
     Dspark,
 }
 
-/// Whether an optional `NgramDrafter` is actively enabled.
-pub fn ngram_enabled(ng: Option<&crate::engine::ngram::NgramDrafter>) -> bool {
-    ng.is_some_and(|n| n.cfg.is_enabled())
-}
-
 /// Label for speculative draft acceptance logs across both the main GPU engine and `Runner::Own` architectures.
 pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
     match (model, ngram) {
@@ -491,7 +486,8 @@ pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
         (DraftModel::External, false) => "external draft",
         (DraftModel::Dspark, true) => "DSpark + speculative ngram",
         (DraftModel::Dspark, false) => "DSpark",
-        (DraftModel::Mtp | DraftModel::None, true) => "speculative ngram",
+        (DraftModel::Mtp, true) => "MTP + n-gram",
+        (DraftModel::None, true) => "n-gram",
         (DraftModel::Mtp, false) => "MTP",
         (DraftModel::None, false) => "speculative",
     }

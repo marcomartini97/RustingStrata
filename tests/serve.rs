@@ -974,28 +974,17 @@ fn prometheus_identifies_only_the_loaded_model() {
 }
 
 #[test]
-fn draft_kind_and_ngram_enabled_are_consistent() {
-    use rusting_strata::engine::ngram::{NgramConfig, NgramDrafter, SpecType};
-    use rusting_strata::server::http::{DraftModel, draft_kind, ngram_enabled};
-
-    let disabled = NgramDrafter::new(NgramConfig::default(), None).unwrap();
-    let enabled = NgramDrafter::new(
-        NgramConfig { types: vec![SpecType::NgramMod], draft_max: 3, ..Default::default() },
-        None,
-    ).unwrap();
-    assert!(!ngram_enabled(None));
-    assert!(!ngram_enabled(Some(&disabled)));
-    assert!(ngram_enabled(Some(&enabled)));
-
+fn draft_kinds_have_labels() {
+    use rusting_strata::server::http::{DraftModel, draft_kind};
     assert_eq!(draft_kind(DraftModel::DFlash, true), "FlashCascade (DFlash + suffix/ngram)");
     assert_eq!(draft_kind(DraftModel::DFlash, false), "DFlash");
     assert_eq!(draft_kind(DraftModel::External, true), "FlashCascade (external draft + suffix/ngram)");
     assert_eq!(draft_kind(DraftModel::External, false), "external draft");
     assert_eq!(draft_kind(DraftModel::Dspark, true), "DSpark + speculative ngram");
     assert_eq!(draft_kind(DraftModel::Dspark, false), "DSpark");
-    assert_eq!(draft_kind(DraftModel::Mtp, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Mtp, true), "MTP + n-gram");
     assert_eq!(draft_kind(DraftModel::Mtp, false), "MTP");
-    assert_eq!(draft_kind(DraftModel::None, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::None, true), "n-gram");
     assert_eq!(draft_kind(DraftModel::None, false), "speculative");
 }
 

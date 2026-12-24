@@ -905,6 +905,16 @@ fn cpu_projection_modes() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// One drafted step as `engine::draft` runs it: the tokens read, the one after them and the hidden row of the last.
+fn spec_step(gm: &mut crate::models::qwen::gpu::GpuModel, t: u32, row: usize, k: usize) -> (Vec<u32>, u32, usize) {
+    let mut smp = crate::cpu::ops::Sampler::greedy();
+    let mut toks = gm.propose(t, row, k, &mut smp).unwrap();
+    let (n, next) = gm.check(t, &toks, row, &mut smp).unwrap();
+    toks.truncate(n);
+    toks.insert(0, t);
+    (toks, next, n)
+}
+
 #[test]
 fn standalone_external_draft_model_spec_step_matches_greedy() {
     let dir = std::env::temp_dir().join(format!("strata_extdraft_test_{}", std::process::id()));
@@ -940,10 +950,9 @@ fn standalone_external_draft_model_spec_step_matches_greedy() {
             next_b = gm_base.step_greedy(next_b).unwrap();
         }
         let mut spec_toks = Vec::new();
-        let mut smp = crate::cpu::ops::Sampler::greedy();
         let mut row = 0;
         while spec_toks.len() < 8 {
-            let (toks, nx, rw) = gm_spec.spec_step(next_s, row, &mut smp).unwrap();
+            let (toks, nx, rw) = spec_step(&mut gm_spec, next_s, row, 3);
             spec_toks.extend_from_slice(&toks);
             next_s = nx;
             row = rw;
@@ -963,7 +972,7 @@ fn standalone_external_draft_model_spec_step_matches_greedy() {
             let mut diff_toks = Vec::new();
             let mut row_d = 0;
             while diff_toks.len() < 8 {
-                let (toks, nx, rw) = gm_diff.spec_step(next_d, row_d, &mut smp).unwrap();
+                let (toks, nx, rw) = spec_step(&mut gm_diff, next_d, row_d, 3);
                 diff_toks.extend_from_slice(&toks);
                 next_d = nx;
                 row_d = rw;

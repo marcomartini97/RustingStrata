@@ -1,6 +1,16 @@
 mod common;
 use rusting_strata::{files::gguf::Gguf, models::qwen::{gpu::GpuModel, host::{Model, State}}, cpu::ops, text::tokenizer::Tokenizer};
 
+/// One drafted step as `engine::draft` runs it: the tokens read, the one after them and the hidden row of the last.
+fn spec_step(gm: &mut GpuModel, t: u32, row: usize, k: usize) -> (Vec<u32>, u32, usize) {
+    let mut smp = ops::Sampler::greedy();
+    let mut toks = gm.propose(t, row, k, &mut smp).unwrap();
+    let (n, next) = gm.check(t, &toks, row, &mut smp).unwrap();
+    toks.truncate(n);
+    toks.insert(0, t);
+    (toks, next, n)
+}
+
 /// GPU forward matches the CPU reference per position, with all routed experts on the CPU and with the default placement.
 #[test]
 fn gpu_forward_matches_cpu_reference() {
@@ -509,13 +519,14 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
         let n = 64;
         let short = gm.short;
         let mut run = |k: usize, short: usize| -> (Vec<u32>, (usize, usize)) {
-            (gm.k, gm.drafts, gm.short) = (k.max(1), (0, 0), short);
+            gm.short = short;
             gm.reset().unwrap();
             let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
-            let (mut out, mut row) = (vec![], 0);
+            let (mut out, mut row, mut drafts) = (vec![], 0, (0, 0));
             while out.len() < n {
                 if k > 0 {
-                    let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                    let (toks, nx, r) = spec_step(&mut gm, t, row, k);
+                    drafts = (drafts.0 + k, drafts.1 + r);
                     (t, row) = (nx, r);
                     out.extend(toks);
                 } else {
@@ -524,7 +535,7 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
                 }
             }
             out.truncate(n);
-            (out, gm.drafts)
+            (out, drafts)
         };
         // The prompt through `step`, then through the chunked prefill (short = 1).
         for short in [short, 1] {
@@ -541,11 +552,12 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
     }
 }
 
-/// Hybrid speculative decoding (`hybrid_spec_step`, combining N-gram bursts and MTP/EAGLE3 drafting)
+/// The shared drafter with the draft head and copies of earlier text together
 /// matches plain greedy token sequences bit-for-bit across both N-gram hits and MTP fallbacks.
 #[test]
 fn hybrid_spec_matches_greedy() {
-    use rusting_strata::engine::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::engine::{draft::{Drafter, Heads, Kind}, ngram::{NgramConfig, SpecType}};
+    use rusting_strata::models::qwen::gpu::Turn;
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
@@ -569,28 +581,23 @@ fn hybrid_spec_matches_greedy() {
         }
         plain.truncate(n);
 
-        gm.ngram = Some(NgramDrafter::new(
-            NgramConfig {
-                types: vec![SpecType::NgramSimple],
-                draft_max: 8,
-                size_n: 4,
-                size_m: 16,
-                n_vocab: m.cfg.n_vocab,
-                ..NgramConfig::default()
-            },
-            Some(&tok),
-        ).unwrap());
-        gm.drafts = (0, 0);
+        let mut d = Drafter::head(Heads::new(Kind::Mtp, 1));
+        d.copy(&NgramConfig { types: vec![SpecType::NgramSimple], draft_max: 8, size_n: 4, size_m: 16, ..NgramConfig::default() },
+            m.cfg.n_vocab, Some(&tok)).unwrap();
         gm.reset().unwrap();
         let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
-        let (mut hybrid, mut row) = (vec![], 0);
+        let (mut hybrid, mut row, mut read) = (vec![], 0, ids.clone());
         while hybrid.len() < n {
-            let (toks, nx, r) = gm.hybrid_spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
-            (t, row) = (nx, r);
-            hybrid.extend(toks);
+            let mut turn = Turn { g: &mut gm, toks: &read, row };
+            let x = d.draft(&mut turn, t, 32, &[], &mut ops::Sampler::greedy()).unwrap().unwrap();
+            row = turn.row;
+            let (&next, kept) = x.toks.split_last().unwrap();
+            for y in std::iter::once(t).chain(kept.iter().copied()) { hybrid.push(y); read.push(y); }
+            t = next;
         }
+        eprintln!("{:?}", d.drafts());
         hybrid.truncate(n);
-        assert_eq!(hybrid, plain, "hybrid_spec_step greedy parity ({bk})");
+        assert_eq!(hybrid, plain, "head and copies against plain steps ({bk})");
     }
 }
 
@@ -755,7 +762,7 @@ fn reply_kept_for_next_turn() {
         let reply = |gm: &mut GpuModel, logits: &[f32], n: isize| {
             let (mut t, mut row, mut fed) = (ops::argmax(logits) as u32, 0, vec![]);
             while fed.len() < n.unsigned_abs() || n < 0 && row == 0 && fed.len() < 96 {
-                let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                let (toks, nx, r) = spec_step(gm, t, row, gm.k);
                 (t, row) = (nx, r);
                 fed.extend(toks);
             }
@@ -823,14 +830,12 @@ fn reply_kept_for_next_turn() {
         let (fed, row) = reply(&mut gm, &l1, 24);
         gm.mark_reply(fed.len(), row).unwrap();
         let ws = enc("\n\n");
-        let k = std::mem::replace(&mut gm.k, 0);
         let (mut fed5, mut row5) = (fed.clone(), row);
         for &w in &ws {
-            let (toks, _, r) = gm.spec_step(w, row5, &mut ops::Sampler::greedy()).unwrap();
+            let (toks, _, r) = spec_step(&mut gm, w, row5, 0);
             fed5.extend(toks);
             row5 = r;
         }
-        gm.k = k;
         gm.keep_reply(&fed5, row5, ws.len()).unwrap();
         let (l5, r5) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!(r5, p1.len() + fed.len(), "{bk}: the reply before its whitespace is reused");
@@ -1213,7 +1218,7 @@ fn gpu_image_prefill_matches_cpu() {
             text.push_str(&tok.decode(&[next]).unwrap());
             if text.to_ascii_lowercase().contains("red") { break; }
             // The image prompt dropped the draft head: drafted decode must fall back to plain steps.
-            next = gm.spec_step(next, 0, &mut ops::Sampler::greedy()).unwrap().1;
+            next = spec_step(&mut gm, next, 0, 1).1;
         }
         eprintln!("backend {bk}: generated {text:?}");
         assert!(text.to_ascii_lowercase().contains("red"), "backend {bk}: {text:?}");
@@ -1628,14 +1633,16 @@ fn qwen4_dflash2_matches_greedy() {
         }
         gm.reset().unwrap();
         t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
-        let mut spec = Vec::new();
+        let (mut spec, mut taken) = (Vec::new(), 0);
         while spec.len() < plain.len() {
-            let (block, next, _) = gm.dflash_spec_step(t, &mut ops::Sampler::greedy()).unwrap();
+            let k = gm.k;
+            let (block, next, _) = spec_step(&mut gm, t, 0, k);
+            taken += block.len() - 1;
             spec.extend(block);
             t = next;
         }
-        eprintln!("{bk} DFlash2 accepted {}/{}", gm.drafts.1, gm.drafts.0);
-        assert!(gm.drafts.1 > 0);
+        eprintln!("{bk} DFlash2 accepted {taken}");
+        assert!(taken > 0);
         assert_eq!(&spec[..plain.len()], plain, "{bk}");
     }
 }

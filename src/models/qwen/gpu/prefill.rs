@@ -276,7 +276,6 @@ impl GpuModel<'_> {
         } else if self.tail().ext_draft.is_some() {
             self.tail_mut().ext_draft_pend.extend_from_slice(tokens);
         }
-        if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         Ok(r)
     }
 
@@ -616,7 +615,6 @@ impl GpuModel<'_> {
         if resting && let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); }
         if next.is_some() { return Ok(()); }
         self.ext_draft_sync_prompt(tokens)?;
-        if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
         Ok(())
     }

@@ -1,8 +1,8 @@
 //! One token sequence: a slot of a `GpuModel` that all sequences share, or the state of the CPU model.
 use crate::engine::kv::Sequence as _;
 use super::{cpu::Text, load::Loaded};
-use crate::{engine::{Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, files::gguf::Gguf,
-    models::qwen::{gpu::{Ahead, KvNoRoom, slots::Slots as Gpu}, host}, cpu::ops::Sampler, text::tokenizer::Tokenizer, vision};
+use crate::{engine::{draft::{Drafter, Heads, Kind, Target as _}, Ask, Drafted, Drafts, ExpertStats, Mark, Model, Next, Opts, Prompt, Room, Rows, SlotOp, Want}, files::gguf::Gguf,
+    models::qwen::{gpu::{Ahead, GpuModel, KvNoRoom, Turn, slots::Slots as Gpu}, host}, cpu::ops::Sampler, text::tokenizer::Tokenizer, vision};
 use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -45,6 +45,7 @@ pub struct Seq<'a> {
     /// The tokens of the reply that were read, and the hidden row of the last one.
     fed: Vec<u32>,
     row: usize,
+    drafter: Drafter,
 }
 
 /// `p` with the M-RoPE positions of its rows, and the keys of its rows.
@@ -76,6 +77,13 @@ fn kept(fed: &[u32], n: usize, fed_end: bool, tok: &Tokenizer) -> usize {
     k
 }
 
+/// What `g` drafts with, besides copies.
+fn heads(g: &GpuModel) -> Option<Heads> {
+    if g.has_dflash() { Some(Heads::own(Kind::DFlash, g.k)) }
+    else if g.has_ext_draft() { Some(Heads::new(Kind::External, g.k)) }
+    else { g.has_head().then(|| Heads::new(Kind::Mtp, g.k)) }
+}
+
 impl<'a> Seq<'a> {
     pub fn load(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> Result<Seq<'a>> {
         let mut flags = (*o.flags).clone();
@@ -92,7 +100,16 @@ impl<'a> Seq<'a> {
             // SAFETY: nothing borrows it any more.
             Err(e) => { drop(unsafe { Box::from_raw(model) }); return Err(e); }
         };
-        Ok(Seq::first(run, model, flags.mtp() > 0, flags.ctx, tok))
+        let mut s = Seq::first(run, model, flags.mtp() > 0, flags.ctx, tok);
+        // Snapshots to go back to are kept for one sequence.
+        if s.core.slots == 1 && !matches!(&*s.core.run, Run::Cpu(_)) {
+            let mut d = Drafter::default();
+            if s.core.mtp { d.heads = s.gpu().and_then(|g| heads(&g.g)); }
+            // Copies are not on by themselves: their snapshots take VRAM.
+            d.copy(&crate::engine::ngram::NgramConfig { auto: false, ..flags.ngram_config()? }, s.dims.0, Some(tok))?;
+            s.drafter = d;
+        }
+        Ok(s)
     }
 
     /// The first sequence of the loaded `run`, which borrows `model`.
@@ -109,7 +126,7 @@ impl<'a> Seq<'a> {
     }
 
     fn on(core: Arc<Core<'a>>, tok: &'a Tokenizer, slot: usize, ctx: usize, dims: (usize, usize)) -> Seq<'a> {
-        Seq { core, tok, slot, ctx, dims, keys: vec![], want: vec![], cuts: vec![], owner: 0, ahead: None, ready: 0, image: None, fed: vec![], row: 0 }
+        Seq { core, tok, slot, ctx, dims, keys: vec![], want: vec![], cuts: vec![], owner: 0, ahead: None, ready: 0, image: None, fed: vec![], row: 0, drafter: Drafter::default() }
     }
 
     fn model(&self) -> &host::Model<'a> {
@@ -272,37 +289,32 @@ impl<'a> Model for Seq<'a> {
         self.fed(&[id]);
         Ok(logits)
     }
-    fn draft(&mut self, id: u32, room: usize, _: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
+    fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
         if self.core.slots > 1 { return Ok(None); }
         // Near the token limit whitespace may end the reply, and the next turn's history trims it: keep the state before
         // it, as the last drafts may not reach back that far.
-        let mark = room <= 16 && !self.fed.is_empty() && self.is_space(&[id])
+        let mark = room <= 16 && !self.fed.is_empty() && self.is_space(&[id]) && (self.core.mtp || !self.drafter.copies())
             && !self.tok.decode(&self.fed[self.fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace);
-        let (toks, next, row) = {
-            let Some(mut g) = self.gpu() else { return Ok(None) };
-            let g = &mut g.g;
-            if mark { g.mark_reply(self.fed.len(), self.row)?; }
-            if self.core.mtp && g.ngram.is_some() && room > g.k + 1 { g.hybrid_spec_step(id, self.row, smp)? }
-            else if self.core.mtp {
-                let k = g.k;
-                if !g.has_dflash() && !g.has_ext_draft() { g.k = k.min(room - 1); }
-                let r = g.spec_step(id, self.row, smp);
-                g.k = k;
-                r?
-            }
-            else if g.ngram.is_some() { let (t, n) = g.ngram_spec_step(id, smp)?; (t, n, 0) }
-            // The argmax on the GPU: only the token is copied back, not the logits.
-            else if smp.temp <= 0.0 && !smp.penalizes() { (vec![id], g.step_greedy(id)?, 0) }
-            else { return Ok(None) }
-        };
+        let mut d = std::mem::take(&mut self.drafter);
+        let got = self.gpu().map(|mut g| -> Result<_> {
+            if mark { g.g.mark_reply(self.fed.len(), self.row)?; }
+            let mut t = Turn { g: &mut g.g, toks: &self.keys, row: self.row };
+            let x = match d.draft(&mut t, id, room, eos, smp)? {
+                // The pick on the GPU: only the token is copied back, not the logits.
+                None if d.heads.is_some() || d.copies() || smp.is_greedy() => Some(t.check(id, &[], eos, smp)?.1),
+                x => x,
+            };
+            Ok((x, t.row))
+        });
+        self.drafter = d;
+        let Some((Some(x), row)) = got.transpose()? else { return Ok(None) };
         self.row = row;
-        self.fed(&toks);
-        Ok(Some(Drafted { toks: toks[1..].iter().copied().chain([next]).collect(), logits: None }))
+        // The last one is picked, not read.
+        self.fed(&[id]);
+        self.fed(&x.toks[..x.toks.len() - 1]);
+        Ok(Some(x))
     }
-    fn drafts(&self) -> Drafts {
-        let g = self.gpu()?;
-        Some((super::load::draft_kind(&g.g), g.g.drafts.0, g.g.drafts.1))
-    }
+    fn drafts(&self) -> Drafts { self.drafter.drafts() }
     fn slots(&mut self, n: usize) -> Vec<Self> {
         (1..self.core.slots.min(n + 1)).map(|i| Seq::on(self.core.clone(), self.tok, i, self.ctx, self.dims)).collect()
     }
@@ -344,10 +356,10 @@ impl<'a> Model for Seq<'a> {
     fn finished(&mut self, n: usize, by_model: bool) {
         let fed = std::mem::take(&mut self.fed);
         let stopped = self.ahead.take().is_some();
+        let _ = self.drafter.save();
         let Some(mut g) = self.gpu() else { return };
         if stopped { let _ = g.g.pf_end(); }
         g.set_busy(self.slot, None);
-        if let Some(ng) = g.g.ngram.as_mut() { let _ = ng.save_dynamic(); }
         if self.core.slots > 1 || fed.is_empty() { return; }
         let keep = kept(&fed, n, by_model && fed.len() > n, self.tok);
         if let Err(e) = g.g.keep_reply(&fed, self.row, fed.len() - keep) { crate::say!("reply cache: {e:#}"); }
@@ -398,7 +410,6 @@ impl<'a> Model for Seq<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::models::qwen::gpu::GpuModel;
 
     /// `n` sequences on `g`.
     fn seqs<'a>(g: GpuModel<'a>, m: host::Model<'a>, tok: &'a Tokenizer, n: usize) -> Vec<Seq<'a>> {

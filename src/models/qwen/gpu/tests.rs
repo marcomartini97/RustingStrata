@@ -1,6 +1,5 @@
 use super::{
-    adaptive_draft_len, adaptive_pause_after_miss, graded_draft_len, GpuModel,
-    split_ends, split_shares, tally, KV_START,
+    GpuModel, split_ends, split_shares, tally, KV_START,
 };
 use crate::backend::GpuTensor;
 use crate::files::gguf::Gguf;
@@ -309,37 +308,6 @@ fn routing_tally_of_a_partial_cache_counts_every_miss() {
 fn routing_tally_of_a_resident_layer_has_no_miss() {
     let r: Vec<(i32, f32, i32)> = (0..8).map(|e| (e, 0.125, e)).collect();
     assert_eq!(tally(&r), (8, 0));
-}
-
-#[test]
-fn adaptive_spec_keeps_depth_until_acceptance_collapses() {
-    // Cold start has a full 12-step window (adapt_window initializes to 0x0FFF).
-    assert_eq!(adaptive_draft_len(4, 12, 6, false, false), 4);
-    // Fully resident: one bad step does not throw away MTP depth.
-    assert_eq!(adaptive_draft_len(4, 11, 5, false, false), 4);
-    assert_eq!(adaptive_draft_len(4, 6, 2, false, false), 4);
-    // Fully resident, sustained collapse: one draft, then pause.
-    assert_eq!(adaptive_draft_len(4, 2, 0, false, false), 1);
-    assert!(adaptive_pause_after_miss(2, 0, false, false));
-    // Partial MoE keeps the stricter threshold; no draft slot stays no draft.
-    assert_eq!(adaptive_draft_len(4, 10, 6, true, false), 1);
-    assert_eq!(adaptive_draft_len(4, 11, 5, true, false), 4);
-    assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
-    assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
-    assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
-    // Partial MoE, MTP: a miss pauses drafting only once acceptance has collapsed, as on a fully resident run.
-    assert!(!adaptive_pause_after_miss(8, 3, true, false));
-    assert!(adaptive_pause_after_miss(2, 0, true, false));
-    // Partial MoE, EAGLE3 keeps its own threshold.
-    assert!(adaptive_pause_after_miss(3, 1, true, true));
-    assert!(!adaptive_pause_after_miss(4, 1, true, true));
-    // The number of drafts steps down k -> 2 -> 1 as acceptance falls.
-    assert_eq!(graded_draft_len(3, 11, 11, 11), 3);
-    assert_eq!(graded_draft_len(3, 10, 11, 11), 1);
-    assert_eq!(graded_draft_len(3, 7, 7, 5), 3);
-    assert_eq!(graded_draft_len(3, 6, 7, 5), 2);
-    assert_eq!(graded_draft_len(3, 5, 7, 5), 2);
-    assert_eq!(graded_draft_len(3, 4, 7, 5), 1);
 }
 
 #[test]
