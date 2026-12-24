@@ -318,6 +318,13 @@ struct Tune {
     gemv_loadw: usize,
 }
 
+/// A buffer of `read_later`. It always goes back to the pool: freeing page-locked memory waits for the GPU, which may
+/// itself be waiting for the CPU (`experts::ahead`), and the reads end on a thread the CPU's answer can depend on.
+struct Lent { buf: Option<PinnedHostSlice<u8>>, pool: Arc<std::sync::Mutex<Vec<PinnedHostSlice<u8>>>> }
+impl Drop for Lent {
+    fn drop(&mut self) { self.pool.lock().unwrap_or_else(|e| e.into_inner()).extend(self.buf.take()); }
+}
+
 /// Graphs kept by `Gpu::graph`, unless `graph_room` asked for more.
 const GRAPHS_MAX: usize = 32;
 
@@ -1713,19 +1720,17 @@ impl Backend for Gpu {
         let pool = Arc::clone(&self.late);
         let spare = { let mut p = pool.lock().unwrap(); p.iter().position(|b| b.len() >= n).map(|i| p.swap_remove(i)) };
         // Pinned: from pageable memory the driver copies at a fraction of the speed, and the caller waits.
-        let mut buf = match spare { Some(b) => b, None => unsafe { self.ctx.alloc_pinned::<u8>(n.next_multiple_of(1 << 20))? } };
-        let host = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr()?, n) };
+        let buf = match spare { Some(b) => b, None => unsafe { self.ctx.alloc_pinned::<u8>(n.next_multiple_of(1 << 20))? } };
+        let mut buf = Lent { buf: Some(buf), pool };
+        let host = unsafe { std::slice::from_raw_parts_mut(buf.buf.as_mut().unwrap().as_mut_ptr()?, n) };
         unsafe { result::memcpy_dtoh_async(host, src.addr(), self.stream.cu_stream()) }?;
         let done = self.stream.record_event(None)?;
         Ok(Some(Box::new(move |off, dst: &mut [u8]| {
-            let ok = done.synchronize().is_ok() && buf.as_ptr().is_ok_and(|p| {
+            done.synchronize().is_ok() && buf.buf.as_ref().unwrap().as_ptr().is_ok_and(|p| {
                 assert!(off + dst.len() <= n);
                 unsafe { std::ptr::copy_nonoverlapping(p.add(off), dst.as_mut_ptr(), dst.len()) };
                 true
-            });
-            let mut p = pool.lock().unwrap();
-            if p.len() < 32 { p.push(buf); }
-            ok
+            })
         })))
     }
 
@@ -2689,6 +2694,7 @@ mod qsa_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).
@@ -2711,6 +2717,43 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), data, "the file itself is untouched");
         drop(map);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A layer queued ahead waits on the GPU for the CPU's experts, and the CPU may wait for bytes that `read_later`
+    /// brings back: what that does on its thread must not wait for the GPU.
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn cuda_reads_arrive_while_the_gpu_waits_for_the_cpu() {
+        use crate::cpu_worker::DONE;
+        let g = Gpu::new(0).unwrap();
+        let g: &dyn Backend = &g;
+        let slot = g.alloc(1 << 16).unwrap();
+        g.put(&vec![7u8; 1 << 16], &slot, 0).unwrap();
+        // Two rounds: buffers that were made, and ones that are used again. Every fourth is not wanted after all.
+        for _ in 0..2 {
+            let reads: Vec<_> = (0..80).map(|_| g.read_later(&slot).unwrap().unwrap()).collect();
+            let (mail, host) = g.host_mailbox(64).unwrap();
+            let [sum, y, w, step, slots] = [0; 5].map(|_| g.alloc(64).unwrap());
+            for b in [&sum, &y, &w] { g.memset(b).unwrap(); }
+            g.put(&[0i32, 1], &step, 0).unwrap();
+            g.put(&[-1i32], &slots, 0).unwrap();
+            g.moe_combine(sum.addr(), y.addr(), w.addr(), 1, 0, 0, mail.addr(), 32, step.addr(), slots.addr(), 1, 1).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || {
+                for (i, r) in reads.into_iter().enumerate() {
+                    if i % 4 == 3 { continue; }
+                    let mut to = vec![0; 1 << 16];
+                    assert!(r(0, &mut to) && to.iter().all(|&b| b == 7));
+                }
+                let _ = tx.send(());
+            });
+            let came = rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+            // SAFETY: word 16 of the live mailbox, which the kernel polls.
+            unsafe { AtomicU32::from_ptr(host.add(DONE)) }.store(1, std::sync::atomic::Ordering::Release);
+            t.join().unwrap();
+            g.sync().unwrap();
+            assert!(came, "the reads waited for the GPU");
+        }
     }
 
     /// The gather gate names exactly the kernel's query groups at head_dim 256; anything else keeps the tile sweep.

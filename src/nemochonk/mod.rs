@@ -119,8 +119,7 @@ pub struct Model<'a> {
     mtp: Option<mtp::Drafter<'a>>,
     /// Drafts from the text itself, for a lone sequence without the MTP head.
     /// What drafts with `mtp`, or without a model.
-    pub(super) heads: Option<crate::engine::draft::Heads>,
-    pub(super) ngrams: Option<crate::engine::draft::Ngrams>,
+    pub(super) drafter: crate::engine::draft::Drafter,
     pub cfg: Config,
     pub kv: Kv,
     emb: Mat<'a>,
@@ -480,8 +479,7 @@ impl<'a> Model<'a> {
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             .or(crate::settings::get().cpu_frac);
         Ok(Self {
-            heads: mtp.as_ref().map(|d: &mtp::Drafter| crate::engine::draft::Heads::new(d.depth)),
-            ngrams: None,
+            drafter: mtp.as_ref().map(|d: &mtp::Drafter| crate::engine::draft::Drafter::head(d.depth)).unwrap_or_default(),
             mtp,
             pool,
             pipe,
@@ -1042,8 +1040,7 @@ impl<'a> Model<'a> {
             gpu_guard: std::sync::Arc::clone(&self.gpu_guard),
             expert_out: Vec::new(),
             mtp: None,
-            heads: None,
-            ngrams: None,
+            drafter: Default::default(),
             tuner: self.tuner.clone(),
         };
         s.clear();
@@ -1074,7 +1071,7 @@ impl<'a> Model<'a> {
 
     /// VRAM for the states that wrong drafts go back to.
     fn step_bytes(&self) -> usize {
-        let Some(h) = self.heads.as_ref().filter(|_| self.pipe.is_some()) else { return 0 };
+        let Some(h) = self.drafter.heads.as_ref().filter(|_| self.pipe.is_some()) else { return 0 };
         self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Delta(_))).count() * h.most() * device::STEP_BYTES
     }
 
@@ -1811,8 +1808,7 @@ mod tests {
             gpu_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
             expert_out: vec![5.; 16],
             mtp: None,
-            heads: None,
-            ngrams: None,
+            drafter: Default::default(),
             tuner: tune::Tuner::new(0.62, Some(0.6)),
         };
 

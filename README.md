@@ -129,7 +129,8 @@ know. The ones that matter most:
 | `--cpu-frac F` | Fix the CPU's share of the experts missing from VRAM, from `0` (all on the GPU) to `1`. Without it, the share is timed during warm-up and now and then while running, and the fastest one is kept. A changed share changes rounding, so fix it for repeatable replies. |
 | `--gpu-picks off` | NemoChonk on CUDA: let the CPU pick each token's experts. By default the GPU does, so whole layers are queued ahead of the CPU. |
 | `--dense-quant q4_k` | Convert the 8-bit dense weights to `q6_k`, `q5_k` or `q4_k` while loading: faster replies and more VRAM for experts, for a little quality. |
-| `--mtp N`, `--mtp-model FILE`, `--draft-model FILE`, `--spec-type` | Speculative decoding. |
+| `--mtp N`, `--mtp-model FILE`, `--draft-model FILE` | Speculative decoding. |
+| `--spec-type` | Drafts copied from earlier text, for replies that repeat it (editing code). NemoChonk uses them by itself while they are faster (`auto`; `bench` does not); `none` turns them off. |
 | `--vram-margin MB`, `--expert-mb MB`, `--cache-ram MB` | VRAM left free; most VRAM for experts (all that is free by default; the Qwen family needs a fixed `--chunk` with it); RAM for parked conversations. |
 | `--mmproj FILE` | Image input. An `mmproj*.gguf` next to the model is found by itself. |
 | `--lora FILE:SCALE` | LoRA adapter, Qwen family only. |

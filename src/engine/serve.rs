@@ -3,7 +3,7 @@ use super::{Arch, Calls, Model, Opts, Part, Turn, prompt::Images, sched::{Event,
 use crate::{chat::Hold, gguf::Gguf, ops::Sampler, serve::{ChatRequest, Done, Stats}, tokenizer::Tokenizer};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{io::Write, net::TcpStream, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::RecvTimeoutError}, time::{Duration, Instant}};
+use std::{io::Write, net::TcpStream, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{RecvTimeoutError, TryRecvError}}, time::{Duration, Instant}};
 
 /// What `POST /slots/{id}` does with a sequence's state.
 pub enum SlotOp { Save(PathBuf), Restore(PathBuf), Erase }
@@ -275,7 +275,14 @@ impl<A: Arch> Served<'_, A> {
             None
         };
         let end = 'reply: loop {
-            while let Ok(ev) = rx.try_recv() { if let Some(end) = hear(ev, out) { break 'reply end; } }
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => if let Some(end) = hear(ev, out) { break 'reply end; },
+                    Err(TryRecvError::Empty) => break,
+                    // Cancelled before it had a sequence.
+                    Err(TryRecvError::Disconnected) => break 'reply Ok(Ended::default()),
+                }
+            }
             // Every request looks after its own client, also the one that runs the ticks.
             if !cancel.load(Relaxed) && (crate::serve::gone(out.c) || !out.there()) { cancel.store(true, Relaxed); }
             // A tick can hold a whole prompt chunk, which takes long on a slow CPU.
@@ -283,7 +290,6 @@ impl<A: Arch> Served<'_, A> {
             match rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(ev) => if let Some(end) = hear(ev, out) { break end; },
                 Err(RecvTimeoutError::Timeout) => {}
-                // Cancelled before it had a sequence.
                 Err(RecvTimeoutError::Disconnected) => break Ok(Ended::default()),
             }
         };

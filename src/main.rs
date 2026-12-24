@@ -1173,6 +1173,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
             engine.apply_args()?;
+            // The benchmark's text repeats itself: copies would measure that.
+            if engine.spec_type == "auto" { engine.spec_type = "none".into(); }
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());

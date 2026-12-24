@@ -40,7 +40,7 @@ impl SpecType {
         let mut out = Vec::new();
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let ty = match part {
-                "none" => return Ok(vec![]),
+                "none" | "auto" => return Ok(vec![]),
                 "suffix" => SpecType::Suffix,
                 "ngram-simple" => SpecType::NgramSimple,
                 "ngram-map-k" => SpecType::NgramMapK,
@@ -48,7 +48,7 @@ impl SpecType {
                 "ngram-mod" => SpecType::NgramMod,
                 "ngram-cache" => SpecType::NgramCache,
                 other => anyhow::bail!(
-                    "unknown --spec-type {other:?} (expected: none, suffix, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache)"
+                    "unknown --spec-type {other:?} (expected: auto, none, suffix, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache)"
                 ),
             };
             if !out.contains(&ty) {
@@ -74,6 +74,8 @@ impl SpecType {
 #[derive(Debug, Clone)]
 pub struct NgramConfig {
     pub types: Vec<SpecType>,
+    /// The option was left at `auto`: `types` is empty, and `engine::draft` copies while that is faster.
+    pub auto: bool,
     pub draft_max: usize,
     pub size_n: usize,
     pub size_m: usize,
@@ -90,6 +92,7 @@ impl Default for NgramConfig {
     fn default() -> Self {
         Self {
             types: Vec::new(),
+            auto: false,
             draft_max: 16,
             size_n: 12,
             size_m: 48,
@@ -1039,13 +1042,15 @@ impl NgramDrafter {
     }
 
     /// The sequence holds `toks` now: what it held before and what it read since, or another text.
-    pub fn follow(&mut self, toks: &[u32]) {
+    /// True when they are another text.
+    pub fn follow(&mut self, toks: &[u32]) -> bool {
         match toks.strip_prefix(&self.history[..]) {
-            Some([]) if !toks.is_empty() => {}
+            Some([]) if !toks.is_empty() => return false,
             // A step or a checked draft; more than that is a prompt.
-            Some(new) if !self.history.is_empty() && new.len() <= 64 => self.accept(new),
+            Some(new) if !self.history.is_empty() && new.len() <= 64 => { self.accept(new); return false; }
             _ => self.begin(toks),
         }
+        true
     }
 
     /// Like `draft`, also returning the matched prefix order (`0` for non-suffix drafters).

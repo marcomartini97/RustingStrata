@@ -124,25 +124,114 @@ impl Pace {
     }
 }
 
-/// Drafts from what followed the same tokens earlier in the text (`--spec-type`).
-pub struct Ngrams { from: NgramDrafter, pub drafts: (usize, usize) }
+/// Drafts from what followed the same tokens earlier in the text (`--spec-type`), as long as they pay off.
+struct Copies {
+    from: NgramDrafter,
+    drafts: (usize, usize),
+    len: Gate,
+    pays: Worth,
+    /// The options ask for them. Without, a run that drafted nothing does not mention them.
+    asked: bool,
+}
 
-impl Ngrams {
-    /// None when the options do not ask for them.
-    pub fn new(cfg: &NgramConfig, n_vocab: usize, tok: &Tokenizer) -> Result<Option<Self>> {
-        if !cfg.is_enabled() { return Ok(None); }
-        Ok(Some(Ngrams { from: NgramDrafter::new(NgramConfig { n_vocab, ..cfg.clone() }, Some(tok))?, drafts: (0, 0) }))
+/// Whether steps with a draft take less time for a token than the others.
+#[derive(Default)]
+struct Worth {
+    /// Seconds and tokens of steps with a draft and of the others, older ones weighing less.
+    with: (f32, f32),
+    without: (f32, f32),
+    /// The first step with a draft also pays for what it sets up.
+    warm: bool,
+    /// Drafts left out after one that lost, and how many are still to be.
+    pause: usize,
+    left: usize,
+    steps: usize,
+}
+
+impl Worth {
+    const KEEP: f32 = 0.9;
+    const PAUSE: usize = 64;
+
+    /// Asked for each draft there is.
+    fn take(&mut self) -> bool {
+        if self.left > 0 { self.left -= 1; return false; }
+        true
+    }
+    /// Whether the time of a step without a draft is wanted.
+    fn wants_plain(&mut self) -> bool {
+        self.steps += 1;
+        self.without.1 < 4. || self.steps.is_multiple_of(8)
+    }
+    fn took(&mut self, draft: bool, secs: f32, tokens: usize) {
+        if draft && !std::mem::replace(&mut self.warm, true) { return; }
+        let c = if draft { &mut self.with } else { &mut self.without };
+        *c = (c.0 * Self::KEEP + secs, c.1 * Self::KEEP + tokens as f32);
+        if !draft || self.without.1 == 0. { return; }
+        if self.with.0 * self.without.1 <= self.without.0 * self.with.1 { self.pause = 0; return; }
+        self.pause = (2 * self.pause).clamp(4, Self::PAUSE);
+        self.left = self.pause;
+        // The next try counts more than the ones that lost.
+        self.with = (self.with.0 * 0.25, self.with.1 * 0.25);
+    }
+    /// Another text: what was drafted before says little about it.
+    fn restart(&mut self) { (self.pause, self.left, self.with) = (0, 0, (0., 0.)); }
+}
+
+/// All a model drafts with: its own head and copies of earlier text. Where both could, a copy goes first while copies are
+/// the faster ones.
+#[derive(Default)]
+pub struct Drafter { pub heads: Option<Heads>, copies: Option<Copies> }
+
+impl Drafter {
+    pub fn head(most: usize) -> Self { Drafter { heads: Some(Heads::new(most)), copies: None } }
+
+    /// Adds copies of earlier text, unless the options turn them off.
+    pub fn copy(&mut self, cfg: &NgramConfig, n_vocab: usize, tok: Option<&Tokenizer>) -> Result<()> {
+        let mut cfg = NgramConfig { n_vocab, ..cfg.clone() };
+        // They come and go with the time they take: not for replies that have to repeat exactly.
+        if cfg.auto && !crate::settings::get().fixed_experts { cfg.types = vec![crate::ngram::SpecType::NgramSimple]; }
+        self.copies = if !cfg.is_enabled() { None } else {
+            Some(Copies { asked: !cfg.auto, from: NgramDrafter::new(cfg, tok)?, drafts: (0, 0), len: Gate::default(), pays: Worth::default() })
+        };
+        Ok(())
     }
 
-    pub fn draft(&mut self, m: &mut impl Verify, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
-        self.from.follow(m.toks());
-        let mut draft = self.from.draft(id, room.min(m.most()).saturating_sub(1));
+    /// Reads `id`, with drafts when they pay off. `None`: nothing was read.
+    pub fn draft(&mut self, m: &mut impl Head, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
+        let Some(c) = &mut self.copies else {
+            return self.heads.as_mut().map_or(Ok(None), |h| h.draft(m, id, room, eos, smp));
+        };
+        let fixed = crate::settings::get().fixed_experts;
+        if c.from.follow(m.toks()) { c.pays.restart(); c.len = Gate::default(); }
+        let most = room.min(m.most()).saturating_sub(1);
+        let mut draft = c.from.draft(id, most);
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) { draft.truncate(p + 1); }
-        if draft.is_empty() { return Ok(None); }
-        let (n, x) = run(m, id, &draft, eos, smp)?;
-        self.drafts.0 += draft.len();
-        self.drafts.1 += n;
-        Ok(Some(x))
+        if !draft.is_empty() && (fixed || c.pays.take()) { draft.truncate(if fixed { most } else { c.len.take(most) }); } else { draft.clear(); }
+        let t = std::time::Instant::now();
+        if !draft.is_empty() {
+            let (n, x) = run(m, id, &draft, eos, smp)?;
+            c.drafts = (c.drafts.0 + draft.len(), c.drafts.1 + n);
+            c.len.feedback(draft.len(), n, most);
+            c.pays.took(true, t.elapsed().as_secs_f32(), n + 1);
+            return Ok(Some(x));
+        }
+        let x = match &mut self.heads {
+            Some(h) => h.draft(m, id, room, eos, smp)?,
+            None if !fixed && c.pays.wants_plain() => Some(run(m, id, &[], eos, smp)?.1),
+            None => None,
+        };
+        if let Some(x) = &x { c.pays.took(false, t.elapsed().as_secs_f32(), x.toks.len() + x.logits.is_some() as usize); }
+        Ok(x)
+    }
+
+    /// What was drafted so far: by what, how many tokens, and how many of them were right.
+    pub fn drafts(&self) -> super::Drafts {
+        let copies = self.copies.as_ref().filter(|c| c.asked || c.drafts.0 > 0).map(|c| c.drafts);
+        match (self.heads.as_ref().map(|h| h.drafts), copies) {
+            (Some(h), Some(c)) => Some(("MTP and n-gram", h.0 + c.0, h.1 + c.1)),
+            (Some(h), None) => Some(("MTP", h.0, h.1)),
+            (None, c) => c.map(|c| ("n-gram", c.0, c.1)),
+        }
     }
 }
 
@@ -213,13 +302,57 @@ mod tests {
     fn ngrams_draft_what_followed_before() {
         let mut m = Counter { toks: (0..30).map(|i| i % 10).collect(), reads: 0 };
         let cfg = NgramConfig { types: vec![crate::ngram::SpecType::NgramSimple], size_n: 3, draft_max: 5, n_vocab: 10, ..Default::default() };
-        let mut ng = Ngrams { from: NgramDrafter::new(cfg, None).unwrap(), drafts: (0, 0) };
+        let mut ng = Drafter::default();
+        ng.copy(&cfg, 10, None).unwrap();
         let x = ng.draft(&mut m, 0, 100, &[], &mut Sampler::greedy()).unwrap().expect("a repeated text gives drafts");
         assert!(!x.toks.is_empty() && x.toks.iter().enumerate().all(|(i, &t)| t == (i as u32 + 1) % 10));
-        assert_eq!((m.reads, ng.drafts.0, ng.drafts.1), (1, x.toks.len(), x.toks.len()));
+        assert_eq!((m.reads, ng.drafts()), (1, Some(("n-gram", x.toks.len(), x.toks.len()))));
         // Another text in the same sequence.
         m.toks = vec![5, 1, 7];
-        assert!(ng.draft(&mut m, 2, 100, &[], &mut Sampler::greedy()).unwrap().is_none());
+        assert!(ng.draft(&mut m, 2, 100, &[], &mut Sampler::greedy()).unwrap().is_none_or(|x| x.toks.is_empty()));
+    }
+
+    #[test]
+    fn copies_and_a_head_give_the_text_of_plain_steps() {
+        for auto in [false, true] {
+            let mut m = Counter::default();
+            let mut d = Drafter::head(3);
+            let types = if auto { vec![] } else { vec![crate::ngram::SpecType::NgramSimple] };
+            d.copy(&NgramConfig { types, auto, size_n: 3, ..Default::default() }, 10, None).unwrap();
+            let mut text = vec![1u32];
+            while text.len() < 400 {
+                let x = d.draft(&mut m, *text.last().unwrap(), 100, &[], &mut Sampler::greedy()).unwrap().unwrap();
+                text.extend(&x.toks);
+                text.push(crate::ops::argmax(&x.logits.unwrap()) as u32);
+            }
+            assert!(text.iter().enumerate().all(|(i, &t)| t == (i as u32 + 1) % 10));
+            assert_eq!(m.toks, text[..text.len() - 1]);
+            assert!(d.copies.as_ref().unwrap().drafts.1 > 0 && d.heads.as_ref().unwrap().drafts.0 > 0);
+        }
+        // Turned off, and on by itself.
+        let mut d = Drafter::default();
+        d.copy(&NgramConfig::default(), 10, None).unwrap();
+        assert!(d.copies.is_none());
+        d.copy(&NgramConfig { auto: true, ..Default::default() }, 10, None).unwrap();
+        assert!(d.copies.is_some() && d.drafts().is_none());
+    }
+
+    #[test]
+    fn copies_stop_where_they_lose_and_come_back() {
+        let steps = |w: &mut Worth, secs: f32, tokens: usize, n: usize| (0..n).filter(|_| {
+            let d = w.take();
+            if d { w.took(true, secs, tokens) } else { w.took(false, 1., 1) }
+            d
+        }).count();
+        let mut w = Worth::default();
+        for _ in 0..8 { if w.wants_plain() { w.took(false, 1., 1); } }
+        let used = steps(&mut w, 2., 1, 1000);
+        assert!(used < 40, "{used} losing drafts");
+        let used = steps(&mut w, 2., 7, 1000);
+        assert!(used > 900, "{used} winning drafts");
+        steps(&mut w, 2., 1, 1000);
+        w.restart();
+        assert!(w.take());
     }
 
     impl Head for Counter {

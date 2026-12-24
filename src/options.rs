@@ -67,9 +67,10 @@ pub struct Engine {
     /// External speculative draft model GGUF socket (e.g. future DFlash/EAGLE draft).
     #[arg(long)]
     pub draft_model: Option<PathBuf>,
-    /// Speculative context-lookup drafter type(s), comma-separated: none, suffix, ngram-simple, ngram-map-k,
-    /// ngram-map-k4v, ngram-mod, ngram-cache (combines with --mtp/--mtp-model/--draft-model in hybrid cascade).
-    #[arg(long, default_value = "none")]
+    /// Drafts copied from earlier text, comma-separated: none, suffix, ngram-simple, ngram-map-k, ngram-map-k4v,
+    /// ngram-mod, ngram-cache (combines with --mtp/--mtp-model/--draft-model). `auto`: NemoChonk copies while that is
+    /// faster, other models do not.
+    #[arg(long, default_value = "auto")]
     pub spec_type: String,
     /// Maximum number of speculative draft tokens verified per step (1..=16).
     #[arg(long, default_value_t = 16)]
@@ -663,6 +664,7 @@ impl Engine {
             "--spec-draft-n-max {}: must be between 1 and {}", self.spec_draft_n_max, crate::cpu_worker::TMAX - 1);
         Ok(crate::ngram::NgramConfig {
             types,
+            auto: self.spec_type == "auto",
             draft_max: self.spec_draft_n_max,
             size_n: self.spec_ngram_size_n.max(1),
             size_m: self.spec_ngram_size_m.max(1),
@@ -720,6 +722,9 @@ impl Engine {
     }
 
 
+    /// `--spec-type` names a drafter.
+    fn copies(&self) -> bool { !matches!(self.spec_type.as_str(), "none" | "auto") }
+
     /// Says which draft options do nothing for a model outside the main engine (`engine::runs`).
     pub fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
@@ -730,16 +735,14 @@ impl Engine {
             if self.parallel > 1 || self.mtp.is_some_and(|n| n > 3) {
                 say!("NemoChonk: using {} drafts (up to 3, single slot only)", g.moe.nemo_drafts);
             }
-            if self.draft_model.is_some() || self.spec_type != "none" {
-                say!("NemoChonk drafts only with its MTP head, ignoring --draft-model and --spec-type");
-            }
+            if self.draft_model.is_some() { say!("NemoChonk takes no --draft-model: ignored"); }
             if self.mtp_model.is_some() && g.has_nemo_mtp() {
                 say!("NemoChonk: this file has its own MTP head, ignoring --mtp-model");
             }
             return;
         }
-        // NemoChonk drafts with its MTP head or else with n-grams (`--spec-type`).
-        if arch == crate::nemochonk::ARCH && self.spec_type != "none" && !mtp {
+        // NemoChonk drafts with its MTP head and with n-grams (`--spec-type`).
+        if arch == crate::nemochonk::ARCH && !mtp {
             if self.draft_model.is_some() { say!("warning: '{arch}' models take no --draft-model: ignored"); }
             return;
         }
@@ -754,7 +757,7 @@ impl Engine {
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == crate::gigachat4::ARCH {
             if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
-            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.copies() {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
             }
             return;
@@ -762,13 +765,13 @@ impl Engine {
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
         if arch == crate::muse_glimmer::ARCH {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
-            if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
+            if self.copies() { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
             return;
         }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if crate::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
-        } else if mtp || self.draft_model.is_some() || self.spec_type != "none" {
+        } else if mtp || self.draft_model.is_some() || self.copies() {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
         }
     }

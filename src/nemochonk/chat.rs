@@ -19,23 +19,13 @@ impl engine::Model for NemoModel<'_> {
     fn step(&mut self, id: u32) -> Result<Vec<f32>> { self.try_step(id) }
     const BANS: bool = true;
     fn draft(&mut self, id: u32, room: usize, eos: &[u32], smp: &mut Sampler) -> Result<Option<Drafted>> {
-        let r = if let Some(mut h) = self.heads.take() {
-            let r = h.draft(self, id, room, eos, smp);
-            self.heads = Some(h);
-            r
-        } else {
-            let Some(mut n) = self.ngrams.take() else { return Ok(None) };
-            let r = n.draft(self, id, room, eos, smp);
-            self.ngrams = Some(n);
-            r
-        };
+        let mut d = std::mem::take(&mut self.drafter);
+        let r = d.draft(self, id, room, eos, smp);
+        self.drafter = d;
         if r.is_err() { self.reset(); }
         r
     }
-    fn drafts(&self) -> Drafts {
-        let mtp = self.heads.as_ref().map(|h| ("MTP", h.drafts.0, h.drafts.1));
-        mtp.or_else(|| self.ngrams.as_ref().map(|n| ("n-gram", n.drafts.0, n.drafts.1)))
-    }
+    fn drafts(&self) -> Drafts { self.drafter.drafts() }
     fn chunk(&self) -> usize { self.chunk_size() }
     fn step_batch(slots: &mut [&mut Self], asks: &[engine::Ask]) -> Result<Vec<engine::Next>> {
         let ids: Vec<u32> = asks.iter().map(|a| a.id).collect();
@@ -53,7 +43,7 @@ impl Arch for NemoChonk {
     fn load<'a>(g: &'a Gguf, tok: &'a Tokenizer, o: &Opts) -> Result<NemoModel<'a>> {
         engine::use_gpu();
         let mut m = NemoModel::for_inference(g)?;
-        if g.moe.nemo_drafts == 0 { m.ngrams = engine::draft::Ngrams::new(&o.ngram, m.cfg.n_vocab, tok)?; }
+        m.drafter.copy(&o.ngram, m.cfg.n_vocab, Some(tok))?;
         Ok(m)
     }
     fn render(&self, t: &Turn) -> Result<String> { render(t.msgs, t.tools, effort(Some(t.think), t.effort)) }
