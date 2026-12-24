@@ -1,10 +1,10 @@
 #!/bin/sh
-# Compile every Vulkan kernel (src/vulkan/shaders/*.comp) to SPIR-V. Usage: tools/gen_spirv.sh [absolute out dir]
-# (default src/vulkan/spv, which is committed; tests/backend.rs checks that it is up to date).
+# Compile every Vulkan kernel (src/backend/vulkan/shaders/*.comp) to SPIR-V. Usage: tools/gen_spirv.sh [absolute out dir]
+# (default src/backend/vulkan/spv, which is committed; tests/backend.rs checks that it is up to date).
 # Set GLSLC to override the compiler binary (verified with Vulkan SDK 1.4.370.0 / Shaderc v2026.5-rc1, SPIRV-Tools v2026.5).
 set -e
 glslc=${GLSLC:-glslc}
-cd "$(dirname "$0")/../src/vulkan/shaders"
+cd "$(dirname "$0")/../src/backend/vulkan/shaders"
 out=${1:-../spv}
 mkdir -p "$out"
 for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done

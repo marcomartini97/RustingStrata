@@ -6,7 +6,7 @@
 //! 3. Optional real-model test gated by `STRATA_RAON_MODEL`.
 mod common;
 use rusting_strata::engine::kv::Sequence as _;
-use rusting_strata::{gguf::Gguf, raon::forward::RaonModel, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, models::raon::forward::RaonModel, text::tokenizer::Tokenizer};
 use std::io::Write;
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {

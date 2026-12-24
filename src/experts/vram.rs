@@ -5,7 +5,7 @@
 //! An expert that stays is in VRAM only: its RAM is freed after a reply once it has kept its slot for a while, and it is
 //! copied back before it leaves the slot. One that leaves sooner costs no copy. `Stack::in_ram` reads it from the file again for a CPU path that needs it meanwhile.
 use super::{Id, Ids, Stack, host::HostCache, usage::{Usage, beats}};
-use crate::{deepseek::mat::dev::{self, SlotMat, SlotShape}, quant::GgmlType};
+use crate::{tensor::mat::dev::{self, SlotMat, SlotShape}, quant::GgmlType};
 use anyhow::Result;
 
 /// Slots allocated and freed together: how many at most, and about how many bytes.
@@ -117,7 +117,7 @@ impl Vram {
             let mut shapes: Vec<(SlotShape, Vec<u32>)> = Vec::new();
             if s.mats[0].ty == GgmlType::EXL3 {
                 let mats = |e: usize| [0, 1].map(|k| s.mats[k].expert_host(e, n_expert).data);
-                let all: Option<Vec<_>> = (0..n_expert).map(|e| { let [u, d] = mats(e); crate::cuda::exl3::experts::layout(u, d) }).collect();
+                let all: Option<Vec<_>> = (0..n_expert).map(|e| { let [u, d] = mats(e); crate::backend::cuda::exl3::experts::layout(u, d) }).collect();
                 for (e, x) in all?.into_iter().enumerate() {
                     let x = shape(e, x.map(Some));
                     match shapes.iter_mut().find(|y| y.0 == x) {
@@ -188,7 +188,7 @@ impl Vram {
             if let Some((p, n)) = *freed {
                 // SAFETY: a matrix of the model this cache belongs to, which stays mapped while it is served.
                 let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n) };
-                crate::weights::put_back_from(bytes, || dev.read_slot(slot).ok());
+                crate::files::weights::put_back_from(bytes, || dev.read_slot(slot).ok());
             }
             *freed = None;
         }
@@ -223,7 +223,7 @@ impl Vram {
             for (k, d) in data.iter().enumerate() {
                 dev.write_slot(slot.ids[k], d, from(k))?;
                 // The page cache of a model larger than RAM.
-                crate::weights::cold(d);
+                crate::files::weights::cold(d);
             }
         }
         for (m, id) in mats.iter().zip(slot.ids) { dev.own(m.data, id, m.scale); }
@@ -252,7 +252,7 @@ impl Vram {
                 let age = round - slot.since;
                 if left == 0 || !(age >= KEPT || (start || age >= PROVEN) && lut.score(il, e) >= middle) { continue; }
                 for (f, b) in slot.freed.iter_mut().zip(stacks[il].as_ref().unwrap().held(e, n)) {
-                    *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+                    *f = crate::files::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
                 }
                 // Nothing to free: do not ask again soon.
                 if slot.freed[0].is_none() { slot.since = round; }
@@ -383,10 +383,10 @@ impl Vram {
         for s in self.cards.iter_mut().flat_map(|c| &mut c.classes).flat_map(|c| c.blocks.iter_mut().flatten()) {
             let Some((il, e)) = s.owner else { continue };
             for (f, b) in s.freed.iter_mut().zip(stacks[il].as_ref().unwrap().held(e, n)) {
-                *f = crate::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
+                *f = crate::files::weights::give_back(b).then_some((b.as_ptr() as usize, b.len()));
             }
         }
-        crate::weights::moved();
+        crate::files::weights::moved();
     }
 
     /// Free every slot and stay without.

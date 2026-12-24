@@ -4,12 +4,13 @@
 //! order. `preprocess`/`count_tokens` are shared: smart resize preserves the aspect ratio, aligns to the
 //! projector's merge factor and normalizes with the mmproj's mean/std.
 
-use crate::ops;
-use crate::vision::image::{PreprocessedImage, Rgb, muse_glimmer_target_size, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32, resize_lanczos, smart_resize};
+use crate::cpu::ops;
+use crate::vision::image::{PreprocessedImage, Rgb, muse_glimmer_target_size, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32,
+    resize_lanczos, smart_resize};
 use crate::vision::mmproj::{ClipConfig, ClipModel, FfnKind, ProjectorKind};
 use crate::backend::{Backend, GpuTensor};
 use crate::quant::GgmlType;
-use crate::weights::Tensor;
+use crate::files::weights::Tensor;
 use anyhow::{Context, bail};
 use rayon::prelude::*;
 use std::path::Path;
@@ -231,7 +232,7 @@ pub fn qwen3vl_patch_embed(p: &VisionProjector, f0: &PreprocessedImage, f1: Opti
         gather(f0, &mut patch0);
         gather(f1, &mut patch1);
         for (o, (r0, r1)) in w0.chunks_exact(patch_area).zip(w1.chunks_exact(patch_area)).enumerate() {
-            let v = crate::weights::dot(r0, &patch0) + crate::weights::dot(r1, &patch1);
+            let v = crate::files::weights::dot(r0, &patch0) + crate::files::weights::dot(r1, &patch1);
             xs[o] = v + patch_bias[o];
         }
     });
@@ -411,7 +412,7 @@ fn encode_lfm3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result
     const ROWS: usize = 32;
     let mut x = vec![0f32; n * e];
     x.par_chunks_mut(ROWS * e).zip(patches.par_chunks(ROWS * area)).for_each(|(o, pt)| {
-        crate::weights::sgemm_nt(pt, &w, o, pt.len() / area, e, area, e, 1.0);
+        crate::files::weights::sgemm_nt(pt, &w, o, pt.len() / area, e, area, e, 1.0);
     });
     drop(patches);
     let mut x = rms_norm_all(&x, e, &p.model.to_f32("v.embedding_norm.weight")?, c.eps);
@@ -526,7 +527,7 @@ mod q8 {
         #[cfg(target_feature = "avx2")]
         if !gpu_enabled() && let Some(m) = packed(p, name, w)
         {
-            let xq: Vec<_> = x.par_chunks(w.cols).map(crate::cpu_moe::quantize_q8k).collect();
+            let xq: Vec<_> = x.par_chunks(w.cols).map(crate::cpu::moe::quantize_q8k).collect();
             let ys = m.mm(&xq, 1.0);
             let mut out = vec![0f32; n * w.rows];
             out.par_chunks_mut(w.rows).zip(ys.par_iter()).for_each(|(d, s)| d.copy_from_slice(s));
@@ -538,14 +539,14 @@ mod q8 {
     }
 
     #[cfg(target_feature = "avx2")]
-    type Cache = Option<(String, std::collections::HashMap<String, std::sync::Arc<crate::cpu_moe::packed::Matrix>>)>;
+    type Cache = Option<(String, std::collections::HashMap<String, std::sync::Arc<crate::cpu::moe::packed::Matrix>>)>;
     #[cfg(target_feature = "avx2")]
     static CACHE: Mutex<Cache> = Mutex::new(None);
 
     /// `w` as packed Q8_0, built at its first use; only the last projector file's matrices are kept.
     #[cfg(target_feature = "avx2")]
-    fn packed(p: &VisionProjector, name: &str, w: &Tensor) -> Option<std::sync::Arc<crate::cpu_moe::packed::Matrix>> {
-        if w.rows % 8 != 0 || w.cols % 256 != 0 || crate::cpu_moe::prefer_shared_int() { return None; }
+    fn packed(p: &VisionProjector, name: &str, w: &Tensor) -> Option<std::sync::Arc<crate::cpu::moe::packed::Matrix>> {
+        if w.rows % 8 != 0 || w.cols % 256 != 0 || crate::cpu::moe::prefer_shared_int() { return None; }
         let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_none_or(|(k, _)| *k != p.key) { *g = Some((p.key.clone(), Default::default())); }
         let map = &mut g.as_mut()?.1;
@@ -557,7 +558,7 @@ mod q8 {
             quantize_q8_0(row, dst);
         });
         let t = Tensor { ty: GgmlType::Q8_0, cols: w.cols, rows: w.rows, data: &bytes, scale: 1.0 };
-        let m = std::sync::Arc::new(crate::cpu_moe::packed::Matrix::pack(t, usize::MAX)?);
+        let m = std::sync::Arc::new(crate::cpu::moe::packed::Matrix::pack(t, usize::MAX)?);
         map.insert(name.to_string(), m.clone());
         Some(m)
     }
@@ -601,31 +602,14 @@ fn encode_gemma4v(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % nx;
         let py = q / nx;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = 2.0 * img.rgb[idx] - 1.0;
-                }
-            }
-        }
+        let patch = patch_at(c.patch_size, img, px, py, |v| 2.0 * v - 1.0);
         for (o, r) in w.chunks_exact(patch_area).enumerate() {
             xs[o] = r.iter().zip(&patch).map(|(a, b)| a * b).sum();
         }
     });
 
     if dbg() { eprintln!("g4 inp sum = {} row0 = {:?}", x.iter().sum::<f32>(), &x[..3]); }
-    let pos = p.model.to_f32("v.position_embd.weight")?;
-    anyhow::ensure!(pos.len() % (2 * n_embd) == 0, "position_embd size {} is not 2*n_embd*n_pos", pos.len());
-    let pos_size = pos.len() / (2 * n_embd);
-    x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
-        let px = q % nx;
-        let py = q / nx;
-        for (o, v) in xs.iter_mut().enumerate() {
-            *v += pos[o + n_embd * px] + pos[o + n_embd * (pos_size + py)];
-        }
-    });
+    add_xy_positions(p, &mut x, n_embd, nx)?;
     if dbg() { eprintln!("g4 pos sum = {} row0 = {:?}", x.iter().sum::<f32>(), &x[..3]); }
 
     let half = c.d_head / 2;
@@ -755,15 +739,7 @@ fn encode_gemma4uv(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resu
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % nx;
         let py = q / nx;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
-                }
-            }
-        }
+        let patch = patch_at(c.patch_size, img, px, py, |v| v);
         let mut normed = vec![0f32; patch_area];
         ops::layer_norm(&patch, &n1w, &n1b, eps, &mut normed);
         let mut emb = vec![0f32; n_embd];
@@ -773,22 +749,38 @@ fn encode_gemma4uv(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resu
         ops::layer_norm(&emb, &n2w, &n2b, eps, xs);
     });
 
-    let pos = p.model.to_f32("v.position_embd.weight")?;
-    anyhow::ensure!(pos.len() % (2 * n_embd) == 0, "position_embd size {} is not 2*n_embd*n_pos", pos.len());
-    let pos_size = pos.len() / (2 * n_embd);
-    x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
-        let px = q % nx;
-        let py = q / nx;
-        for (o, v) in xs.iter_mut().enumerate() {
-            *v += pos[o + n_embd * px] + pos[o + n_embd * (pos_size + py)];
-        }
-    });
+    add_xy_positions(p, &mut x, n_embd, nx)?;
     let x = layer_norm_all(&x, n_embd, &n3w, &n3b, eps);
     let x = rms_norm_nw_all(&x, n_embd, c.eps);
     let proj = p.model.tensor("mm.input_projection.weight")?;
     let mut out = vec![0f32; n_patches * c.projection_dim];
     matmul(&proj, &x, n_patches, &mut out);
     rows(out, n_patches, c.projection_dim)
+}
+
+/// Patch (`px`, `py`) of an image, one colour plane after another, each value through `f`.
+fn patch_at(size: usize, img: &PreprocessedImage, px: usize, py: usize, f: impl Fn(f32) -> f32) -> Vec<f32> {
+    let mut patch = vec![0f32; size * size * 3];
+    for ky in 0..size {
+        for kx in 0..size {
+            for ch in 0..3 {
+                patch[kx + size * ky + size * size * ch] = f(img.rgb[((py * size + ky) * img.width + px * size + kx) * 3 + ch]);
+            }
+        }
+    }
+    patch
+}
+
+/// Adds the learned column and row embeddings (`v.position_embd.weight`: all columns, then all rows) to `nx` patches a row.
+fn add_xy_positions(p: &VisionProjector, x: &mut [f32], n_embd: usize, nx: usize) -> anyhow::Result<()> {
+    let pos = p.model.to_f32("v.position_embd.weight")?;
+    anyhow::ensure!(pos.len() % (2 * n_embd) == 0, "position_embd size {} is not 2*n_embd*n_pos", pos.len());
+    let pos_size = pos.len() / (2 * n_embd);
+    x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
+        let (px, py) = (q % nx, q / nx);
+        for (o, v) in xs.iter_mut().enumerate() { *v += pos[o + n_embd * px] + pos[o + n_embd * (pos_size + py)]; }
+    });
+    Ok(())
 }
 
 /// Inkling 2 vision tower (`inkling2v`): patch conv + bilinear-resized learned position embeddings,
@@ -817,15 +809,7 @@ fn encode_inkling2v(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Res
     patches.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % nx;
         let py = q / nx;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
-                }
-            }
-        }
+        let patch = patch_at(c.patch_size, img, px, py, |v| v);
         for (o, r) in w0.chunks_exact(patch_area).enumerate() {
             xs[o] = r.iter().zip(&patch).map(|(a, b)| a * b).sum::<f32>() + patch_bias[o];
         }
@@ -1018,19 +1002,11 @@ fn encode_muse_glimmer(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::
     let mut x = vec![0f32; n_tok * n_embd];
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let (px, py) = (q % grid_w, q / grid_w);
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
-                }
-            }
-        }
+        let patch = patch_at(c.patch_size, img, px, py, |v| v);
         for o in 0..n_embd {
             let r0 = &w0[o * patch_area..(o + 1) * patch_area];
             let r1 = &w1[o * patch_area..(o + 1) * patch_area];
-            xs[o] = crate::weights::dot(r0, &patch) + crate::weights::dot(r1, &patch);
+            xs[o] = crate::files::weights::dot(r0, &patch) + crate::files::weights::dot(r1, &patch);
         }
     });
 
@@ -1545,9 +1521,9 @@ fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_hea
             let bq = o_blk.len() / d_head;
             let q_blk = &q_h[q0 * d_head..(q0 + bq) * d_head];
             let s_blk = &mut scores[..bq * n];
-            crate::weights::sgemm_nt(q_blk, k_h, s_blk, bq, n, d_head, n, scale);
+            crate::files::weights::sgemm_nt(q_blk, k_h, s_blk, bq, n, d_head, n, scale);
             for qi in 0..bq { softmax(&mut s_blk[qi * n..(qi + 1) * n]); }
-            crate::weights::sgemm_nt(s_blk, v_h, o_blk, bq, d_head, n, d_head, 1.0);
+            crate::files::weights::sgemm_nt(s_blk, v_h, o_blk, bq, d_head, n, d_head, 1.0);
         });
     });
     out.par_chunks_mut(n_embd).enumerate().for_each(|(t, dst)| {
@@ -1646,7 +1622,7 @@ mod tests {
                 let qh = &q[t * n_head * d_head + h * d_head..][..d_head];
                 for s in 0..n {
                     let kh = &k[s * n_head * d_head + h * d_head..][..d_head];
-                    scores[s] = crate::weights::dot(qh, kh) * scale;
+                    scores[s] = crate::files::weights::dot(qh, kh) * scale;
                 }
                 ops::softmax(&mut scores);
                 let oh = &mut expected[t * n_head * d_head + h * d_head..][..d_head];

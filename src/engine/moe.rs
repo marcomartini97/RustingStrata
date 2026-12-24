@@ -1,9 +1,9 @@
 //! The feed-forward layers the architectures share: a gated FFN and a mixture of such experts, with the split of the
 //! routed experts between VRAM and the CPU. A model says how it routes, which activation it uses and what its shared
 //! expert is; the rest (cache lookups, staging, the CPU/GPU balance, summing) is here.
-use crate::deepseek::mat::{self, Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many};
-use crate::deepseek::ops::swiglu_clamp;
-use crate::{experts::{tune::{Cost, Share}, Cache, Fetched, Plan, Stack, Table}, gguf::Gguf, ops::{sigmoid, silu, situ_glu}};
+use crate::tensor::mat::{self, Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many};
+use crate::tensor::ops::swiglu_clamp;
+use crate::{experts::{tune::{Cost, Share}, Cache, Fetched, Plan, Stack, Table}, files::gguf::Gguf, cpu::ops::{sigmoid, silu, situ_glu}};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::{cell::Cell, collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}, time::Instant};
@@ -224,7 +224,7 @@ impl<'a> Experts<'a> {
             let t = Instant::now();
             (if nt == 1 { weighted_sum(&weighted(&cpu, &uses, 0), xs[0], act, nl) } else { sum_host(&cpu, &uses, xs, act, nl) }, t.elapsed().as_secs_f32())
         };
-        let ((mut mix, tg), (b, tc)) = crate::overlap::join(on_gpu, on_cpu);
+        let ((mut mix, tg), (b, tc)) = crate::engine::overlap::join(on_gpu, on_cpu);
         for (a, b) in mix.iter_mut().zip(&b) { *a += b; }
         if !fixed && n_miss > 0 { bal.took(nt, missing, tg, tc); }
         (mix, ride.is_some())

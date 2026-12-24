@@ -5,7 +5,7 @@
 //! `v.patch_embd.weight.1`. Each pair is one image token group after a `<%.1f seconds>` stamp, the midpoint of
 //! the pair's source-frame times.
 
-use crate::tokenizer::Tokenizer;
+use crate::text::tokenizer::Tokenizer;
 use crate::vision::image::PreprocessedImage;
 use crate::vision::mmproj::ProjectorKind;
 use crate::vision::projector::VisionProjector;

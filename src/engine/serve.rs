@@ -1,6 +1,6 @@
 //! The chat endpoints: every request waits on its own thread for the one [`Sched`] of the model.
 use super::{Arch, Calls, Model, Opts, Part, Turn, prompt::Images, sched::{Event, Request, Sched}, steer::{Decoder, Steer}};
-use crate::{chat::Hold, gguf::Gguf, ops::Sampler, serve::{ChatRequest, Done, Stats}, tokenizer::Tokenizer};
+use crate::{text::{chat::Hold, tokenizer::Tokenizer}, files::gguf::Gguf, cpu::ops::Sampler, server::http::{ChatRequest, Done, Stats}};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{io::Write, net::TcpStream, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{RecvTimeoutError, TryRecvError}}, time::{Duration, Instant}};
@@ -45,9 +45,9 @@ pub(super) fn request_sampler(smp: &Sampler, q: &ChatRequest, tok: &Tokenizer, n
     set(&mut smp.dry_mult, q.dry_multiplier);
     set(&mut smp.dry_base, q.dry_base);
     set(&mut smp.dry_allowed, q.dry_allowed_length);
-    if smp.dry_mult > 0.0 { smp.dry_breakers = crate::ops::dry_breakers(tok, name); }
-    smp.rng = crate::ops::seed(q.seed.or(seed));
-    smp.limit = crate::grammar::Constraint::new(q, tok)?;
+    if smp.dry_mult > 0.0 { smp.dry_breakers = crate::cpu::ops::dry_breakers(tok, name); }
+    smp.rng = crate::cpu::ops::seed(q.seed.or(seed));
+    smp.limit = crate::text::grammar::Constraint::new(q, tok)?;
     smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
     Ok(smp)
 }
@@ -128,7 +128,7 @@ impl Out<'_> {
     }
     fn send(&mut self, v: Value) -> bool { self.alive = Instant::now(); write!(self.c, "data: {v}\n\n").is_ok() }
     /// The client is still there (a quiet stream gets its keepalive).
-    fn there(&mut self) -> bool { if self.stream { crate::serve::held(self.c, &mut self.alive) } else { !crate::serve::gone(self.c) } }
+    fn there(&mut self) -> bool { if self.stream { crate::server::http::held(self.c, &mut self.alive) } else { !crate::server::http::gone(self.c) } }
 
     fn say(&mut self, thinking: bool, s: &str) -> bool {
         self.alive = Instant::now();
@@ -214,7 +214,7 @@ impl<A: Arch> Served<'_, A> {
         let (system, history) = a.stable(&turn)?;
         // Each of these takes about 30 ms at 64K tokens.
         let ids = |s: &str| -> Result<Vec<u32>> {
-            let n = s.matches(crate::chat::IMAGE_MARK).count();
+            let n = s.matches(crate::text::chat::IMAGE_MARK).count();
             if s.is_empty() || n > sources.len() { return Ok(vec![]); }
             images.ids(a, tok, s, &sources[..n], ctx).or(Ok(vec![]))
         };
@@ -233,7 +233,7 @@ impl<A: Arch> Served<'_, A> {
             out.id, smp.temp, smp.top_k, smp.top_p, smp.min_p, smp.repeat, smp.last_n, smp.presence, smp.frequency, smp.dry_mult);
         let decoder = Decoder::new(a, tok, smp, steer, eos);
 
-        if q.stream && !q.head_sent.swap(true, Relaxed) { let _ = write!(out.c, "{}", crate::serve::sse_head(out.c)); }
+        if q.stream && !q.head_sent.swap(true, Relaxed) { let _ = write!(out.c, "{}", crate::server::http::sse_head(out.c)); }
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         let effort = (turn.effort.map(str::to_string), turn.think);
@@ -284,9 +284,9 @@ impl<A: Arch> Served<'_, A> {
                 }
             }
             // Every request looks after its own client, also the one that runs the ticks.
-            if !cancel.load(Relaxed) && (crate::serve::gone(out.c) || !out.there()) { cancel.store(true, Relaxed); }
+            if !cancel.load(Relaxed) && (crate::server::http::gone(out.c) || !out.there()) { cancel.store(true, Relaxed); }
             // A tick can hold a whole prompt chunk, which takes long on a slow CPU.
-            if sched.lead(tok, |tick| crate::serve::alive(out.c, q.stream, tick)) { continue; }
+            if sched.lead(tok, |tick| crate::server::http::alive(out.c, q.stream, tick)) { continue; }
             match rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(ev) => if let Some(end) = hear(ev, out) { break end; },
                 Err(RecvTimeoutError::Timeout) => {}
@@ -296,7 +296,7 @@ impl<A: Arch> Served<'_, A> {
         let end = end?;
         let decode_s = read.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let mut d = Done { prompt: total, system: sys, cached, completion: end.completion, prefill_s, decode_s, finish: "cut", drafts: end.drafts, experts: end.experts };
-        if !out.hold.stopped && crate::serve::gone(out.c) { return Ok(d); }
+        if !out.hold.stopped && crate::server::http::gone(out.c) { return Ok(d); }
         self.finish(out, q, &mut d, end.by_model);
         Ok(d)
     }
@@ -318,7 +318,7 @@ impl<A: Arch> Served<'_, A> {
         let timings = d.timings();
         let (total, cached, completion, id) = (d.prompt, d.cached, d.completion, out.id);
         let whole = |calls: &Option<Calls>| match &text { Some(t) => t.clone(), None if calls.is_some() => out.hold.text.trim_end().into(), None => out.hold.text.clone() };
-        let json_reply = |c: &mut TcpStream, v: Value| crate::serve::send(c, "200 OK", "application/json", &v.to_string());
+        let json_reply = |c: &mut TcpStream, v: Value| crate::server::http::send(c, "200 OK", "application/json", &v.to_string());
 
         if q.messages_api {
             let sequence = if called { None } else { out.hold.stop_sequence().map(String::from) };
@@ -431,7 +431,7 @@ fn warm_up<M: Model>(tok: &Tokenizer, m: &mut M) -> Result<()> {
             n += long;
             for _ in 0..32 {
                 let Ok(l) = &next else { break };
-                next = m.step(crate::ops::argmax(l) as u32);
+                next = m.step(crate::cpu::ops::argmax(l) as u32);
             }
             m.reset();
             if next.is_err() || crate::experts::tune::tried() == before || t.elapsed() > LIMIT { break; }

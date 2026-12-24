@@ -1,7 +1,7 @@
 //! Continuous batching: requests wait in a queue, take an idle sequence, read their prompts a chunk at a time in turn and
 //! decode together. There is no thread of its own: one of the waiting requests runs the next tick.
 use super::{Ask, Mark, Model, Next, Part, Want, run::read_part, prompt::Prompt, steer::{Decoder, Took}};
-use crate::{serve::{SlotSnapshot, Stats, StepFailed}, tokenizer::Tokenizer};
+use crate::{server::http::{SlotSnapshot, Stats, StepFailed}, text::tokenizer::Tokenizer};
 use anyhow::Result;
 use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc::Sender}, time::{Duration, Instant}};
 
@@ -127,7 +127,7 @@ impl<M: Model> Sched<M> {
 
     fn done(&self, st: &mut State<M>, d: Decoding, by_model: bool) {
         let m = &st.slots[d.slot].model;
-        let drafts = m.drafts().and_then(|(kind, p, a)| crate::serve::draft_delta(kind, d.base.drafts, (p, a)));
+        let drafts = m.drafts().and_then(|(kind, p, a)| crate::server::http::draft_delta(kind, d.base.drafts, (p, a)));
         let experts = d.base.experts.zip(Base::of(m).experts).map(|(a, b)| (b.0 - a.0, b.1 - a.1)).filter(|e| e.0 + e.1 > 0);
         let _ = d.r.tx.send(Event::Done { completion: d.r.decoder.n, by_model, drafts, experts });
         self.release(st, d.slot, false, (d.r.decoder.n, by_model));
@@ -167,8 +167,8 @@ impl<M: Model> Sched<M> {
             s.images = r.prompt.images.clone();
             let base = Base::of(&s.model);
             let fresh = r.prompt.ids.len() - keep;
-            crate::term::add_prefill_total(fresh);
-            crate::term::add_prefill_cached(keep);
+            crate::app::term::add_prefill_total(fresh);
+            crate::app::term::add_prefill_cached(keep);
             self.on_slot(id, |x, id| {
                 if x.busy == 0 { x.live_tokens = 0; }
                 x.busy += 1;
@@ -313,7 +313,7 @@ impl<M: Model> Sched<M> {
             Err(e) => {
                 crate::say!("a decode step of {} requests failed: {e:#}", active.len());
                 for d in active {
-                    let _ = d.r.tx.send(Event::Failed(crate::serve::copy_err(&e).context(StepFailed)));
+                    let _ = d.r.tx.send(Event::Failed(crate::server::http::copy_err(&e).context(StepFailed)));
                     self.release(st, d.slot, true, (0, false));
                 }
             }

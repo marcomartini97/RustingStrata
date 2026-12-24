@@ -78,7 +78,7 @@ pub(crate) trait Hybrid: Model + Sequence {
                 self.host_rows(&emb, n, all)
             };
             self.place_experts(n)?;
-            if progress { crate::term::prefilled(n); }
+            if progress { crate::app::term::prefilled(n); }
             if all {
                 self.history(&emb, &hidden);
                 Ok(hidden[hidden.len()-width..].to_vec())

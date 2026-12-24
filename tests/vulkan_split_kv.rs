@@ -4,8 +4,8 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
-use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
-use rusting_strata::vulkan::Vk;
+use rusting_strata::backend::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
+use rusting_strata::backend::vulkan::Vk;
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -195,8 +195,8 @@ fn vulkan_turbo4_matches_cpu_and_f16() {
     let (kv, _vv, _, _, _) = workload(shape);
     let mut k0: [f32; 128] = kv[0..128].try_into().unwrap();
     let l2k = k0.iter().map(|x| x * x).sum::<f32>().sqrt();
-    rusting_strata::kv_turbo::rotate_forward(&mut k0);
-    let (codes_k, norm_k) = rusting_strata::kv_turbo::quantize4(&k0, l2k);
+    rusting_strata::quant::kv_turbo::rotate_forward(&mut k0);
+    let (codes_k, norm_k) = rusting_strata::quant::kv_turbo::quantize4(&k0, l2k);
     let mut want_kc = [0u16; 36];
     for i in 0..32 { want_kc[i] = u16::from_le_bytes([codes_k[2 * i], codes_k[2 * i + 1]]); }
     want_kc[32] = half::f16::from_f32(norm_k).to_bits();

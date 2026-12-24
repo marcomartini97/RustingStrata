@@ -1,7 +1,7 @@
 //! Exercise the process-wide expert scratch on one backend per process.
 //! Run with STRATA_TEST_GPU=cuda or vulkan.
 mod common;
-use rusting_strata::{deepseek::mat::{self, Mat}, quant::GgmlType};
+use rusting_strata::{tensor::mat::{self, Mat}, quant::GgmlType};
 
 #[test]
 fn nemo_staged_experts_overwrite_reused_scratch() {

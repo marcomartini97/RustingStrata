@@ -1,6 +1,7 @@
 //! Steering, grammars and request sampling, with NemoChonk's control tokens.
 use super::{Arch, Steer, serve::request_sampler, steer::{Decoder, Took}};
-use crate::{gguf::Gguf, nemochonk::{NemoChonk, chat::{ARGS, CALLS, THINK, THINK_END}}, ops::Sampler, serve::ChatRequest, tokenizer::Tokenizer};
+use crate::{files::gguf::Gguf, models::nemochonk::{NemoChonk, chat::{ARGS, CALLS, THINK, THINK_END}}, cpu::ops::Sampler, server::http::ChatRequest,
+    text::tokenizer::Tokenizer};
 
 fn tekken() -> Tokenizer {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf");
@@ -35,7 +36,7 @@ fn budget_and_tool_choice() {
     let out = steered(&tok, &mut Steer::new(NemoChonk.marks(&tok), tok.eos_ids(), 3), &mut Sampler::greedy(), &script);
     assert_eq!(out[..5], [think, words[0], words[1], words[2], end]);
     assert_eq!(out[5..], script[5..]);
-    let req = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}}}}},{{"type":"function","function":{{"name":"ping","parameters":{{}}}}}}]{extra}}}"#).as_bytes()).unwrap();
+    let req = |extra: &str| crate::server::http::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}}}}},{{"type":"function","function":{{"name":"ping","parameters":{{}}}}}}]{extra}}}"#).as_bytes()).unwrap();
     // a named function: after the think block its call starts, EOS held off before
     let q = req(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
     let mut smp = Sampler::greedy();
@@ -101,7 +102,7 @@ fn grammar_follows_the_sampled_first_token() {
     let tok = tekken();
     let think = tok.token_id(THINK).unwrap();
     let word = tok.encode(" a b c d e f").unwrap()[0];
-    let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}"#).unwrap();
+    let q = crate::server::http::chat_request(br#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}"#).unwrap();
     let mut logits = vec![0f32; tok.vocab_size()];
     // argmax [THINK], penalised: the sampler takes another token, and the grammar holds for it and from then on
     (logits[think as usize], logits[word as usize]) = (10.0, 5.0);
@@ -128,7 +129,7 @@ fn grammar_follows_the_sampled_first_token() {
 #[test]
 fn request_sampler_as_the_main_engine() {
     let tok = tekken();
-    let req = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+    let req = |extra: &str| crate::server::http::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
     let smp = request_sampler(&Sampler::greedy(), &req(r#","dry_multiplier":0.8"#), &tok, "nemochonk-test", None).unwrap();
     let nl = tok.encode("\n").unwrap();
     assert_eq!(smp.dry_breakers.len(), tok.vocab_size());
@@ -137,5 +138,5 @@ fn request_sampler_as_the_main_engine() {
     let rng = |extra: &str, seed: Option<u64>| request_sampler(&Sampler::greedy(), &req(extra), &tok, "nemochonk-test", seed).unwrap().rng;
     assert_ne!(rng("", None), rng("", None), "two requests without a seed draw the same");
     assert_eq!(rng("", Some(5)), rng("", Some(5)));
-    assert_eq!(rng(r#","seed":7"#, Some(5)), crate::ops::seed(Some(7)));
+    assert_eq!(rng(r#","seed":7"#, Some(5)), crate::cpu::ops::seed(Some(7)));
 }

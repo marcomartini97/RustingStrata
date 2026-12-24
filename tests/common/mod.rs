@@ -82,7 +82,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     let wanted = |name: &str| sel.as_ref().is_none_or(|s| s.iter().any(|n| n == name));
     let mut v: Vec<(&'static str, Box<dyn Backend>)> = vec![];
     if wanted("cuda") {
-        match rusting_strata::cuda::Gpu::new(0) {
+        match rusting_strata::backend::cuda::Gpu::new(0) {
             Ok(g) => v.push(("cuda", Box::new(g))),
             Err(e) if format!("{e}") == "CUDA init" => eprintln!("SKIP: cuda: {e:#}"),
             Err(e) => panic!("{e:#}"),
@@ -100,7 +100,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: vulkan (filtered)");
     }
     if wanted("hip") {
-        match rusting_strata::hip::Gpu::new(0) {
+        match rusting_strata::backend::hip::Gpu::new(0) {
             Ok(g) => v.push(("hip", Box::new(g))),
             // A missing runtime and a missing hiprtc both carry "HIP init" in the chain, the second under more context.
             Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => eprintln!("SKIP: hip: {e:#}"),
@@ -119,10 +119,10 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
 
 /// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
 /// of them with "Initialization of an object has failed".
-pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+pub fn vk_new() -> anyhow::Result<rusting_strata::backend::vulkan::Vk> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    rusting_strata::vulkan::Vk::new(0)
+    rusting_strata::backend::vulkan::Vk::new(0)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.
@@ -141,8 +141,8 @@ pub fn up<T: Plain>(g: &dyn Backend, v: &[T]) -> Buf {
 pub fn down<T: Plain>(g: &dyn Backend, b: &Buf) -> Vec<T> { g.get(b, 0, b.len() / size_of::<T>()).unwrap() }
 
 /// Writes a GGUF: the keys, then f32 tensors of repeatable values, around 1 for the names with `norm`.
-pub fn write_gguf(path: &std::path::Path, kvs: &[(String, rusting_strata::gguf::Value)], tensors: &[(String, Vec<u64>)]) {
-    use rusting_strata::gguf::Value;
+pub fn write_gguf(path: &std::path::Path, kvs: &[(String, rusting_strata::files::gguf::Value)], tensors: &[(String, Vec<u64>)]) {
+    use rusting_strata::files::gguf::Value;
     fn text(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
     fn kind(v: &Value) -> u32 { match v { Value::U32(_) => 4, Value::F32(_) => 6, Value::Bool(_) => 7, Value::Str(_) => 8, Value::Arr(_) => 9, _ => panic!("not written here: {v:?}") } }
     fn value(b: &mut Vec<u8>, v: &Value) {
@@ -227,7 +227,7 @@ pub fn forks_are_apart<M: rusting_strata::engine::slots::Forks>(m: &M, vocab: u3
 /// of each other, and the model must compute what it does on one. `load` runs once for each. Skipped unless
 /// `STRATA_TEST_BACKENDS` or `STRATA_TEST_GPU` names a backend.
 pub fn split_is_like_one<M: rusting_strata::engine::slots::Forks>(gpu: &std::sync::MutexGuard<'static, ()>, vocab: u32, tol: f32, load: impl Fn() -> M, read: impl Fn(&mut M, &[u32]) -> Vec<f32>) {
-    use rusting_strata::deepseek::mat::{dev_bytes, dev_free};
+    use rusting_strata::tensor::mat::{dev_bytes, dev_free};
     let Some(kind) = std::env::var("STRATA_TEST_GPU").ok().or_else(|| selected_backends()?.into_iter().next()) else { return eprintln!("SKIP: no GPU backend named") };
     struct Free;
     impl Drop for Free { fn drop(&mut self) { dev_free() } }

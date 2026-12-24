@@ -90,7 +90,7 @@ fn iq4_nl_block() {
 }
 #[test] fn iq2_xs() { check("IQ2_XS", GgmlType::IQ2XS) }
 #[test] fn tq_int_dot_matches_dequant() {
-    use rusting_strata::cpu_moe::{int_dot, quantize_q8k};
+    use rusting_strata::cpu::moe::{int_dot, quantize_q8k};
     let mut s = 0x9E37_79B9u32;
     let mut rnd = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
     // The Q8_K activations the integer dot sees, dequantized back to f32 (256 values a block; max / -127 a block).
@@ -124,11 +124,11 @@ fn iq4_nl_block() {
 #[test]
 fn matvec_matches_rowwise_dequant() {
     let Some(p) = common::model_path() else { return };
-    let g = rusting_strata::gguf::Gguf::open(&p).unwrap();
-    let w = rusting_strata::weights::Weights::new(&g).unwrap();
+    let g = rusting_strata::files::gguf::Gguf::open(&p).unwrap();
+    let w = rusting_strata::files::weights::Weights::new(&g).unwrap();
     assert!(w.validate(usize::MAX).unwrap());
     let Ok(full) = w.layer(0, "ffn_down_exps.weight") else { return eprintln!("SKIP: dense model") };
-    let n_expert = rusting_strata::config::ModelConfig::from_gguf(&g).unwrap().n_expert;
+    let n_expert = rusting_strata::files::config::ModelConfig::from_gguf(&g).unwrap().n_expert;
     let t = full.expert(7, n_expert); // IQ3_XXS, 2048 rows x 512 on the default model
     if common::is_default_model(&p) { assert_eq!((t.rows, t.cols), (2048, 512)); }
     let x: Vec<f32> = (0..t.cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
@@ -219,7 +219,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 
     // A matrix's scalar `.scale` multiplies every row, and an expert cut out of it keeps it.
     let raw_exps = [&blk[..], &blk[..]].concat();
-    let mat3d = rusting_strata::deepseek::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0, expert_stride: 0, nvfp4_scale_off: None };
+    let mat3d = rusting_strata::tensor::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0, expert_stride: 0, nvfp4_scale_off: None };
     let mut r1 = [0f32; 64];
     mat3d.expert_host(1, 2).row_into(0, &mut r1);
     assert_eq!(r1[0], -4.0);
@@ -229,7 +229,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 /// work chunk, so a chunk covers the end of one matrix and the start of the next.
 #[test]
 fn matvec_many_cpu_matches_matvec() {
-    use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared};
+    use rusting_strata::tensor::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared};
     let cols = 64;
     let mut seed = 7u32;
     let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as u8 };
@@ -259,8 +259,8 @@ fn ptq1_0_decodes_as_the_q2_0_file() {
     let dir = std::env::var("STRATA_BONSAI_DIR").unwrap_or_else(|_| "/mnt/ollama/models/bonsai".into());
     let (a, b) = (format!("{dir}/Ternary-Bonsai-2-2B-PTQ1_0.gguf"), format!("{dir}/Ternary-Bonsai-2-2B-Q2_0.gguf"));
     if !std::path::Path::new(&a).exists() || !std::path::Path::new(&b).exists() { return eprintln!("SKIP: no Bonsai 2B files in {dir}") }
-    let (ga, gb) = (rusting_strata::gguf::Gguf::open(a.as_ref()).unwrap(), rusting_strata::gguf::Gguf::open(b.as_ref()).unwrap());
-    let (wa, wb) = (rusting_strata::weights::Weights::new(&ga).unwrap(), rusting_strata::weights::Weights::new(&gb).unwrap());
+    let (ga, gb) = (rusting_strata::files::gguf::Gguf::open(a.as_ref()).unwrap(), rusting_strata::files::gguf::Gguf::open(b.as_ref()).unwrap());
+    let (wa, wb) = (rusting_strata::files::weights::Weights::new(&ga).unwrap(), rusting_strata::files::weights::Weights::new(&gb).unwrap());
     for name in ["blk.0.attn_qkv.weight", "blk.3.attn_q.weight", "blk.5.ffn_down.weight", "token_embd.weight"] {
         let (ta, tb) = (wa.get(name).unwrap(), wb.get(name).unwrap());
         assert_eq!((ta.ty, tb.ty, ta.rows, ta.cols), (GgmlType::PTQ1_0, GgmlType::Q2_0, tb.rows, tb.cols), "{name}");

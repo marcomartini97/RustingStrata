@@ -136,7 +136,7 @@ pub(crate) fn tiled(count: usize, rows: usize, tile: usize, mut run: impl FnMut(
 }
 
 /// Each stream starts with the same token embedding. Keep a single allocation per token.
-pub(crate) fn embeddings(emb: &crate::deepseek::mat::Mat, ids: &[u32], streams: usize) -> Vec<Vec<f32>> {
+pub(crate) fn embeddings(emb: &crate::tensor::mat::Mat, ids: &[u32], streams: usize) -> Vec<Vec<f32>> {
     ids.iter().map(|&id| {
         let n = emb.cols;
         let mut row = vec![0.; streams * n];

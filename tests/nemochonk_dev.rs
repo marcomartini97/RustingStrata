@@ -197,7 +197,7 @@ fn check_gdp(g: &dyn Backend) {
 #[test]
 #[ignore = "run alone with STRATA_TEST_GPU=cuda"]
 fn cuda_sparse_attention_matches_host_across_tile_tail() {
-    use rusting_strata::deepseek::mat;
+    use rusting_strata::tensor::mat;
     common::test_gpu();
     assert_eq!(mat::dev_info().unwrap().0, "cuda");
     let mut seed = 59;

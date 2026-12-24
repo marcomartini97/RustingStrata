@@ -1,0 +1,1697 @@
+//! Named tensor views over the mmapped GGUF, page cache advice for them, and a reference parallel matvec.
+
+use crate::files::config::ModelConfig;
+use crate::files::gguf::Gguf;
+use crate::quant::{GgmlType, dequant_row};
+use anyhow::Context;
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub struct Tensor<'a> {
+    pub ty: GgmlType,
+    /// Elements per row (GGUF dims[0]).
+    pub cols: usize,
+    /// Product of the remaining dims; for 3-D expert tensors this is out_rows * n_expert.
+    pub rows: usize,
+    pub data: &'a [u8],
+    /// Optional per-tensor post-dequant multiplier (e.g. NVFP4 `<stem>.scale` F32 scalar, else `1.0`).
+    pub scale: f32,
+}
+
+impl<'a> Tensor<'a> {
+    pub fn row_bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) }
+
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        let rb = self.row_bytes();
+        self.row_of(&self.data[r * rb..(r + 1) * rb], out);
+    }
+
+    /// A row of this tensor from `bytes`, its bytes read elsewhere (`DirectRows`).
+    pub fn row_of(&self, bytes: &[u8], out: &mut [f32]) {
+        dequant_row(self.ty, bytes, out);
+        if self.scale != 1.0 {
+            for v in out.iter_mut() { *v *= self.scale; }
+        }
+    }
+
+    /// Borrow the native F32 values when the mapped tensor needs no conversion.
+    pub(crate) fn as_f32(&self) -> Option<&'a [f32]> {
+        if self.ty != GgmlType::F32 || self.scale != 1.0 || !cfg!(target_endian = "little") { return None; }
+        // Safety: every bit pattern is a valid f32 and align_to checks the alignment of the middle slice.
+        let (prefix, values, _) = unsafe { self.data.align_to::<f32>() };
+        if !prefix.is_empty() { return None; }
+        values.get(..self.rows.checked_mul(self.cols)?)
+    }
+
+    /// y[r] = row_r · x for all rows.
+    pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        if self.ty == GgmlType::EXL3 {
+            let spec = crate::files::gguf::exl3_slice(self.data).expect("EXL3 tensor missing slice descriptor");
+            crate::quant::exl3::matvec(spec, self.data, self.cols, self.rows, x, y, self.scale);
+            return;
+        }
+        self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
+    }
+
+    fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
+        assert_eq!((x.len(), y.len()), (self.cols, self.rows));
+        if let Some(w) = self.as_f32() {
+            return y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
+                for (k, yv) in ys.iter_mut().enumerate() {
+                    let r = ci * 16 + k;
+                    *yv = dot(&w[r * self.cols..(r + 1) * self.cols], x);
+                }
+            });
+        }
+        y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; self.cols], |buf, (ci, ys)| {
+            for (k, yv) in ys.iter_mut().enumerate() {
+                self.row(ci * 16 + k, buf);
+                *yv = dot(buf, x);
+            }
+        });
+    }
+
+    /// out[t][r] = row_r · x[t] for all rows and tokens. `x` is `n_tokens * cols`, `out` is `n_tokens * rows`.
+    pub fn matmul(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
+        assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if self.ty == GgmlType::EXL3 {
+            let spec = crate::files::gguf::exl3_slice(self.data).expect("EXL3 tensor missing slice descriptor");
+            crate::quant::exl3::matmul(spec, self.data, self.cols, self.rows, x, n_tokens, out, self.scale);
+            return;
+        }
+        if n_tokens <= 1 {
+            if n_tokens == 1 {
+                self.matvec_with(x, out, dot);
+            }
+            return;
+        }
+        // Row-outer: each weight row is decoded once, whatever n_tokens is. Blocks of rows that fit the L2 cache stay
+        // there while every token passes over them.
+        let block = (1 << 16) / self.cols.max(1) + 1;
+        let mut by_row = vec![0f32; out.len()];
+        by_row.par_chunks_mut(block * n_tokens).enumerate().for_each_init(|| vec![0f32; block * self.cols], |buf, (b, ys)| {
+            let nr = ys.len() / n_tokens;
+            for (r, w) in buf.chunks_exact_mut(self.cols).take(nr).enumerate() { self.row(b * block + r, w); }
+            for (t, xt) in x.chunks_exact(self.cols).enumerate() {
+                for (r, w) in buf.chunks_exact(self.cols).take(nr).enumerate() { ys[r * n_tokens + t] = dot(w, xt); }
+            }
+        });
+        out.par_chunks_mut(self.rows).enumerate().for_each(|(t, ys)| {
+            for (r, yv) in ys.iter_mut().enumerate() { *yv = by_row[r * n_tokens + t]; }
+        });
+    }
+
+    /// `matmul` through the register-blocked `sgemm_nt` for 8 or more tokens (vision encoder on the CPU). It sums in
+    /// another order than `dot`, so the text model keeps `matmul`.
+    pub fn matmul_tiled(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
+        assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if n_tokens < 8 { return self.matmul(x, n_tokens, out); }
+        let n_threads = rayon::current_num_threads().max(1);
+        // Strip-mine weight rows so the decoded f32 band fits comfortably in L3 (~8-16 MB).
+        let r_band = ((4 << 20) / self.cols.max(1)).clamp(64, 1024);
+        let t_blk = (n_tokens.div_ceil(n_threads * 4)).clamp(16, 64);
+        let mut wf = vec![0f32; r_band.min(self.rows) * self.cols];
+        for r0 in (0..self.rows).step_by(r_band) {
+            let nr = (self.rows - r0).min(r_band);
+            let w_slice = &mut wf[..nr * self.cols];
+            w_slice.par_chunks_mut(self.cols).enumerate().for_each(|(r, dst)| self.row(r0 + r, dst));
+            out.par_chunks_mut(t_blk * self.rows).enumerate().for_each(|(bi, out_blk)| {
+                let t0 = bi * t_blk;
+                let mt = out_blk.len() / self.rows;
+                let x_blk = &x[t0 * self.cols..(t0 + mt) * self.cols];
+                // Tile `w` rows in L2-resident chunks of 64.
+                for rb in (0..nr).step_by(64) {
+                    let nb = (nr - rb).min(64);
+                    sgemm_nt(
+                        x_blk,
+                        &w_slice[rb * self.cols..(rb + nb) * self.cols],
+                        &mut out_blk[r0 + rb..],
+                        mt,
+                        nb,
+                        self.cols,
+                        self.rows,
+                        1.0,
+                    );
+                }
+            });
+        }
+    }
+
+    /// Rows belonging to expert `e` of an [cols, out, n_expert] tensor.
+    pub fn expert(&self, e: usize, n_expert: usize) -> Tensor<'a> {
+        let rows = self.rows / n_expert;
+        if self.ty == GgmlType::EXL3 {
+            let slot = crate::files::gguf::exl3_expert_slot(self.data, e).expect("EXL3 expert slot out of range");
+            return Tensor { rows, data: &self.data[slot.slice_start..slot.slice_end], ..*self };
+        }
+        let rb = self.row_bytes();
+        let sz = rows * rb;
+        if self.data.len() == n_expert * sz {
+            return Tensor { rows, data: &self.data[e * sz..(e + 1) * sz], ..*self };
+        }
+        let (stride, scale_off) = crate::files::gguf::strided_layout(self.data, sz);
+        let off = e * stride;
+        let scale = match scale_off {
+            Some(so) => self.scale * f32::from_le_bytes(self.data[off + so..off + so + 4].try_into().unwrap()),
+            None => self.scale,
+        };
+        Tensor { rows, data: &self.data[off..off + sz], scale, ..*self }
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        let mut v = vec![0f32; self.rows * self.cols];
+        for (r, out) in v.chunks_exact_mut(self.cols).enumerate() { self.row(r, out); }
+        v
+    }
+}
+
+pub struct Weights<'a> {
+    pub g: &'a Gguf,
+    pub aux_g: Option<&'a Gguf>,
+    aliases: &'static [(&'static str, &'static str)],
+    phys_layer: Vec<usize>,
+    /// Loader-owned overrides: synthesized `ssm_beta`/`ssm_alpha` and LoRA-baked tensors.
+    pub built: HashMap<String, Tensor<'a>>,
+    /// Heap storage the baked tensors in `built` point into. Kept beside `built` so a reload frees it instead of
+    /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
+    baked: HashMap<String, Box<[u8]>>,
+    pub lora_baked: std::collections::HashSet<String>,
+    /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
+    /// after the tensors that point into it, and `clear_baked` does not touch it.
+    repacked: Vec<Box<[u8]>>,
+}
+
+impl<'a> Weights<'a> {
+    pub fn new(g: &'a Gguf) -> anyhow::Result<Weights<'a>> {
+        Self::new_with_aux(g, None)
+    }
+
+    pub fn new_with_aux(g: &'a Gguf, aux_g: Option<&'a Gguf>) -> anyhow::Result<Weights<'a>> {
+        let c = ModelConfig::from_gguf(g)?;
+        let mut w = Weights {
+            g,
+            aux_g,
+            aliases: c.aliases,
+            phys_layer: c.phys_layer.clone(),
+            built: HashMap::new(),
+            baked: HashMap::new(),
+            lora_baked: std::collections::HashSet::new(),
+            repacked: Vec::new(),
+        };
+        // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
+        for il in 0..c.n_layer {
+            let p = c.phys_layer.get(il).copied().unwrap_or(il);
+            if p != il { continue; }
+            let leak = |v: Vec<u8>| -> &'a [u8] { Box::leak(v.into_boxed_slice()) };
+            if let Ok(qkvg) = w.layer(il, "attn_qkv_gate.weight") {
+                let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+                let rb = qkvg.row_bytes();
+                anyhow::ensure!(qkvg.rows == channels + c.ssm_d_inner,
+                    "blk.{il}.attn_qkv_gate: {} rows, expected {}", qkvg.rows, channels + c.ssm_d_inner);
+                let split_at = channels * rb;
+                w.built.insert(format!("blk.{il}.attn_qkv.weight"), Tensor { rows: channels, data: &qkvg.data[..split_at], ..qkvg });
+                w.built.insert(format!("blk.{il}.attn_gate.weight"), Tensor { rows: c.ssm_d_inner, data: &qkvg.data[split_at..], ..qkvg });
+            }
+            if let Ok(ba) = w.layer(il, "ssm_beta_alpha.weight") {
+                let (nv, rb) = (c.ssm_dt_rank, ba.row_bytes());
+                anyhow::ensure!(nv > 0 && ba.rows == 2 * nv, "blk.{il}.ssm_beta_alpha: {} rows for {nv}", ba.rows);
+                let split_at = nv * rb;
+                let half = Tensor { rows: nv, ..ba };
+                w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: &ba.data[..split_at], ..half });
+                w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: &ba.data[split_at..], ..half });
+            }
+            let Ok(ba) = w.layer(il, "ssm_ba.weight") else { continue };
+            let (nk, nv, rb) = (c.ssm_n_group, c.ssm_dt_rank, ba.row_bytes());
+            anyhow::ensure!(nk > 0 && nv > 0 && nv % nk == 0 && ba.rows == 2 * nv && ba.data.len() == ba.rows * rb,
+                "blk.{il}.ssm_ba: {} rows, {} bytes for group_count {nk}, time_step_rank {nv}", ba.rows, ba.data.len());
+            let r = nv / nk;
+            let (mut b, mut a) = (Vec::with_capacity(ba.data.len() / 2), Vec::with_capacity(ba.data.len() / 2));
+            for grp in ba.data.chunks_exact(2 * r * rb) {
+                b.extend_from_slice(&grp[..r * rb]);
+                a.extend_from_slice(&grp[r * rb..]);
+            }
+            // ponytail: leaked, a few KB per layer per load; own the bytes in Weights if one process loads many models.
+            let half = Tensor { rows: ba.rows / 2, ..ba };
+            w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
+            w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
+        }
+        // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
+        // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
+        // A standalone MTP draft GGUF (`--mtp-model`) holds the block in the companion file: the target then has no
+        // `nextn_predict_layers`, n_nextn is 0, and blk.{n_layer} still needs the split.
+        for il in 0..c.n_layer + c.n_nextn.max(1) {
+            for m in ["attn", "ffn"] {
+                // Only an absent tensor is skipped (other architectures); a type or shape error stops the load.
+                let di = match w.layer(il, &format!("hc_{m}_down_inject.weight")) {
+                    Ok(t) => t,
+                    Err(e) if e.to_string().starts_with("missing tensor ") => continue,
+                    Err(e) => return Err(e),
+                };
+                anyhow::ensure!(c.hc_n > 0 && di.rows == c.hc_rank + c.hc_n,
+                    "blk.{il}.hc_{m}_down_inject: {} rows, expected {}", di.rows, c.hc_rank + c.hc_n);
+                let split_at = c.hc_rank * di.row_bytes();
+                w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
+                w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
+            }
+        }
+        // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
+        if let Some(ag) = aux_g.filter(|ag| {
+            !ag.tensors.contains_key("dflash.fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+        }) {
+            for (name, t) in &ag.tensors {
+                let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+                let dst = match name.as_str() {
+                    "fc.weight" => "dflash.fc.weight".to_string(),
+                    "enc.output_norm.weight" => "dflash.hidden_norm.weight".to_string(),
+                    "output_norm.weight" => "dflash.norm.weight".to_string(),
+                    "markov_w1.weight" => "dflash.markov_w1.weight".to_string(),
+                    "markov_w2.weight" => "dflash.markov_w2.weight".to_string(),
+                    "conf_proj.weight" => "dflash.conf_proj.weight".to_string(),
+                    "conf_proj.bias" => "dflash.conf_proj.bias".to_string(),
+                    "selector_hidden.weight" => "dflash.selector.hidden_proj.weight".to_string(),
+                    "selector_predecessor.weight" => "dflash.selector.pred_codebook.weight".to_string(),
+                    "selector_successor.weight" => "dflash.selector.succ_codebook.weight".to_string(),
+                    _ if name.starts_with("blk.") => {
+                        if let Some(s) = name.strip_suffix("_base") {
+                            format!("dflash.{}_base.weight", s.replace(".ffn_conv", ".mlp_conv"))
+                        } else if let Some(rest) = name.strip_prefix("blk.") {
+                            format!("dflash.blk.{}", rest.replace(".ffn_conv", ".mlp_conv"))
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                let Some(&cols) = t.dims.first() else { continue };
+                w.built.insert(dst, Tensor {
+                    ty,
+                    cols: cols as usize,
+                    rows: t.dims[1..].iter().product::<u64>() as usize,
+                    data: ag.bytes(t),
+                    scale: 1.0,
+                });
+            }
+        }
+        // Standalone EAGLE3 draft GGUF: remap layer-0 draft weights onto blk.{n_layer}.* so they never shadow layer 0.
+        if let Some(ag) = aux_g.filter(|ag| {
+            ag.tensors.contains_key("fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("dflash")
+        }) {
+            let nl = c.n_layer;
+            for (name, t) in &ag.tensors {
+                if matches!(name.as_str(), "d2t" | "t2d" | "token_embd.weight") { continue; }
+                let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+                let dst = match name.as_str() {
+                    "fc.weight" => format!("blk.{nl}.eagle3.fc.weight"),
+                    "output.weight" => format!("blk.{nl}.eagle3.output.weight"),
+                    "output_norm.weight" => format!("blk.{nl}.nextn.shared_head_norm.weight"),
+                    "blk.0.attn_norm.weight" => format!("blk.{nl}.nextn.enorm.weight"),
+                    "blk.0.attn_norm_2.weight" => format!("blk.{nl}.nextn.hnorm.weight"),
+                    "blk.0.ffn_norm.weight" => format!("blk.{nl}.post_attention_norm.weight"),
+                    _ if name.starts_with("blk.0.") => format!("blk.{nl}.{}", &name["blk.0.".len()..]),
+                    _ => continue,
+                };
+                w.built.insert(dst, Tensor {
+                    ty,
+                    cols: t.dims[0] as usize,
+                    rows: t.dims[1..].iter().product::<u64>() as usize,
+                    data: ag.bytes(t),
+                    scale: 1.0,
+                });
+            }
+        }
+        Ok(w)
+    }
+
+    /// `name` with the architecture's alias for a canonical suffix tried second.
+    pub fn get(&self, name: &str) -> anyhow::Result<Tensor<'a>> {
+        if let Some(t) = self.built.get(name) { return Ok(*t); }
+        let find_t = |g: &'a Gguf| -> Option<(&'a crate::files::gguf::TensorInfo, &'a Gguf)> {
+            if let Some(t) = g.tensors.get(name) {
+                return Some((t, g));
+            }
+            if let Some(t) = self.aliases.iter().find_map(|&(c, a)| g.tensors.get(&format!("{}{a}", name.strip_suffix(c)?))) {
+                return Some((t, g));
+            }
+            None
+        };
+        let (t, owner_g) = find_t(self.g)
+            .or_else(|| self.aux_g.and_then(find_t))
+            .with_context(|| format!("missing tensor {name}"))?;
+        let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
+        let scale = t.name.strip_suffix(".weight")
+            .and_then(|stem| owner_g.tensors.get(&format!("{stem}.scale")))
+            .and_then(|st| {
+                if st.ty == 0 && owner_g.bytes(st).len() == 4 {
+                    Some(f32::from_le_bytes(owner_g.bytes(st).try_into().unwrap()))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1.0);
+        Ok(Tensor {
+            ty,
+            cols: t.dims[0] as usize,
+            rows: t.dims[1..].iter().product::<u64>() as usize,
+            data: owner_g.bytes(t),
+            scale,
+        })
+    }
+
+    pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
+        let p = self.phys_layer.get(il).copied().unwrap_or(il);
+        if p != il
+            && let Ok(t) = self.get(&format!("blk.{il}.{suffix}"))
+        {
+            return Ok(t);
+        }
+        self.get(&format!("blk.{p}.{suffix}"))
+    }
+
+    /// Every PTQ1_0 tensor but the token embedding (a row lookup, never a matvec) as a PTQ1_0R heap copy for the CPU
+    /// integer kernels, which unpack its 2-bit codes with a shift and a mask instead of base-3 arithmetic. The copy is
+    /// 34/28 of the file's bytes, read in place of them; the file's pages stay in the page cache, where the kernel can
+    /// drop them. Returns the bytes copied.
+    pub fn repack_ptq1_0(&mut self) -> usize {
+        let mut names: Vec<String> = self.g.tensors.keys().chain(self.built.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        let mut total = 0;
+        for name in names {
+            if name == "token_embd.weight" || self.lora_baked.contains(&name) { continue; }
+            let Ok(t) = self.get(&name) else { continue };
+            if t.ty != GgmlType::PTQ1_0 || t.data.len() % 28 != 0 { continue; }
+            let mut bytes = vec![0u8; t.data.len() / 28 * 34].into_boxed_slice();
+            const CHUNK: usize = 28 * 512;
+            bytes.par_chunks_mut(CHUNK / 28 * 34).zip(t.data.par_chunks(CHUNK))
+                .for_each(|(d, s)| crate::quant::repack_ptq1_0(s, d));
+            // `bytes` stays in `self.repacked` until `self` drops, after `built`.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            total += bytes.len();
+            self.built.insert(name, Tensor { ty: GgmlType::PTQ1R, data, ..t });
+            self.repacked.push(bytes);
+        }
+        total
+    }
+
+    /// Refuse files containing quant types this engine does not implement, except in the MTP (nextn) layers, blocks
+    /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
+    /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
+    pub fn clear_baked(&mut self) {
+        for name in std::mem::take(&mut self.lora_baked) {
+            self.built.remove(&name);
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
+                && let Ok(orig) = self.get(&name)
+            {
+                self.split_qkv_gate(prefix, orig);
+            }
+        }
+        self.baked.clear();
+    }
+
+    /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
+    fn split_qkv_gate(&mut self, prefix: &str, qkvg: Tensor<'a>) {
+        let qkv_name = format!("{prefix}.attn_qkv.weight");
+        let gate_name = format!("{prefix}.attn_gate.weight");
+        let (Some(qkv), Some(gate)) = (self.built.get(&qkv_name), self.built.get(&gate_name)) else { return };
+        let (qkv_rows, gate_rows) = (qkv.rows, gate.rows);
+        if qkvg.rows != qkv_rows + gate_rows { return; }
+        let split_at = qkv_rows * qkvg.row_bytes();
+        self.built.insert(qkv_name, Tensor { rows: qkv_rows, data: &qkvg.data[..split_at], ..qkvg });
+        self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
+    }
+
+    pub fn bake_lora(&mut self, loras: &[crate::files::lora::Lora]) -> anyhow::Result<()> {
+        self.bake_lora_with(loras, false)
+    }
+
+    pub fn bake_lora_with(&mut self, loras: &[crate::files::lora::Lora], skip_gpu_rt: bool) -> anyhow::Result<()> {
+        let mut todo = vec![];
+        for lora in loras {
+            for (name, entry) in &lora.entries {
+                if name == "token_embd.weight" || name.ends_with("ffn_down_exps.weight") { continue; }
+                if skip_gpu_rt && crate::files::lora::gpu_runtime_lora_target(name) { continue; }
+                if entry.n_expert != 1 {
+                    crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
+                    continue;
+                }
+                let base = match self.get(name) { Ok(t) => t, Err(_) => { crate::say!("lora: target {name} not found, skipping"); continue; } };
+                if base.cols != entry.in_dim || base.rows != entry.out_dim {
+                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
+                    continue;
+                }
+                todo.push((lora, name, entry));
+            }
+        }
+        // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
+        // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
+        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
+        names.sort();
+        names.dedup();
+        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
+        if let Some(avail) = crate::cpu::memory::available_ram() {
+            anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
+                applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
+                names.len(), need >> 20, avail >> 20);
+        }
+        if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
+        for (lora, name, entry) in todo {
+            let base = self.get(name)?;
+            let mut w = base.to_f32();
+            let (a, b) = (&entry.a[0], &entry.b[0]);
+            let (rank, in_dim) = (entry.rank, entry.in_dim);
+            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
+            // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
+            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
+                for r in 0..rank {
+                    let c = mult * b[o * rank + r];
+                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                }
+            });
+            self.built.remove(name);
+            self.baked.remove(name);
+            let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
+            // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            self.baked.insert(name.clone(), bytes);
+            self.built.insert(name.clone(), t);
+            self.lora_baked.insert(name.clone());
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
+                self.split_qkv_gate(prefix, t);
+            }
+        }
+        Ok(())
+    }
+    pub fn validate(&self, n_layer: usize) -> anyhow::Result<bool> {
+        let mut nextn = true;
+        let iter = self.g.tensors.values().chain(self.aux_g.into_iter().flat_map(|ag| ag.tensors.values()));
+        for t in iter {
+            if matches!(t.name.as_str(), "d2t" | "t2d") { continue; }
+            if let Err(e) = GgmlType::from_u32(t.ty) {
+                let il = t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|i| i.parse::<usize>().ok());
+                if il.is_some_and(|il| il >= n_layer) { nextn = false; continue; }
+                return Err(e).with_context(|| format!("tensor {}", t.name));
+            }
+        }
+        Ok(nextn)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn madvise(p: usize, n: usize, advice: i32) -> bool {
+    unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
+    unsafe { madvise(p as *mut _, n, advice) == 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn madvise(_: usize, _: usize, _: i32) -> bool { false }
+
+/// `--mlock` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
+/// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
+pub fn mlock_experts_asked() -> bool {
+    crate::settings::get().mlock
+}
+pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
+
+/// Pins mapped pages in RAM (`mlock`): the kernel cannot reclaim them, so memory pressure leaves them in place and a
+/// prompt that streams them does not fault them back in. Returns 0, or -1 with the errno in
+/// `std::io::Error::last_os_error()` (`ENOMEM` when the pages would exceed the `ulimit -l` locked-memory limit). The
+/// lock lasts until the process exits or `munlock` releases it. A no-op elsewhere.
+#[cfg(target_os = "linux")]
+pub fn mlock(p: usize, n: usize) -> i32 {
+    unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
+    unsafe { mlock(p as *mut _, n) }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn mlock(_: usize, _: usize) -> i32 { 0 }
+
+/// Releases an `mlock`.
+#[cfg(target_os = "linux")]
+pub fn munlock(p: usize, n: usize) {
+    unsafe extern "C" { fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32; }
+    unsafe { munlock(p as *const _, n); }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn munlock(_: usize, _: usize) {}
+
+/// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
+/// Task Manager. Emptying the working set after the upload leaves the pages in the file cache; the ones the CPU still
+/// reads come back on use (issue #100).
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(p: isize, min: usize, max: usize) -> i32;
+        }
+        unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+    }
+}
+
+/// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
+pub fn will_need(p: usize, n: usize) {
+    // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
+    // it the model on a hard disk was read a page fault at a time while it decoded.
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Range { va: usize, n: usize }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
+        }
+        let r = Range { va: p & !4095, n: p + n - (p & !4095) };
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+    }
+    // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
+    // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
+    #[cfg(not(windows))]
+    {
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
+    }
+}
+
+/// Bytes of the GGUF files this process has mapped now.
+static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cached host RAM budget (total RAM capped by available RAM at first check, read once before model pages load).
+pub(crate) fn ram_budget() -> Option<u64> {
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| crate::cpu::memory::total_ram().map(|t| crate::cpu::memory::available_ram().map_or(t, |a| a.min(t))))
+}
+
+/// Bytes of the non-PLE GGUF files this process has mapped now.
+pub fn mapped_bytes() -> u64 {
+    MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is a
+/// no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read once: a
+/// 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
+pub fn fits_ram() -> bool {
+    #[cfg(test)]
+    if NO_FIT.get() { return false; }
+    ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t)
+}
+
+/// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
+/// `/proc/self/mountinfo`. `preload` asks for the whole file at once: a server on the network then gets every read
+/// together, and they take the link from all other programs (issue #94). So such a file is read when its pages are
+/// touched.
+pub fn net_fs(path: &std::path::Path) -> bool {
+    is_net_fs(path)
+}
+
+pub fn is_net_fs(path: &std::path::Path) -> bool {
+    let (Ok(p), Ok(mounts)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return false };
+    net_fs_in(&p, &mounts)
+}
+
+/// `net_fs` for the text of a mountinfo file.
+fn net_fs_in(p: &std::path::Path, mounts: &str) -> bool {
+    fs_type_in(p, mounts).is_some_and(|t| ["cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "ceph", "glusterfs"].contains(&t) || t.starts_with("fuse."))
+}
+
+/// The mountinfo line of `p`'s mount: the longest mount point that is a prefix of `p` decides.
+// ponytail: a mount point with a space is written with \040 and does not match, so the mount above it decides.
+fn mount_line<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
+    mounts.lines().filter_map(|l| Some((l.split_once(" - ")?.0.split(' ').nth(4)?, l)))
+        .filter(|(m, _)| p.starts_with(m)).max_by_key(|(m, _)| m.len()).map(|(_, l)| l)
+}
+
+/// The file system type of `p` in the text of a mountinfo file.
+fn fs_type_in<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
+    mount_line(p, mounts)?.split_once(" - ")?.1.split(' ').next()
+}
+
+/// `p` is on a btrfs mount with `compress` or `compress-force` (the CachyOS default). A model that does not fit in RAM
+/// re-reads expert pages from the drive, and each re-read decompresses: on a 7900 XTX + 9800X3D the CPU worker took
+/// 11.6-12.3 ms a token instead of 5.4 on XFS, decode 48-78 tok/s instead of 76-86 (issue #168).
+fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
+    mount_line(p, mounts).and_then(|l| l.split_once(" - ")).is_some_and(|(_, b)| {
+        let mut f = b.split(' ');
+        f.next() == Some("btrfs") && f.nth(1).is_some_and(|o| o.split(',').any(|o| o.starts_with("compress")))
+    })
+}
+
+/// The file has `chattr +m` (no compression) or `+C` (no copy-on-write, which btrfs never compresses) set (issue #177).
+#[cfg(target_os = "linux")]
+fn uncompressed_file(p: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_NOCOMP_FL: u32 = 0x400;
+    const FS_NOCOW_FL: u32 = 0x80_0000;
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    let mut flags = 0u64; // the kernel writes an int; a long-sized buffer is safe either way
+    unsafe { ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) == 0 && flags as u32 & (FS_NOCOMP_FL | FS_NOCOW_FL) != 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn uncompressed_file(_: &std::path::Path) -> bool { false }
+
+/// Says once when a model that does not fit in RAM is on a compressed btrfs mount (`btrfs_compressed_in`).
+pub fn warn_compressed_fs(path: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if fits_ram() || ONCE.is_completed() { return; }
+    let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
+    if btrfs_compressed_in(&p, &m) && !uncompressed_file(&p) {
+        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and does not fit in RAM, so reading it from the drive is slow. \
+            Copy it into a folder with `chattr +m` or `chattr +C`, or onto another file system.", path.display()));
+    }
+}
+
+/// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
+/// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
+/// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
+/// (issue #132). Used on ZFS when the model does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+// Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
+
+impl DirectRows {
+    /// For the table at byte `at` of `path`, `row` bytes a row.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
+        let on = !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs"));
+        if on { Self::open_direct(path, at, row) } else { None }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn open_direct(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_DIRECT differs between architectures.
+            const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o200000 }
+                else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
+            match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
+                Ok(f) => {
+                    crate::say!("reading rows of {} with O_DIRECT", path.display());
+                    return Some(DirectRows { f, at, row });
+                }
+                Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),
+            }
+        }
+        None
+    }
+
+    /// The bytes of row `r`, read into `buf` (whole 4 KiB pages, as O_DIRECT needs).
+    pub fn read<'b>(&self, r: usize, buf: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            const P: u64 = 4096;
+            let o = self.at + (r * self.row) as u64;
+            let a = o & !(P - 1);
+            let (len, start) = ((((o + self.row as u64) + P - 1) & !(P - 1)) - a, (o - a) as usize);
+            buf.resize(len as usize + P as usize, 0);
+            let s = buf.as_ptr().align_offset(P as usize);
+            let w = &mut buf[s..s + len as usize];
+            let mut n = 0;
+            // The last page of the file reads short; the row is in it.
+            while n < start + self.row {
+                let k = self.f.read_at(&mut w[n..], a + n as u64)?;
+                if k == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                n += k;
+            }
+            Ok(&buf[s + start..s + start + self.row])
+        }
+        #[cfg(not(unix))]
+        { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
+    }
+}
+
+#[test]
+fn net_fs_reads_mountinfo() {
+    let m = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
+             40 22 0:35 / /mnt/nas rw,relatime shared:20 - cifs //nas/models rw,vers=3.1.1\n\
+             41 40 8:17 / /mnt/nas/local rw - xfs /dev/sdb1 rw\n\
+             42 22 0:40 / /home/u/remote rw,nosuid - fuse.sshfs u@host:/ rw\n\
+             43 22 8:33 / /mnt/win rw - fuseblk /dev/sdc1 rw\n";
+    let on = |p: &str| net_fs_in(std::path::Path::new(p), m);
+    assert!(on("/mnt/nas/a.gguf") && on("/home/u/remote/a.gguf"));
+    assert!(!on("/mnt/nas/local/a.gguf") && !on("/mnt/nasty/a.gguf") && !on("/home/u/a.gguf") && !on("/mnt/win/a.gguf"));
+}
+
+#[test]
+fn btrfs_compression_reads_super_options() {
+    let m = "22 1 0:30 /@ / rw,noatime - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,subvol=/@\n\
+             23 22 0:31 /@m /mnt/m rw - btrfs /dev/nvme1n1p1 rw,ssd,subvol=/@m\n\
+             24 22 0:32 / /mnt/x rw - xfs /dev/sdb1 rw,compress\n\
+             25 22 0:33 /@f /mnt/f rw - btrfs /dev/sdc1 rw,compress-force=zstd\n";
+    let on = |p: &str| btrfs_compressed_in(std::path::Path::new(p), m);
+    assert!(on("/home/u/a.gguf") && on("/mnt/f/a.gguf"));
+    assert!(!on("/mnt/m/a.gguf") && !on("/mnt/x/a.gguf"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_rows_read_what_the_file_holds() {
+    let path = std::env::temp_dir().join(format!("strata-direct-{}", std::process::id()));
+    let bytes: Vec<u8> = (0..19_017u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    // A table at an odd offset with rows that cross pages; the last row ends 4 bytes before EOF.
+    let (at, row) = (13u64, 1000usize);
+    let d = DirectRows::open_direct(&path, at, row);
+    // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
+    if let Some(d) = d {
+        let mut buf = Vec::new();
+        for r in [0, 3, 4, 18] {
+            let o = at as usize + r * row;
+            assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "row {r}");
+        }
+    }
+    std::fs::remove_file(&path).ok();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `(total_calls, read_calls, started_reads)` recorded by `preload` on the current thread.
+    static THREAD_PRELOAD: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn thread_preload_counts() -> (usize, usize, usize) {
+    THREAD_PRELOAD.with(std::cell::Cell::get)
+}
+
+/// Cancellable handle for a background page-cache preload thread group; dropping cancels non-blockingly.
+pub struct PreloadHandle {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PreloadHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Decrements `PRELOADING` on drop, ensuring `preloaded()` never gets stuck false on early exit or panic.
+pub struct PreloadPermit {
+    armed: bool,
+}
+
+impl PreloadPermit {
+    pub fn acquire() -> Self {
+        PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { armed: true }
+    }
+}
+
+impl Drop for PreloadPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Worker thread count for file-backed page-cache preloading on Linux. Bounded to 4 by default so synchronous `read_at`
+/// saturates NVMe / compressed-FS reads without flooding all `blk_mq` tags and starving foreground startup reads
+/// (`token_embd`, GPU upload).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn preload_threads_for(avail: usize) -> usize { avail.clamp(1, 4) }
+
+/// Initial CPU affinity mask and parallelism captured before `--pin` calls `pin_host()` on the main thread.
+/// Without this, `start_deferred_preload()` running after `pin_host()` would see `available_parallelism() == 1`
+/// (on non-SMT hosts) and inherit Core 0's single-core affinity mask onto every `strata-preload` worker thread.
+#[cfg(target_os = "linux")]
+fn initial_preload_affinity() -> &'static (Option<[u64; 16]>, usize) {
+    static AFFINITY: std::sync::OnceLock<(Option<[u64; 16]>, usize)> = std::sync::OnceLock::new();
+    AFFINITY.get_or_init(|| {
+        let mask = current_affinity();
+        let avail = std::thread::available_parallelism().map_or(1, |k| k.get());
+        (mask, avail)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_affinity() -> Option<[u64; 16]> {
+    unsafe extern "C" { fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32; }
+    let mut set = [0u64; 16];
+    unsafe {
+        (sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) == 0).then_some(set)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_preload_affinity(mask: Option<[u64; 16]>) {
+    if let Some(set) = mask {
+        unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
+        unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()); }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {
+    if len == 0 || !fits_ram() {
+        return None;
+    }
+    let permit = permit.unwrap_or_else(PreloadPermit::acquire);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = std::sync::Arc::clone(&cancel);
+    let &(affinity_mask, avail) = initial_preload_affinity();
+    let k = preload_threads_for(avail);
+    let spawn = std::thread::Builder::new().name("strata-preload".into()).spawn(move || {
+        use std::os::unix::fs::FileExt;
+        let _permit = permit;
+        restore_preload_affinity(affinity_mask);
+        let Ok(f) = std::fs::File::open(&path) else { return };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let piece = 2usize << 20;
+        let buf_len = (1usize << 20).min(len.max(4096));
+        std::thread::scope(|s| {
+            for _ in 0..k {
+                let f = &f;
+                let next = &next;
+                let cancel_bg = &cancel_bg;
+                s.spawn(move || {
+                    let mut buf = vec![0u8; buf_len];
+                    while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let start = next.fetch_add(piece, std::sync::atomic::Ordering::Relaxed);
+                        if start >= len {
+                            break;
+                        }
+                        let mut off = start;
+                        let end = (start + piece).min(len);
+                        while off < end && !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            let take = (end - off).min(buf.len());
+                            match f.read_at(&mut buf[..take], off as u64) {
+                                Ok(0) | Err(_) => return,
+                                Ok(got) => off += got,
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    });
+    match spawn {
+        Ok(_) => {
+            #[cfg(test)]
+            THREAD_PRELOAD.with(|c| {
+                let (total, reads, starts) = c.get();
+                c.set((total, reads, starts + 1));
+            });
+            Some(PreloadHandle { cancel })
+        }
+        Err(_) => None,
+    }
+}
+
+/// Register mappings before deciding whether to read them. In particular,
+/// none of a split model's shards may start warming a partial working set.
+pub(crate) fn register_mapping(len: usize) {
+    #[cfg(target_os = "linux")]
+    let _ = initial_preload_affinity();
+    #[cfg(test)]
+    THREAD_PRELOAD.with(|c| {
+        let (total, reads, starts) = c.get();
+        c.set((total + 1, reads, starts));
+    });
+    MAPPED.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Schedule a read of an already counted mapping. The complete model's
+/// non-table footprint is now visible to `fits_ram` on all platforms.
+pub(crate) fn warm_file(b: &[u8], path: &std::path::Path) -> Option<PreloadHandle> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        THREAD_PRELOAD.with(|c| {
+            let (total, reads, starts) = c.get();
+            c.set((total, reads + 1, starts));
+        });
+        spawn_file_preload(path.to_path_buf(), b.len(), None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        warm_mapping(b);
+        None
+    }
+}
+
+/// Register and optionally warm a single standalone model file.
+pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<PreloadHandle> {
+    register_mapping(b.len());
+    if read { warm_file(b, path) } else { None }
+}
+
+pub fn preload(b: &[u8], read: bool) {
+    register_mapping(b.len());
+    if read { warm_mapping(b); }
+}
+
+fn warm_mapping(b: &[u8]) {
+    #[cfg(test)]
+    THREAD_PRELOAD.with(|c| {
+        let (total, reads, starts) = c.get();
+        c.set((total, reads + 1, starts));
+    });
+    let (p, n) = (b.as_ptr() as usize, b.len());
+    // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
+    if fits_ram() {
+        #[cfg(test)]
+        THREAD_PRELOAD.with(|c| {
+            let (total, reads, starts) = c.get();
+            c.set((total, reads, starts + 1));
+        });
+        let permit = PreloadPermit::acquire();
+        std::thread::spawn(move || {
+            let _permit = permit;
+            // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
+            // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
+            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let k = std::thread::available_parallelism().map_or(1, |k| k.get());
+            std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
+                let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
+                if a >= n { break; }
+                will_need(p + a, (2 << 20).min(n - a));
+            }); });
+        });
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+
+    #[test]
+    fn preload_threads_clamps() {
+        assert_eq!([16, 2, 1].map(preload_threads_for), [4, 2, 1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_preload_affinity_unpins_child_thread() {
+        let &(mask, avail) = initial_preload_affinity();
+        assert!(avail >= 1);
+        let Some(full_mask) = mask else { return };
+        let expected_bits: u32 = full_mask.iter().map(|w| w.count_ones()).sum();
+        if expected_bits <= 1 {
+            return;
+        }
+        // Pin an isolated child thread to one CPU from full_mask, then verify restore_preload_affinity widens it back.
+        let first_cpu = (0..1024).find(|&c| (full_mask[c / 64] & (1u64 << (c % 64))) != 0).unwrap();
+        let restored_bits = std::thread::spawn(move || -> Option<u32> {
+            unsafe extern "C" {
+                fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+                fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+            }
+            let mut single = [0u64; 16];
+            single[first_cpu / 64] = 1u64 << (first_cpu % 64);
+            if unsafe { sched_setaffinity(0, std::mem::size_of_val(&single), single.as_ptr()) } != 0 {
+                return None;
+            }
+            restore_preload_affinity(Some(full_mask));
+            let mut after = [0u64; 16];
+            if unsafe { sched_getaffinity(0, std::mem::size_of_val(&after), after.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            Some(after.iter().map(|w| w.count_ones()).sum::<u32>())
+        }).join().unwrap();
+        if let Some(bits) = restored_bits {
+            assert_eq!(bits, expected_bits);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_file_preload_completes_and_releases_permit() {
+        let path = std::env::temp_dir().join(format!("strata-preload-test-{}", std::process::id()));
+        let bytes = vec![0x5Au8; 3 * (1 << 20) + 123];
+        std::fs::write(&path, &bytes).unwrap();
+        let handle = spawn_file_preload(path.clone(), bytes.len(), None);
+        if fits_ram() {
+            let h = handle.as_ref().expect("spawn_file_preload must return a handle when fits_ram()");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // Wait on the thread-local Arc refcount (drops together with `_permit` on thread exit)
+            // instead of polling the process-global PRELOADING counter under parallel `cargo test`.
+            while std::sync::Arc::strong_count(&h.cancel) > 1 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(std::sync::Arc::strong_count(&h.cancel), 1, "preload worker thread did not finish");
+        }
+        drop(handle);
+        std::fs::remove_file(&path).ok();
+    }
+}
+
+/// Takes the bytes of an unmapped model file off the count.
+pub fn unmapped(n: usize) {
+    MAPPED.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `preload` threads still queueing reads.
+static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether every read `preload` asked for is queued: from then on a readahead request for a part of the model adds
+/// nothing. False until then, and always when the model does not fit in RAM.
+pub fn preloaded() -> bool {
+    // The server can switch from a small model to a sharded MoE (and
+    // back). Only the RAM budget is fixed for the process lifetime.
+    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && fits_ram()
+}
+
+/// (start, end) of each model file copied into anonymous memory (`--arena`). Those bytes are the only copy: MADV_DONTNEED
+/// there frees them, and the next read sees zeros instead of reading the file again.
+static ANON: std::sync::RwLock<Vec<Anon>> = std::sync::RwLock::new(Vec::new());
+struct Anon {
+    start: usize,
+    end: usize,
+    /// The file the bytes were read from, from its start.
+    file: Option<std::fs::File>,
+    /// Matrices whose whole pages were given back (`give_back`), by address.
+    gone: std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+}
+
+/// The whole pages inside `b`.
+fn pages(b: &[u8]) -> std::ops::Range<usize> {
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    a..e.max(a)
+}
+
+/// `b` is a file held in anonymous memory until `forget_anon` of the same bytes.
+pub fn anon(b: &[u8], file: Option<std::fs::File>) {
+    let start = b.as_ptr() as usize;
+    ANON.write().unwrap_or_else(|e| e.into_inner()).push(Anon { start, end: start + b.len(), file, gone: Default::default() });
+}
+
+/// Free the RAM of a matrix that VRAM holds: `put_back` has to run before anyone reads `b` again. False when the
+/// memory stays, because `b` is not in anonymous memory with a file to fall back on or its pages are locked. For a mapped
+/// file the page cache is asked to drop the pages, and a later read brings them back by itself.
+pub fn give_back(b: &[u8]) -> bool {
+    let r = pages(b);
+    if r.is_empty() { return false; }
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let (p, end) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
+    let Some(a) = anon.iter().find(|a| a.start < end && p < a.end) else {
+        madvise(r.start, r.len(), 21);
+        return false;
+    };
+    if a.file.is_none() || p < a.start || end > a.end { return false; }
+    a.gone.lock().unwrap_or_else(|e| e.into_inner()).insert(p, b.len());
+    drop(anon);
+    GAVE_BACK.store(true, std::sync::atomic::Ordering::Release);
+    mover::send(mover::Job::Free(r));
+    true
+}
+
+static GAVE_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `give_back` ever freed anything: without, nothing needs `put_back`.
+pub fn gave_back() -> bool { GAVE_BACK.load(std::sync::atomic::Ordering::Acquire) }
+
+/// Whether `b` was given back and is not in RAM again yet.
+fn is_gone(b: &[u8]) -> bool {
+    let p = b.as_ptr() as usize;
+    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.start <= p && p < a.end)
+        .is_some_and(|a| a.gone.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&p))
+}
+
+/// Make the bytes of `b` readable again after `give_back`: wait for a copy under way, else read the file. Does nothing
+/// for a matrix that is in RAM.
+pub fn put_back(b: &[u8]) -> anyhow::Result<()> {
+    if !is_gone(b) { return Ok(()); }
+    mover::flush();
+    let p = b.as_ptr() as usize;
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start <= p && p < a.end) else { return Ok(()) };
+    let mut gone = a.gone.lock().unwrap_or_else(|e| e.into_inner());
+    if !gone.contains_key(&p) { return Ok(()); }
+    a.read(b)?;
+    gone.remove(&p);
+    Ok(())
+}
+
+/// `put_back` in the background, with what `read` gives (`Backend::read_later`). When it fails, `b` stays away until
+/// `put_back` reads the file.
+pub fn put_back_from(b: &[u8], read: impl FnOnce() -> Option<crate::backend::LateRead>) {
+    if is_gone(b) && let Some(r) = read() { mover::send(mover::Job::Fill(b.as_ptr() as usize, b.len(), r)); }
+}
+
+/// Wait until what was given back is free.
+#[cfg(test)]
+pub(crate) fn moved() { mover::flush(); }
+
+/// Frees and refills pages of the arena on a thread of its own, in the order asked for: page faults and the kernel's
+/// page table work cost as much as the copies.
+mod mover {
+    use std::{collections::VecDeque, ops::Range, sync::{Condvar, Mutex, Once}};
+    pub(super) enum Job { Free(Range<usize>), Fill(usize, usize, crate::backend::LateRead) }
+    struct State { jobs: VecDeque<Job>, busy: bool }
+    static STATE: Mutex<State> = Mutex::new(State { jobs: VecDeque::new(), busy: false });
+    static WORK: Condvar = Condvar::new();
+    static IDLE: Condvar = Condvar::new();
+    /// Copies waiting at most: more would hold the RAM they are to save. Pages to free may queue without end.
+    const WAITING: usize = 64;
+
+    fn state() -> std::sync::MutexGuard<'static, State> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    pub(super) fn send(job: Job) {
+        static START: Once = Once::new();
+        START.call_once(|| { std::thread::Builder::new().name("weights-mover".into()).spawn(run).expect("weights thread"); });
+        let mut st = state();
+        while matches!(job, Job::Fill(..)) && st.jobs.len() >= WAITING { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
+        st.jobs.push_back(job);
+        drop(st);
+        WORK.notify_one();
+    }
+
+    /// Wait until everything asked for is done.
+    pub(super) fn flush() {
+        let mut st = state();
+        while st.busy || !st.jobs.is_empty() { st = IDLE.wait(st).unwrap_or_else(|e| e.into_inner()); }
+    }
+
+    fn run() {
+        // Not on the core of the thread that drives the GPU (`--pin`), which starts this one.
+        #[cfg(target_os = "linux")]
+        super::restore_preload_affinity(super::initial_preload_affinity().0);
+        let mut swept = std::time::Instant::now();
+        loop {
+            let job = {
+                let mut st = state();
+                loop {
+                    if let Some(j) = st.jobs.pop_front() { st.busy = true; break j; }
+                    st = WORK.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            match job {
+                Job::Free(r) => {
+                    super::free(r);
+                    // khugepaged fills holes with zero pages, slowly.
+                    if swept.elapsed().as_secs() >= 300 { super::free_gone(); swept = std::time::Instant::now(); }
+                }
+                Job::Fill(p, n, read) => super::refill(p, n, read),
+            }
+            state().busy = false;
+            IDLE.notify_all();
+        }
+    }
+}
+
+/// The matrix of `n` bytes at `p`, given back before, gets the bytes of `read`.
+fn refill(p: usize, n: usize, read: crate::backend::LateRead) {
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start <= p && p < a.end) else { return };
+    if a.gone.lock().unwrap_or_else(|e| e.into_inner()).get(&p) != Some(&n) { return; }
+    // SAFETY: a range `give_back` got as a slice of the arena, which `forget_anon` keeps mapped until this is done.
+    // Whoever wants it back waits for this thread first.
+    let dst = unsafe { hole(std::slice::from_raw_parts(p as *const u8, n)) };
+    madvise(dst.as_ptr() as usize, dst.len(), 23); // MADV_POPULATE_WRITE: one call instead of a fault per page
+    if read(dst.as_ptr() as usize - p, dst) { a.gone.lock().unwrap_or_else(|e| e.into_inner()).remove(&p); }
+}
+
+fn free(r: std::ops::Range<usize>) {
+    // MADV_COLD splits the huge pages at the ends. Without, the part that is freed stays allocated.
+    madvise(r.start, r.len(), 20);
+    madvise(r.start, r.len(), 4);
+}
+
+/// Free everything given back once more.
+fn free_gone() {
+    for a in ANON.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (&p, &n) in a.gone.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a range `give_back` got as a slice of this arena.
+            free(pages(unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
+        }
+    }
+}
+
+/// The part of a matrix `give_back` freed, to write it again.
+///
+/// # Safety
+/// `b` lies in the arena and is marked as given back, so nobody reads these pages. The edges of `b`, which other
+/// matrices share, stay out.
+#[allow(clippy::mut_from_ref)]
+unsafe fn hole(b: &[u8]) -> &mut [u8] {
+    let r = pages(b);
+    unsafe { std::slice::from_raw_parts_mut(r.start as *mut u8, r.len()) }
+}
+
+/// `put_back` from the file for everything given back in the anonymous copy that starts at `start`.
+pub fn put_back_all(start: usize) -> anyhow::Result<()> {
+    mover::flush();
+    let anon = ANON.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = anon.iter().find(|a| a.start == start) else { return Ok(()) };
+    let mut gone = a.gone.lock().unwrap_or_else(|e| e.into_inner());
+    for (&p, &n) in gone.iter() {
+        // SAFETY: `give_back` got this range as a slice of the copy, which `forget_anon` outlives.
+        a.read(unsafe { std::slice::from_raw_parts(p as *const u8, n) })?;
+    }
+    gone.clear();
+    Ok(())
+}
+
+impl Anon {
+    /// Read a matrix that was given back from the file.
+    fn read(&self, b: &[u8]) -> anyhow::Result<()> {
+        // SAFETY: the callers hold `gone`, which lists `b`.
+        let dst = unsafe { hole(b) };
+        let file = self.file.as_ref().ok_or_else(|| anyhow::anyhow!("no file to read weights back from"))?;
+        crate::files::gguf::read_exact_at(file, dst, (pages(b).start - self.start) as u64)
+            .map_err(|e| anyhow::anyhow!("reading weights back from the model file: {e}"))
+    }
+}
+
+/// The anonymous copy `b` (given to `anon`) is about to be unmapped.
+pub fn forget_anon(b: &[u8]) {
+    mover::flush();
+    ANON.write().unwrap_or_else(|e| e.into_inner()).retain(|a| a.start != b.as_ptr() as usize);
+}
+
+/// Whether any byte of `b` lies in a file copied into anonymous memory, which has no page cache to give back.
+fn in_anon(b: &[u8]) -> bool {
+    let (a, e) = (b.as_ptr() as usize, b.as_ptr() as usize + b.len());
+    ANON.read().unwrap_or_else(|e| e.into_inner()).iter().any(|x| a < x.end && x.start < e)
+}
+
+/// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
+/// missed VRAM for page cache. Expert files exceed the page cache, so pages read once at load would otherwise outlive
+/// the experts a prompt reads from it. Nothing is dropped when the model fits in RAM (`fits_ram`), nor from a shard the
+/// arena holds (`anon`): a split model larger than RAM can still have some shards there, and dropping those pages
+/// zeroed the experts a later miss read back.
+pub fn cold(b: &[u8]) { cold_with(b, fits_ram()) }
+
+fn cold_with(b: &[u8], fits: bool) {
+    if fits || in_anon(b) { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 4); }
+}
+
+/// `cold` for heap bytes (a load-time repack, not a mapped file): MADV_DONTNEED would zero-fill their pages, and the
+/// CPU paths that still read them would read zeros. MADV_COLD only marks them reclaimable; their contents stay.
+pub fn cold_heap(b: &[u8]) {
+    if fits_ram() { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 20); }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `fits_ram` is false on this thread, so `cold` drops pages as it does for a model larger than RAM.
+    pub static NO_FIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its
+/// page, not a readahead window. With the window each 96-byte row of a 15 GB table brought ~88 KB into the page
+/// cache, so a long prompt filled GBs of it and pushed out the experts that decode reads from the host.
+/// Nothing when the model fits in RAM (`fits_ram`).
+pub fn random_access(b: &[u8]) {
+    if fits_ram() { return; }
+    random_access_always(b)
+}
+
+/// `random_access` whether or not the model fits in RAM (a table `fits_ram` does not count).
+pub fn random_access_always(b: &[u8]) {
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 1); }
+}
+
+/// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
+/// larger than RAM keeps room there for the experts it still reads from the host.
+pub fn drop_cached(b: &[u8]) {
+    if fits_ram() || in_anon(b) { return cold(b); }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 21); }
+}
+
+/// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
+/// a cold read keeps many drive reads in flight instead of one page fault at a time. Dropping it joins the thread.
+pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }
+
+impl Prefetch {
+    pub fn start() -> Prefetch {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
+        let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
+        Prefetch { tx: Some(tx), th: Some(th) }
+    }
+    /// (address, bytes) ranges of mapped weights.
+    pub fn send(&self, rs: Vec<(usize, usize)>) { let _ = self.tx.as_ref().unwrap().send(rs); }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.th.take() { let _ = t.join(); }
+    }
+}
+
+/// Dot product with 16 independent partial sums, so the compiler vectorizes it (a single running f32 sum cannot
+/// be). 32 and 64 sums measured slower.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) { for i in 0..16 { acc[i] += x[i] * y[i]; } }
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Register-blocked `out[t * out_stride + r] = scale * dot(x[t], w[r])` for `t in 0..m`, `r in 0..n`
+/// (`x` is `[m][k]`, `w` is `[n][k]`). Dispatches to AVX-512F (`4x4`) or AVX2+FMA (`3x3`) on x86_64.
+pub fn sgemm_nt(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    if m == 0 || n == 0 { return; }
+    let x_need = m.checked_mul(k).expect("sgemm_nt: m * k overflow");
+    let w_need = n.checked_mul(k).expect("sgemm_nt: n * k overflow");
+    assert!(x.len() >= x_need, "sgemm_nt: x len {} < m * k ({})", x.len(), x_need);
+    assert!(w.len() >= w_need, "sgemm_nt: w len {} < n * k ({})", w.len(), w_need);
+    assert!(out_stride >= n, "sgemm_nt: out_stride {out_stride} < n {n}");
+    let out_need = (m - 1).checked_mul(out_stride).and_then(|o| o.checked_add(n)).expect("sgemm_nt: out index overflow");
+    assert!(out.len() >= out_need, "sgemm_nt: out len {} < required {}", out.len(), out_need);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: avx512f checked above.
+            unsafe { sgemm_nt_avx512(x, w, out, m, n, k, out_stride, scale); }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: avx2 + fma checked above.
+            unsafe { sgemm_nt_avx2(x, w, out, m, n, k, out_stride, scale); }
+            return;
+        }
+    }
+    sgemm_nt_scalar(x, w, out, m, n, k, out_stride, scale);
+}
+
+fn sgemm_nt_scalar(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    for t in 0..m {
+        let xt = &x[t * k..(t + 1) * k];
+        let o = &mut out[t * out_stride..t * out_stride + n];
+        for r in 0..n {
+            o[r] = dot(xt, &w[r * k..(r + 1) * k]) * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sgemm_nt_avx512(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    use std::arch::x86_64::*;
+    let k16 = k & !15;
+    let mut t = 0;
+    while t + 4 <= m {
+        let xp = [
+            unsafe { x.as_ptr().add(t * k) },
+            unsafe { x.as_ptr().add((t + 1) * k) },
+            unsafe { x.as_ptr().add((t + 2) * k) },
+            unsafe { x.as_ptr().add((t + 3) * k) },
+        ];
+        let mut r = 0;
+        while r + 4 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+                unsafe { w.as_ptr().add((r + 3) * k) },
+            ];
+            let mut c = [[_mm512_setzero_ps(); 4]; 4];
+            let mut p = 0;
+            while p < k16 {
+                let w0 = unsafe { _mm512_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm512_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm512_loadu_ps(wp[2].add(p)) };
+                let w3 = unsafe { _mm512_loadu_ps(wp[3].add(p)) };
+                for ti in 0..4 {
+                    let xv = unsafe { _mm512_loadu_ps(xp[ti].add(p)) };
+                    c[ti][0] = _mm512_fmadd_ps(xv, w0, c[ti][0]);
+                    c[ti][1] = _mm512_fmadd_ps(xv, w1, c[ti][1]);
+                    c[ti][2] = _mm512_fmadd_ps(xv, w2, c[ti][2]);
+                    c[ti][3] = _mm512_fmadd_ps(xv, w3, c[ti][3]);
+                }
+                p += 16;
+            }
+            let mut rem = [[0f32; 4]; 4];
+            if p + 8 <= k {
+                let w0 = unsafe { _mm256_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm256_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm256_loadu_ps(wp[2].add(p)) };
+                let w3 = unsafe { _mm256_loadu_ps(wp[3].add(p)) };
+                for ti in 0..4 {
+                    let xv = unsafe { _mm256_loadu_ps(xp[ti].add(p)) };
+                    let h = |v: __m256| -> f32 {
+                        let lo = _mm256_castps256_ps128(v);
+                        let hi = _mm256_extractf128_ps(v, 1);
+                        let s = _mm_add_ps(lo, hi);
+                        let sh = _mm_movehdup_ps(s);
+                        let s = _mm_add_ps(s, sh);
+                        _mm_cvtss_f32(_mm_add_ss(s, _mm_movehl_ps(sh, s)))
+                    };
+                    rem[ti][0] = h(_mm256_mul_ps(xv, w0));
+                    rem[ti][1] = h(_mm256_mul_ps(xv, w1));
+                    rem[ti][2] = h(_mm256_mul_ps(xv, w2));
+                    rem[ti][3] = h(_mm256_mul_ps(xv, w3));
+                }
+                p += 8;
+            }
+            for ti in 0..4 {
+                for rj in 0..4 {
+                    let mut sum = _mm512_reduce_add_ps(c[ti][rj]) + rem[ti][rj];
+                    for q in p..k {
+                        sum += unsafe { *xp[ti].add(q) * *wp[rj].add(q) };
+                    }
+                    out[(t + ti) * out_stride + r + rj] = sum * scale;
+                }
+            }
+            r += 4;
+        }
+        while r < n {
+            let wp = unsafe { w.as_ptr().add(r * k) };
+            let mut c = [_mm512_setzero_ps(); 4];
+            let mut p = 0;
+            while p < k16 {
+                let wv = unsafe { _mm512_loadu_ps(wp.add(p)) };
+                for ti in 0..4 {
+                    c[ti] = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(xp[ti].add(p)) }, wv, c[ti]);
+                }
+                p += 16;
+            }
+            for ti in 0..4 {
+                let mut sum = _mm512_reduce_add_ps(c[ti]);
+                for q in k16..k { sum += unsafe { *xp[ti].add(q) * *wp.add(q) }; }
+                out[(t + ti) * out_stride + r] = sum * scale;
+            }
+            r += 1;
+        }
+        t += 4;
+    }
+    while t < m {
+        let xp = unsafe { x.as_ptr().add(t * k) };
+        let mut r = 0;
+        while r + 4 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+                unsafe { w.as_ptr().add((r + 3) * k) },
+            ];
+            let mut c = [_mm512_setzero_ps(); 4];
+            let mut p = 0;
+            while p < k16 {
+                let xv = unsafe { _mm512_loadu_ps(xp.add(p)) };
+                for rj in 0..4 { c[rj] = _mm512_fmadd_ps(xv, unsafe { _mm512_loadu_ps(wp[rj].add(p)) }, c[rj]); }
+                p += 16;
+            }
+            for rj in 0..4 {
+                let mut sum = _mm512_reduce_add_ps(c[rj]);
+                for q in k16..k { sum += unsafe { *xp.add(q) * *wp[rj].add(q) }; }
+                out[t * out_stride + r + rj] = sum * scale;
+            }
+            r += 4;
+        }
+        while r < n {
+            out[t * out_stride + r] = dot(&x[t * k..(t + 1) * k], &w[r * k..(r + 1) * k]) * scale;
+            r += 1;
+        }
+        t += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sgemm_nt_avx2(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(s);
+        let s = _mm_add_ps(s, shuf);
+        let shuf = _mm_movehl_ps(shuf, s);
+        _mm_cvtss_f32(_mm_add_ss(s, shuf))
+    }
+    let k8 = k & !7;
+    let mut t = 0;
+    while t + 3 <= m {
+        let xp = [
+            unsafe { x.as_ptr().add(t * k) },
+            unsafe { x.as_ptr().add((t + 1) * k) },
+            unsafe { x.as_ptr().add((t + 2) * k) },
+        ];
+        let mut r = 0;
+        while r + 3 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+            ];
+            let mut c = [[_mm256_setzero_ps(); 3]; 3];
+            let mut p = 0;
+            while p < k8 {
+                let w0 = unsafe { _mm256_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm256_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm256_loadu_ps(wp[2].add(p)) };
+                for ti in 0..3 {
+                    let xv = unsafe { _mm256_loadu_ps(xp[ti].add(p)) };
+                    c[ti][0] = _mm256_fmadd_ps(xv, w0, c[ti][0]);
+                    c[ti][1] = _mm256_fmadd_ps(xv, w1, c[ti][1]);
+                    c[ti][2] = _mm256_fmadd_ps(xv, w2, c[ti][2]);
+                }
+                p += 8;
+            }
+            for ti in 0..3 {
+                for rj in 0..3 {
+                    let mut sum = unsafe { hsum256(c[ti][rj]) };
+                    for q in k8..k { sum += unsafe { *xp[ti].add(q) * *wp[rj].add(q) }; }
+                    out[(t + ti) * out_stride + r + rj] = sum * scale;
+                }
+            }
+            r += 3;
+        }
+        while r < n {
+            let wp = unsafe { w.as_ptr().add(r * k) };
+            let mut c = [_mm256_setzero_ps(); 3];
+            let mut p = 0;
+            while p < k8 {
+                let wv = unsafe { _mm256_loadu_ps(wp.add(p)) };
+                for ti in 0..3 { c[ti] = _mm256_fmadd_ps(unsafe { _mm256_loadu_ps(xp[ti].add(p)) }, wv, c[ti]); }
+                p += 8;
+            }
+            for ti in 0..3 {
+                let mut sum = unsafe { hsum256(c[ti]) };
+                for q in k8..k { sum += unsafe { *xp[ti].add(q) * *wp.add(q) }; }
+                out[(t + ti) * out_stride + r] = sum * scale;
+            }
+            r += 1;
+        }
+        t += 3;
+    }
+    while t < m {
+        for r in 0..n {
+            out[t * out_stride + r] = dot(&x[t * k..(t + 1) * k], &w[r * k..(r + 1) * k]) * scale;
+        }
+        t += 1;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nocow_file_counts_as_uncompressed() {
+    let d = std::env::temp_dir().join(format!("strata-nocow-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("m");
+    std::fs::write(&f, b"").unwrap();
+    let plain = uncompressed_file(&f);
+    // Only btrfs (and a few others) take +C; elsewhere there is nothing to check.
+    let set = std::process::Command::new("chattr").arg("+C").arg(&f).status().is_ok_and(|s| s.success());
+    let after = uncompressed_file(&f);
+    std::fs::remove_dir_all(&d).ok();
+    assert!(!plain);
+    if set { assert!(after) }
+}
+
+#[test]
+fn sgemm_nt_matches_scalar_for_odd_shapes() {
+    for (m, n, k) in [(19, 23, 72), (17, 13, 37), (64, 65, 1152)] {
+        let x: Vec<f32> = (0..m * k).map(|i| ((i * 19 + 1) % 71) as f32 * 0.02 - 0.7).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 29 + 3) % 67) as f32 * 0.02 - 0.6).collect();
+        let mut got = vec![0f32; m * n];
+        let mut expected = vec![0f32; m * n];
+        sgemm_nt(&x, &w, &mut got, m, n, k, n, 0.25);
+        sgemm_nt_scalar(&x, &w, &mut expected, m, n, k, n, 0.25);
+        let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max_err < 1e-4, "({m},{n},{k}): max_err = {max_err}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "sgemm_nt:")]
+fn sgemm_nt_rejects_short_input_slice() {
+    let x = vec![0f32; 4];
+    let w = vec![0f32; 16];
+    let mut out = vec![0f32; 16];
+    sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
+}
+
+#[test]
+#[should_panic(expected = "sgemm_nt:")]
+fn sgemm_nt_rejects_short_output_slice() {
+    let x = vec![0f32; 16];
+    let w = vec![0f32; 16];
+    let mut out = vec![0f32; 10];
+    sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod anon_tests {
+    /// Memory given back is freed, and comes back from the copy or the file, without its neighbours' bytes changing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_back_bytes_return() {
+        let path = std::env::temp_dir().join(format!("strata-give-back-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 4096) as u8 | 1).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut arena = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        arena.copy_from_slice(&bytes);
+        super::anon(&arena, Some(std::fs::File::open(&path).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        let part = &arena[5000..300_000];
+        super::put_back_from(part, || panic!("nothing was given back"));
+        for from_file in [false, true] {
+            assert!(super::give_back(part));
+            super::mover::flush();
+            assert!(arena[8192..299_008].iter().all(|&b| b == 0), "the pages were not freed");
+            assert!(arena[..8192] == bytes[..8192] && arena[299_008..] == bytes[299_008..]);
+            let copy = bytes[5000..300_000].to_vec();
+            super::put_back_from(part, || Some(Box::new(move |off, dst: &mut [u8]| {
+                if !from_file { dst.copy_from_slice(&copy[off..][..dst.len()]); }
+                !from_file
+            })));
+            super::put_back(part).unwrap();
+            assert!(arena[..] == bytes[..]);
+        }
+        assert!(super::give_back(part) && super::give_back(&arena[400_000..500_000]));
+        super::put_back_all(arena.as_ptr() as usize).unwrap();
+        assert!(arena[..] == bytes[..]);
+        super::forget_anon(&arena);
+    }
+
+    /// A shard the arena copied is the only copy: `cold` must leave it alone even when the model exceeds RAM. The
+    /// same call on anonymous memory the arena does not own zeroes it, so the test would see the bug.
+    #[test]
+    fn cold_keeps_arena_bytes() {
+        let fill = |m: &mut memmap2::MmapMut| m.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8 + 1);
+        let (mut arena, mut other) = (memmap2::MmapMut::map_anon(1 << 20).unwrap(), memmap2::MmapMut::map_anon(1 << 20).unwrap());
+        fill(&mut arena);
+        fill(&mut other);
+        super::anon(&arena, None);
+        super::cold_with(&arena[4096..], false);
+        super::cold_with(&other[4096..], false);
+        assert!(arena.iter().all(|&b| b != 0), "the arena copy lost its bytes");
+        assert!(other[8192..].iter().all(|&b| b == 0), "MADV_DONTNEED no longer frees anonymous pages: the test proves nothing");
+        super::forget_anon(&arena);
+        assert!(!super::in_anon(&arena));
+    }
+}

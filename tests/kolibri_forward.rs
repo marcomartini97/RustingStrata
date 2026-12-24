@@ -1,5 +1,5 @@
 //! Gated by STRATA_KOLIBRI_MODEL (path to a Kolibri 1.1 GGUF). Skips when unset.
-use rusting_strata::{gguf::Gguf, kolibri::forward::KolibriModel, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, models::kolibri::forward::KolibriModel, text::tokenizer::Tokenizer};
 
 #[test]
 fn first_token_after_france_prompt_is_paris() {

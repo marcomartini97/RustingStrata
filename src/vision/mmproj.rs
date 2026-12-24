@@ -1,9 +1,9 @@
 //! CLIP/mmproj GGUF loading. A projector file is a separate GGUF with `general.architecture=clip`,
 //! `general.type=mmproj`, and a `clip.projector_type` naming the graph.
 
-use crate::gguf::{Gguf, Value};
+use crate::files::gguf::{Gguf, Value};
 use crate::quant::GgmlType;
-use crate::weights::Tensor;
+use crate::files::weights::Tensor;
 use anyhow::Context;
 use std::path::Path;
 
@@ -204,8 +204,8 @@ impl ClipModel {
                 let g = Gguf::open_embedded_gguf(part_path, off, len)?;
                 return Self::of(g, path);
             }
-            if crate::basalt::is_basalt_magic(path) && has_embedded_vision(&head) {
-                return Self::of(crate::basalt::open_basalt_vision_only(path)?, path);
+            if crate::files::basalt::is_basalt_magic(path) && has_embedded_vision(&head) {
+                return Self::of(crate::files::basalt::open_basalt_vision_only(path)?, path);
             }
         }
         Self::of(Gguf::open(path)?, path)

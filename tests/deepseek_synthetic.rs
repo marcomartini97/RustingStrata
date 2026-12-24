@@ -5,8 +5,8 @@
 //! The tests serialize environment changes and device state with the same process-local mutex.
 mod common;
 use rusting_strata::engine::kv::Sequence as _;
-use rusting_strata::deepseek::{DsConfig, forward::DsModel, mat};
-use rusting_strata::gguf::Gguf;
+use rusting_strata::{models::deepseek::{DsConfig, forward::DsModel}, tensor::mat};
+use rusting_strata::files::gguf::Gguf;
 use std::io::Write;
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -273,7 +273,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         eprintln!("q8={q8} CPU chunked prefill: max |chunked - stepped| = {w:.2e}");
         assert!(w < 1e-4, "q8={q8}: CPU chunked prefill differs from token-by-token by {w}");
         // The block crosses two chunk boundaries, with a final image row handled as a single step.
-        use rusting_strata::deepseek::forward::IMAGE;
+        use rusting_strata::models::deepseek::forward::IMAGE;
         let ids = [3, IMAGE, IMAGE, IMAGE, IMAGE, 5, IMAGE];
         let features: Vec<_> = (1..=5).map(|i| vec![i as f32 * 0.03; N_EMBD]).collect();
         let mut m = DsModel::new(&g).unwrap();
@@ -654,7 +654,7 @@ fn turbo_cache(path: &std::path::Path) {
 /// Compare all coordinates of a reordered tile against the independent
 /// scalar TurboQuant decoder, including sink padding and zero groups.
 fn turbo_gather(g: &dyn rusting_strata::backend::Backend) {
-    use rusting_strata::kv_turbo::{dequantize4, rotate_inverse};
+    use rusting_strata::quant::kv_turbo::{dequantize4, rotate_inverse};
     use half::f16;
     for (vd, nh) in [(128, 4), (128, 64), (256, 64), (512, 64)] {
         let stride = (vd / 128 * 33usize).max(nh);
@@ -744,7 +744,7 @@ fn compressed_scores() {
                     let want: f32 = (0..nh).map(|h| {
                         let query = &q[(t * nh + h) * hd..][..hd];
                         let key = &k[j * hd..][..hd];
-                        rusting_strata::weights::dot(query, key).max(0.0) * w[t * nh + h]
+                        rusting_strata::files::weights::dot(query, key).max(0.0) * w[t * nh + h]
                     }).sum();
                     let tol = if name == "hip" { 0.01 } else { 2e-5 };
                     assert!((got[t * nk + j] - want).abs() < tol, "{name} nt={nt} t={t} j={j}");
@@ -785,7 +785,7 @@ fn wide_attention(g: &dyn rusting_strata::backend::Backend) {
             let mut sum = 0.0;
             for &id in &ids[t * ns..][..cnt[t] as usize] {
                 let key = &kf[id as usize * hd..][..hd];
-                let p = rusting_strata::weights::dot(query, key).exp();
+                let p = rusting_strata::files::weights::dot(query, key).exp();
                 sum += p;
                 for (o, &v) in out.iter_mut().zip(key) { *o += p * v; }
             }
@@ -886,7 +886,7 @@ fn many_experts(path: &std::path::Path) {
         (128, "0", "0", true), (16, "0", "0", true), (16, "0,0", "0", true),
         (16, "0,0", "0.5", true), (16, "0", "0.5", false),
     ] {
-        rusting_strata::overlap::configure(Some(overlap));
+        rusting_strata::engine::overlap::configure(Some(overlap));
         set(|s| s.devices = devices.split(',').map(|d| d.parse().unwrap()).collect());
         set(|s| s.cpu_frac = Some(share.parse().unwrap()));
         set(|s| s.testing.weight_budget = gb(&format!("{}", (plain + count * 3 * 256 * 272) as f64 / 1e9)));
@@ -931,7 +931,7 @@ fn many_experts(path: &std::path::Path) {
         mat::dev_free();
     }
     mat::dev_free();
-    rusting_strata::overlap::configure(None);
+    rusting_strata::engine::overlap::configure(None);
     if !expected.is_empty() {
         // A short request must publish its profile before the worker is
         // dropped. Reopen with a different GPU budget and fresh handles.

@@ -65,7 +65,7 @@ impl Share {
 
     /// The share to use now, and whether it is fixed: without a GPU, by the model or by `--cpu-frac`.
     pub(crate) fn get(&self) -> (f32, bool) {
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::tensor::mat::dev_info().is_none() { return (1.0, true); }
         self.or(crate::settings::cpu_share())
     }
     pub(crate) fn or(&self, user: Option<f32>) -> (f32, bool) {

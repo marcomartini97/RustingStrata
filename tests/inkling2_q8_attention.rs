@@ -1,7 +1,7 @@
 //! Inkling 2 attention on a Q8 cache (and the other formats) against a CPU reference that decodes the cache itself.
 mod common;
 use common::{down, up};
-use rusting_strata::{backend::Backend, cuda::Gpu};
+use rusting_strata::backend::{Backend, cuda::Gpu};
 use std::io::Write;
 
 const GUARD: usize = 16;
@@ -59,13 +59,13 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
                     // per 128-value group at 3*hd/8. Matches kv_turbo::dequantize3 byte-for-byte.
                     let mag = (b[base + col / 4] >> (2 * (col % 4))) & 3;
                     let sign = (b[base + hd / 4 + col / 8] >> (col % 8)) & 1;
-                    let c = rusting_strata::kv_turbo::bits_centroids(3)[(mag | (sign << 2)) as usize];
+                    let c = rusting_strata::quant::kv_turbo::bits_centroids(3)[(mag | (sign << 2)) as usize];
                     c * half(base + 3 * hd / 8 + 2 * (col / 128))
                 }
                 _ => {
                     let q = ((b[base + col / 2] >> (4 * (col % 2))) & 15) as usize;
                     let bits = match mode { "turbo4" => 4, _ => 2 };
-                    let c = rusting_strata::kv_turbo::bits_centroids(bits)[q];
+                    let c = rusting_strata::quant::kv_turbo::bits_centroids(bits)[q];
                     c * half(base + hd / 2)
                 }
             };
@@ -78,7 +78,7 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
         if mode.starts_with("turbo") {
             let values: &mut [f32; 128] = (&mut out[row * hd..(row + 1) * hd])
                 .try_into().expect("Turbo fixture has 128 dimensions");
-            rusting_strata::kv_turbo::rotate_inverse(values);
+            rusting_strata::quant::kv_turbo::rotate_inverse(values);
         }
     }
     out
@@ -122,13 +122,13 @@ fn cpu_attention(
                 }
                 logits.push(x - sink[t * nh + h]);
             }
-            rusting_strata::ops::softmax_sink(&mut logits, Some(0.0));
+            rusting_strata::cpu::ops::softmax_sink(&mut logits, Some(0.0));
             for c in 0..hd {
                 let mut x = 0.;
                 for row in 0..=pos {
                     x += logits[row] * v[(row * nkv + kv) * hd + c];
                 }
-                out[qi + c] = x * rusting_strata::ops::sigmoid(gate[qi + c]);
+                out[qi + c] = x * rusting_strata::cpu::ops::sigmoid(gate[qi + c]);
             }
         }
     }

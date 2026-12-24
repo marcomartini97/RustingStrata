@@ -8,12 +8,13 @@ pub(crate) mod card;
 pub(crate) mod dispatch;
 pub(crate) mod host;
 pub(crate) mod pages;
+pub mod slots;
 pub(crate) mod tune;
 pub(crate) mod ungated;
 pub(crate) mod usage;
 pub(crate) mod vram;
 
-use crate::{deepseek::mat::{Mat, dev}, gguf::Gguf};
+use crate::{tensor::mat::{Mat, dev}, files::gguf::Gguf};
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, atomic::{AtomicUsize, Ordering::Relaxed}};
 
@@ -46,8 +47,8 @@ impl<'a> Stack<'a> {
     }
     /// Before the CPU reads `experts`: load those from the file whose RAM was freed.
     pub(crate) fn in_ram(&self, experts: impl IntoIterator<Item = usize>, n_expert: usize) -> Result<()> {
-        if !crate::weights::gave_back() { return Ok(()); }
-        for e in experts { for b in self.held(e, n_expert) { crate::weights::put_back(b)?; } }
+        if !crate::files::weights::gave_back() { return Ok(()); }
+        for e in experts { for b in self.held(e, n_expert) { crate::files::weights::put_back(b)?; } }
         Ok(())
     }
     fn bytes(&self, n_expert: usize) -> usize {
@@ -121,9 +122,9 @@ impl Cache {
         });
         let ram = match &host {
             Some(h) => h.capacity() / 10 * 9,
-            None if crate::weights::fits_ram() => 0,
+            None if crate::files::weights::fits_ram() => 0,
             // A soft target for the page cache: room stays for the OS, scratch, K/V and experts not seen yet.
-            None => (crate::weights::ram_budget().unwrap_or(0) as usize).saturating_sub(6 << 30) / 4 * 3,
+            None => (crate::files::weights::ram_budget().unwrap_or(0) as usize).saturating_sub(6 << 30) / 4 * 3,
         };
         if vram.is_none() && ram == 0 { return None; }
         let file = file.filter(|_| plan.remember && !crate::settings::get().fixed_experts);

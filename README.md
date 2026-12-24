@@ -192,12 +192,17 @@ Where things are:
 
 | Path | What |
 |---|---|
-| `src/main.rs`, `src/settings.rs` | The command line, and the settings it hands to everything below. Nothing reads its configuration from the environment. |
-| `src/serve.rs`, `src/web/` | The HTTP server and the chat page. |
-| `src/model.rs`, `src/gpu_model.rs` | The Qwen family: CPU and GPU forward. |
-| `src/engine/` | The engine of every other model: loading, sampling, chat, server and benchmarks, written once. |
-| `src/<model>/` | What one architecture adds to it: an `Arch` (load, template, reply format) and a `Model` (forward). |
-| `src/cuda/`, `src/vulkan/`, `src/hip/` | The GPU backends, behind the trait in `src/backend.rs`. |
+| `src/cli/`, `src/settings.rs` | The commands, and the settings they hand to everything below. Nothing reads its configuration from the environment. |
+| `src/app/` | What the commands need around a model: options, terminal, downloads, updates, the calibration search. |
+| `src/server/` | The HTTP server, the chat page, MCP servers and the command sandbox. |
+| `src/engine/` | The shared path of every model: loading, sampling, scheduling, slots, splits, K/V reuse and drafts. |
+| `src/models/<model>/` | What one architecture adds to it: an `Arch` (load, template, reply format) and a `Model` (forward). |
+| `src/experts/` | Routed experts between VRAM, RAM and disk: caches, usage ranking, the CPU/GPU split. |
+| `src/tensor/` | Matrices on the CPU, a GPU or several, and the layer maths the models share. |
+| `src/backend/` | The GPU backends (`cuda/`, `hip/`, `vulkan/`) behind one trait. |
+| `src/cpu/` | The CPU kernels: maths, experts, attention. |
+| `src/files/`, `src/quant/` | Model files and their weight formats. |
+| `src/text/`, `src/vision/` | Tokens, chat templates, grammars and sampling; images. |
 
 To add an architecture, implement `engine::Arch` and `engine::Model` and list it in `with_arch!`.
 

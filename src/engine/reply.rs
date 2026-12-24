@@ -1,5 +1,5 @@
 //! Reply tokens to text: bytes to characters, and characters to reasoning, answer and tool calls.
-use crate::tokenizer::Tokenizer;
+use crate::text::tokenizer::Tokenizer;
 
 /// What a piece of a reply belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]

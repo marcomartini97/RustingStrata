@@ -2,7 +2,7 @@
 //! and forks that run side by side, on the CPU and split over two cards. No model file is needed.
 mod common;
 use common::{forks_are_apart, goes_back_like_fresh, write_gguf};
-use rusting_strata::gguf::{Gguf, Value::{self, *}};
+use rusting_strata::files::gguf::{Gguf, Value::{self, *}};
 
 const N: u64 = 128;
 const VOCAB: u64 = 48;
@@ -60,9 +60,9 @@ fn glm() {
         ("hyper_connection.sinkhorn_iterations", U32(3)), ("expert_count", U32(4)), ("expert_used_count", U32(2)), ("expert_feed_forward_length", U32(64)), ("expert_shared_feed_forward_length", U32(64)), ("expert_shared_count", U32(1)),
         ("expert_weights_norm", U32(1)), ("expert_weights_scale", F32(1.0)), ("swiglu_clamp_exp", fs(&[10.0; 2])), ("swiglu_clamp_shexp", fs(&[10.0; 2])), ("expert_gating_func", U32(2))];
     let g = file("glm5-next", &keys, &Tensors::new().0);
-    let all = rusting_strata::glm::GlmConfig::from_gguf(&g).unwrap().expected_tensors();
+    let all = rusting_strata::models::glm::GlmConfig::from_gguf(&g).unwrap().expected_tensors();
     let g = file("glm5-next", &keys, &all);
-    check!(rusting_strata::glm::forward::GlmModel::new(&g));
+    check!(rusting_strata::models::glm::forward::GlmModel::new(&g));
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn gemma4() {
         t.ffn(il, true, N);
     }
     let g = file("gemma4", &keys, &t.0);
-    check!(rusting_strata::gemma4::forward::Gemma4Model::new(&g));
+    check!(rusting_strata::models::gemma4::forward::Gemma4Model::new(&g));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn hy4() {
     t.layer(1, &[("ffn_routed_down.weight", &[N, 64]), ("ffn_routed_up.weight", &[64, N]), ("indexer.attn_k.weight", &[N, 64]), ("indexer.k_norm.weight", &[64]), ("indexer_compressor_value.weight", &[64, 64]), ("indexer_compressor_gate.weight", &[64, 64]),
         ("indexer_compressor_ape.weight", &[64, 4]), ("indexer_compressor_norm.weight", &[64]), ("indexer.attn_q_b.weight", &[64, 128]), ("indexer.proj.weight", &[N, 2])]);
     let g = file("hy_v4_flash", &keys, &t.0);
-    check!(rusting_strata::hy4::forward::Hy4Model::new(&g));
+    check!(rusting_strata::models::hy4::forward::Hy4Model::new(&g));
 }
 
 #[test]
@@ -115,12 +115,12 @@ fn kolibri() {
         t.ffn(il, il == 0, N);
     }
     let g = file("kolibri1", &keys, &t.0);
-    check!(rusting_strata::kolibri::forward::KolibriModel::new(&g));
+    check!(rusting_strata::models::kolibri::forward::KolibriModel::new(&g));
 }
 
 #[test]
 fn gigachat4() {
-    let arch = rusting_strata::gigachat4::ARCH;
+    let arch = rusting_strata::models::gigachat4::ARCH;
     let keys = [("block_count", U32(2)), ("embedding_length", U32(128)), ("context_length", U32(512)), ("attention.recurrent_layers", us(&[1, 0])), ("expert_gating_func", U32(2)), ("expert_shared_count", U32(1)), ("attention.head_count_kv", U32(1)),
         ("attention.key_length_mla", U32(96)), ("attention.value_length_mla", U32(64)), ("attention.kv_lora_rank", U32(64)), ("rope.dimension_count", U32(32)), ("attention.key_length", U32(96)), ("attention.value_length", U32(64)),
         ("attention.layer_norm_rms_epsilon", F32(1e-5)), ("attention.head_count", U32(2)), ("attention.q_lora_rank", U32(64)), ("rope.freq_base", F32(1e4)), ("attention.indexer.head_count", U32(2)), ("attention.indexer.key_length", U32(64)),
@@ -138,12 +138,12 @@ fn gigachat4() {
         ("attn_v_b.weight", &[64, 64, 2]), ("attn_output.weight", &[128, N]), ("indexer.attn_q_b.weight", &[64, 128]), ("indexer.attn_k.weight", &[N, 64]), ("indexer.k_norm.weight", &[64]), ("indexer.proj.weight", &[N, 2])]);
     for s in ["attn_q_a_norm", "attn_kv_a_norm"] { gated(&mut t, &format!("blk.1.{s}"), 64); }
     let g = file(arch, &keys, &t.0);
-    check!(rusting_strata::gigachat4::forward::GigaChat4Model::new(&g));
+    check!(rusting_strata::models::gigachat4::forward::GigaChat4Model::new(&g));
 }
 
 #[test]
 fn muse_glimmer() {
-    let arch = rusting_strata::muse_glimmer::ARCH;
+    let arch = rusting_strata::models::muse_glimmer::ARCH;
     let keys = [("block_count", U32(2)), ("embedding_length", U32(128)), ("feed_forward_length", U32(192)), ("context_length", U32(512)), ("attention.sliding_window_pattern", us(&[1, 0])), ("attention.head_count", U32(4)), ("attention.head_count_kv", U32(2)),
         ("attention.key_length", U32(64)), ("attention.value_length", U32(64)), ("attention.layer_norm_rms_epsilon", F32(1e-5)), ("rope.freq_base", F32(1e4)), ("attention.sliding_window", U32(16))];
     let mut t = Tensors::new();
@@ -153,5 +153,5 @@ fn muse_glimmer() {
         t.ffn(il, true, N);
     }
     let g = file(arch, &keys, &t.0);
-    check!(rusting_strata::muse_glimmer::forward::MuseModel::new(&g));
+    check!(rusting_strata::models::muse_glimmer::forward::MuseModel::new(&g));
 }

@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn a_stand_in_refuses_memory_of_another_card() {
-        let card = |card| StandIn { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), card, of: 2 };
+        let card = |card| StandIn { be: crate::experts::slots::tests::copy_stub(|_, _| Ok(())), card, of: 2 };
         let (a, b) = (card(0), card(1));
         let at = 0x7000_0000_0000;
         a.owns(&Buf::new(at, 64, ()));

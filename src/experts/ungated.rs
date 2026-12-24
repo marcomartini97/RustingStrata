@@ -4,7 +4,7 @@
 //!
 //! A model says how large its experts are (`Shape`) and what it does with their weighted sum.
 use super::{Cache, Ids, Stack, Table, card, tune};
-use crate::{cpu_moe::iq_moe, deepseek::mat::{self, Mat}, ops, quant::GgmlType};
+use crate::{cpu::{moe::iq_moe, ops}, tensor::mat::{self, Mat}, quant::GgmlType};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex, atomic::AtomicU32};
 
@@ -26,7 +26,7 @@ pub(crate) struct Shape {
 /// `(16 tanh(x / 16))^2` where x is positive, else 0. `Backend::nemo_act` is the same on a GPU.
 pub(crate) fn activate(x: &mut [f32]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    crate::cpu_moe::mxfp4::activate_slice(x);
+    crate::cpu::moe::mxfp4::activate_slice(x);
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     for v in x { *v = if *v > 0. { (16. * (*v / 16.).tanh()).powi(2) } else { 0. }; }
 }
@@ -97,7 +97,7 @@ impl<'a> Experts<'a> {
 
     /// The CPU, or a copy to the GPU, is about to read these experts. One whose RAM was freed for its VRAM copy is read from the file again.
     pub fn need_ram(&self, experts: impl IntoIterator<Item = usize>) {
-        if !crate::weights::gave_back() { return; }
+        if !crate::files::weights::gave_back() { return; }
         let mut seen = vec![false; self.shape.n_expert];
         self.stack(0, 0).in_ram(experts.into_iter().filter(|&e| !std::mem::replace(&mut seen[e], true)), self.shape.n_expert).expect("experts freed from RAM");
     }
@@ -218,7 +218,7 @@ impl<'a> Experts<'a> {
             h.fetch(&data, &keep.repeat(2))
         });
         let copies = cached.as_ref().map(|(c, _)| Copies(c));
-        if from.all && self.mapped && host.is_none() && !crate::weights::preloaded() {
+        if from.all && self.mapped && host.is_none() && !crate::files::weights::preloaded() {
             runs().collect::<Vec<_>>().par_iter().for_each(|r| for m in [self.up, self.down] { m.prefetch_expert_whole(picks[r[0]].0, s.n_expert); });
         }
         if self.grouped(x, picks, order, copies.as_ref(), out) { return &out[..len]; }
@@ -259,14 +259,14 @@ impl<'a> Experts<'a> {
         return false;
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
         {
-            use crate::cpu_moe::Q8K;
+            use crate::cpu::moe::Q8K;
             use iq_moe::{MAX_JOB, Scratch, TILE};
             let s = &self.shape;
             // An input row is whole Q8_K blocks.
             const BLOCK: usize = 256;
             if x.len() < 2 * s.input || !s.input.is_multiple_of(BLOCK) || !iq_moe::supports_fused(self.up.ty) || !iq_moe::supports_fused(self.down.ty) { return false; }
             let blocks = s.input / BLOCK;
-            let q: Vec<_> = x.par_chunks_exact(BLOCK).with_min_len(24).map(crate::cpu_moe::quantize_q8k_block).collect();
+            let q: Vec<_> = x.par_chunks_exact(BLOCK).with_min_len(24).map(crate::cpu::moe::quantize_q8k_block).collect();
             // Split very hot experts evenly up to MAX_JOB, so that DRAM reads stay minimal without one thread left with a
             // long tail. Only the last job of an expert should pay for a partial SIMD tile.
             let cut = |run: usize| run.div_ceil(run.div_ceil(MAX_JOB)).next_multiple_of(TILE).min(MAX_JOB);
@@ -289,7 +289,7 @@ impl<'a> Experts<'a> {
 
     /// `grouped` for EXL3 experts. Short batches have too few jobs for that and split every matrix instead.
     fn grouped_exl3(&self, x: &[f32], picks: &[Pick], order: &[usize], cached: bool, out: &mut Vec<f32>) -> bool {
-        use crate::exl3::{ExpertScratch, expert};
+        use crate::quant::exl3::{ExpertScratch, expert};
         let s = &self.shape;
         // More tokens a job decode a tile less often; 48 hidden rows of 4096 floats are what an L2 of 1 MB holds.
         const TOKENS: usize = 48;
@@ -299,7 +299,7 @@ impl<'a> Experts<'a> {
         each_job(picks, order, s.output, cut, out, |jobs| SCRATCH.with_borrow_mut(|scratch| {
             while let Some(job) = jobs() {
                 let [up, down] = self.get(picks[job.ids[0]].0);
-                let (Some(u), Some(d)) = (crate::gguf::exl3_slice(up.data), crate::gguf::exl3_slice(down.data)) else { return false };
+                let (Some(u), Some(d)) = (crate::files::gguf::exl3_slice(up.data), crate::files::gguf::exl3_slice(down.data)) else { return false };
                 let xs: Vec<_> = job.ids.iter().map(|&i| &x[i / s.n_used * s.input..][..s.input]).collect();
                 if !expert((u, up.data, up.scale), (d, down.data, down.scale), s.input, s.hidden, &xs, activate, scratch, job.out) { return false; }
             }
@@ -437,25 +437,7 @@ unsafe fn sigmoid16(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
             _mm512_max_ps(_mm512_sub_ps(_mm512_setzero_ps(), x), _mm512_set1_ps(-88.0)),
             _mm512_set1_ps(88.0),
         );
-        let n = _mm512_roundscale_ps::<0>(_mm512_mul_ps(z, _mm512_set1_ps(1.4426950408889634)));
-        let r = _mm512_fnmadd_ps(
-            n,
-            _mm512_set1_ps(1.428606765330187e-6),
-            _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125), z),
-        );
-        let mut p = _mm512_set1_ps(1.3888889e-3);
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.333333e-3));
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1666668e-2));
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666667e-1));
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-        let ni = _mm512_cvtps_epi32(n);
-        let pow2 = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
-            ni,
-            _mm512_set1_epi32(127),
-        )));
-        let e = _mm512_mul_ps(p, pow2);
+        let e = crate::cpu::moe::exp16(z);
         let den = _mm512_add_ps(_mm512_set1_ps(1.0), e);
         let r0 = _mm512_rcp14_ps(den);
         let inv = _mm512_mul_ps(r0, _mm512_fnmadd_ps(den, r0, _mm512_set1_ps(2.0)));
@@ -527,7 +509,7 @@ mod tests {
     fn a_split_covers_every_pick_once() {
         let shape = Shape { input: 256, hidden: 256, output: 256, n_expert: 8, n_used: 3, scale: 1.5, logit_bias: false };
         let ty = GgmlType::Q4K;
-        let w = crate::cpu_moe::fused::sample(ty, 256 * 8, 256);
+        let w = crate::cpu::moe::fused::sample(ty, 256 * 8, 256);
         let m = Mat { data: &w, ty, rows: 256 * 8, cols: 256, scale: 1., cpu: false, gpu: None, expert_stride: 0, nvfp4_scale_off: None };
         let x = Experts { shape, up: m, down: m, bias: vec![0.; 8], table: Table::new(8), mapped: false };
         { let mut t = x.table.lock().unwrap(); (t.exps[2], t.exps[7], t.loaded) = (Some([4, 5, 0]), Some([6, 7, 0]), 2); }

@@ -30,7 +30,7 @@ struct Source { start: usize, len: usize, direct: Option<File>, file: File }
 struct Pool { base: memmap2::MmapMut, slot: usize, count: usize }
 
 impl Drop for Pool {
-    fn drop(&mut self) { crate::weights::forget_anon(&self.base); }
+    fn drop(&mut self) { crate::files::weights::forget_anon(&self.base); }
 }
 
 /// The LRU of one pool: slot links, most recent at `head`.
@@ -169,7 +169,7 @@ impl Cache {
         if cached(from) == Some(true) {
             dst[..n].copy_from_slice(from);
             self.copied.fetch_add(n as u64, Relaxed);
-            crate::weights::drop_cached(from);
+            crate::files::weights::drop_cached(from);
         } else if read_all(src.direct.as_ref().unwrap_or(&src.file), dst, c.off as u64, src.len - c.off) {
             self.read.fetch_add(n as u64, Relaxed);
         } else {
@@ -193,7 +193,7 @@ impl std::ops::Deref for HostCache {
 /// Bytes of all live caches (`live`).
 static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Bytes of all live host expert caches, which other RAM users leave to them (`ngram_cache`).
+/// Bytes of all live host expert caches, which other RAM users leave to them (`models::qwen::ngram_table`).
 pub(crate) fn live() -> usize { LIVE.load(Relaxed) }
 
 impl Drop for HostCache {
@@ -242,10 +242,10 @@ pub(crate) type Copy<'m> = (&'m [u8], Option<&'m AtomicU32>);
 
 impl HostCache {
     /// `what` names the model in the log line.
-    pub(crate) fn for_model(g: &crate::gguf::Gguf, lens: &[usize], what: &str) -> Option<Self> {
-        if crate::weights::fits_ram() || lens.is_empty() { return None; }
+    pub(crate) fn for_model(g: &crate::files::gguf::Gguf, lens: &[usize], what: &str) -> Option<Self> {
+        if crate::files::weights::fits_ram() || lens.is_empty() { return None; }
         // Another live cache (a draft model's, or a model being replaced) has not touched all of its memory yet.
-        let bytes = (crate::weights::ram_budget()? as usize).saturating_sub(6 << 30).saturating_sub(LIVE.load(Relaxed));
+        let bytes = (crate::files::weights::ram_budget()? as usize).saturating_sub(6 << 30).saturating_sub(LIVE.load(Relaxed));
         // Too little RAM for a useful cache: keep the page cache path.
         if bytes < 1 << 30 { return None; }
         let cache = Self::new(g, lens, bytes)?;
@@ -256,7 +256,7 @@ impl HostCache {
 
     /// A cache of `bytes` for matrices of the given lengths, each class
     /// sized by its share of `lens` (one entry per matrix in the model).
-    pub(crate) fn new(g: &crate::gguf::Gguf, lens: &[usize], bytes: usize) -> Option<Self> {
+    pub(crate) fn new(g: &crate::files::gguf::Gguf, lens: &[usize], bytes: usize) -> Option<Self> {
         let mut sources = Vec::new();
         for (start, len, path) in g.file_spans() {
             let file = File::open(&path).ok()?;
@@ -276,7 +276,7 @@ impl HostCache {
             #[cfg(target_os = "linux")]
             let _ = base.advise(memmap2::Advice::HugePage);
             // `weights::cold` and `drop_cached` must not free these pages.
-            crate::weights::anon(&base, None);
+            crate::files::weights::anon(&base, None);
             pools.push(Pool { base, slot, count });
         }
         if pools.is_empty() { return None; }
@@ -466,7 +466,7 @@ fn read_all(f: &File, dst: &mut [u8], off: u64, left: usize) -> bool {
     let want = dst.len().min(left);
     let mut done = 0;
     while done < want {
-        match crate::gguf::read_at(f, &mut dst[done..], off + done as u64) {
+        match crate::files::gguf::read_at(f, &mut dst[done..], off + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}

@@ -1,5 +1,5 @@
 //! Gated by STRATA_DS_MODEL (path to shard 1 of DeepSeek-V4.1-Flash). Skips when unset.
-use rusting_strata::{deepseek::DsConfig, gguf::Gguf};
+use rusting_strata::{models::deepseek::DsConfig, files::gguf::Gguf};
 
 #[test]
 fn deepseek_config_and_tensors() {

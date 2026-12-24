@@ -2,7 +2,7 @@
 //! 12 cores; STRATA_TEST_GPU=cuda runs it on the GPU path.
 mod common;
 use rusting_strata::engine::kv::Sequence as _;
-use rusting_strata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
+use rusting_strata::{models::deepseek::forward::DsModel, files::gguf::Gguf, text::tokenizer::Tokenizer};
 
 #[test]
 fn first_token_after_france_prompt_is_paris() {

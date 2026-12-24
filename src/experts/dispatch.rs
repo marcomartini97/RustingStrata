@@ -1,7 +1,7 @@
 //! Schedule ungated experts for one sequence or for one token from each of several slots.
 //! A batch shares weight reads but counts as independent decodes in the usage cache.
 use super::{Cache, card, tune, ungated::{self, Experts, Pick, Reads, Shape}};
-use crate::{backend::{Backend, DeviceTimer}, deepseek::mat::dev};
+use crate::{backend::{Backend, DeviceTimer}, tensor::mat::dev};
 use anyhow::Result;
 use std::{sync::Mutex, time::Instant};
 
@@ -139,7 +139,7 @@ impl Dispatch {
         };
         let cpu = || x.add_rows(latent, picks, &split.cpu, reads, scratch, &mut y);
         let both = self.overlap && if self.batch { split.copied > 0 } else { work };
-        let ((any, ms, timer), cpu_secs) = crate::overlap::beside(both, gpu, cpu)?;
+        let ((any, ms, timer), cpu_secs) = crate::engine::overlap::beside(both, gpu, cpu)?;
         if let Some(t) = timer {
             self.timers.push((t, tune::Ran {
                 cpu_secs, cpu_work: split.cpu.len() as f32 * mib, gpu_secs: 0.,

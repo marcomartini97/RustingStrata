@@ -1,7 +1,7 @@
 //! Recursive Flint (GGUF arch `flint`): the metadata/array parsing and tokenizer. Set `STRATA_FLINT_MODEL` to a
 //! Flint GGUF to run these.
 
-use rusting_strata::{config::ModelConfig, gguf::Gguf, tokenizer::Tokenizer};
+use rusting_strata::{files::{config::ModelConfig, gguf::Gguf}, text::tokenizer::Tokenizer};
 
 fn flint_path() -> Option<std::path::PathBuf> {
     let Ok(p) = std::env::var("STRATA_FLINT_MODEL") else { eprintln!("SKIP: STRATA_FLINT_MODEL is not set"); return None };

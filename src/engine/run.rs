@@ -1,6 +1,6 @@
 //! `rustingstrata generate`, `chat` and `score`.
 use super::{Arch, Drafts, ExpertStats, Mark, Model, Opts, Part, Steer, Turn, Want, prompt::{Images, LOCAL_VIDEO, with_images}, reply::Sink, steer::{Decoder, Took}};
-use crate::{chat::Msg, gguf::Gguf, tokenizer::Tokenizer};
+use crate::{text::{chat::Msg, tokenizer::Tokenizer}, files::gguf::Gguf};
 use anyhow::{Result, ensure};
 use std::{io::{BufRead, Write}, path::PathBuf, time::Instant};
 
@@ -55,7 +55,7 @@ pub(crate) fn read_part<M: Model>(m: &mut M, w: &Want, pos: usize, chunk: usize)
 /// Makes the sequence the prompt `w`, from what it holds of it. Returns the logits.
 fn read<M: Model>(m: &mut M, w: &Want) -> Result<Vec<f32>> {
     let (mut pos, ready) = m.open(w)?;
-    crate::term::add_prefill_total(w.prompt.ids.len() - pos);
+    crate::app::term::add_prefill_total(w.prompt.ids.len() - pos);
     if let Some(l) = ready { return Ok(l); }
     m.mark(Mark::Start)?;
     loop {
@@ -82,7 +82,7 @@ fn say_reply(m: &impl Model, prompt: usize, read_s: f64, n: usize, reply_s: f64,
         s += &format!(", expert hit rate {:.1}%", 100.0 * h as f64 / (h + k) as f64);
     }
     let d0 = was.1.map_or((0, 0), |d| (d.1, d.2));
-    s += &crate::serve::format_drafts_suffix(m.drafts().and_then(|(k, p, a)| crate::serve::draft_delta(k, d0, (p, a))));
+    s += &crate::server::http::format_drafts_suffix(m.drafts().and_then(|(k, p, a)| crate::server::http::draft_delta(k, d0, (p, a))));
     crate::say!("{s}");
 }
 
@@ -164,7 +164,7 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, with: Attached,
     let reserve = n.min(ctx / 4).max(1);
     let mut unread = None;
     loop {
-        print!("{}", crate::term::prompt());
+        print!("{}", crate::app::term::prompt());
         std::io::stdout().flush()?;
         let mut line = String::new();
         if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
@@ -172,7 +172,7 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, with: Attached,
         if line.is_empty() { continue; }
         let mut msg = Msg::new("user", line);
         if history.len() == first {
-            msg.content = with.place(line, crate::chat::IMAGE_MARK);
+            msg.content = with.place(line, crate::text::chat::IMAGE_MARK);
             msg.images = with.sources();
         }
         history.push(msg);
@@ -182,7 +182,7 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, with: Attached,
             // The model may have written the end of its turn itself; a last token it has not read goes first.
             if let Some(t) = unread { p.ids.insert(0, t); } else if m.toks().last() == p.ids.first() { p.ids.remove(0); }
             if m.toks().len() + p.ids.len() + reserve <= ctx {
-                let logits = { crate::term::add_prefill_total(p.ids.len()); m.prefill(&p.ids, Default::default())? };
+                let logits = { crate::app::term::add_prefill_total(p.ids.len()); m.prefill(&p.ids, Default::default())? };
                 let open = a.opens_think(text, &history);
                 unread = reply(&mut m, &a, &tok, &eos, &mut o, logits, open, n, &mut history)?;
                 continue;
@@ -198,7 +198,7 @@ pub fn chat<A: Arch>(g: &Gguf, system: Option<String>, n: usize, with: Attached,
             if p.ids.len() + reserve <= ctx {
                 let (sys, keep) = a.stable(&t)?;
                 let mark = |s: &str| -> Result<usize> {
-                    let k = s.matches(crate::chat::IMAGE_MARK).count();
+                    let k = s.matches(crate::text::chat::IMAGE_MARK).count();
                     Ok(if s.is_empty() { 0 } else { p.starts_with(&enc.ids(&a, &tok, s, &sources[..k], usize::MAX / 2)?) })
                 };
                 let keep = if keep.is_empty() { p.ids.len() } else { mark(&keep)? };
@@ -229,7 +229,7 @@ fn reply<A: Arch>(m: &mut A::Model<'_>, a: &A, tok: &Tokenizer, eos: &[u32], o: 
     steer.think_open = open;
     // The penalties count this reply only.
     let mut d = Decoder::new(a, tok, o.sampler.clone(), steer, eos.to_vec());
-    let (mut last, mut answer, color) = (Part::Text, String::new(), crate::term::out());
+    let (mut last, mut answer, color) = (Part::Text, String::new(), crate::app::term::out());
     let mut out = |p: Part, s: &str| {
         if p != last {
             print!("{}", match (last, p) {
@@ -256,7 +256,7 @@ fn reply<A: Arch>(m: &mut A::Model<'_>, a: &A, tok: &Tokenizer, eos: &[u32], o: 
 
 /// Reads a greedy reply of `n` tokens, past any end token, for `bench`.
 pub fn greedy<M: Model>(m: &mut M, tok: &Tokenizer, logits: Vec<f32>, n: usize) -> Result<usize> {
-    let mut d = Decoder::raw(crate::ops::Sampler::greedy(), vec![]);
+    let mut d = Decoder::raw(crate::cpu::ops::Sampler::greedy(), vec![]);
     if let Some(t) = decode(m, tok, &mut d, logits, n, &mut |_, _| true)?.unread { m.step(t)?; }
     Ok(d.n)
 }

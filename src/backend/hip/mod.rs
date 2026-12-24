@@ -1,0 +1,1980 @@
+//! HIP (ROCm) backend: the same `kernels.cu` as `cuda`, with `STRATA_HIP` selecting its portable code paths, compiled
+//! at run time by hiprtc for the device's `gfx` target and launched through the HIP runtime loaded by name (see
+//! `ffi` and `compat.h`). No ROCm headers, no `hipcc`, no C++ build step: `cargo build --release` and `--backend hip`.
+//!
+//! The device side is one source: `kernels.cu` keeps its CUDA paths behind `#if !STRATA_HIP`, and `compat.h` supplies
+//! what CUDA's headers give it for free. On RDNA the kernel is compiled as wave32 (lane = threadIdx.x & 31), which is
+//! the assumption the source already makes about a warp.
+//!
+//! Status: the host layer and the wave32 device build are in place; ops are being wired up one family at a time
+//! against the CPU reference (`cargo test --release hip`). Everything not yet ported returns an error naming the op,
+//! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
+
+use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, MOE_GATE_X, SAME_X};
+use crate::backend::cuda::{AMAX_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, GEMV_BLOCK};
+use crate::quant::GgmlType;
+use anyhow::{Context, bail};
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// `--profile`: wall time of every kernel launch (the stream is drained before and after it), summed by kernel
+/// name and launch shape and printed once, when the first `Gpu` drops (the table is all devices'). Debugging only: no
+/// graphs, and every launch waits.
+static KPROF: LazyLock<bool> = LazyLock::new(|| crate::settings::get().profile_kernels);
+static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn kprof_dump() {
+    // Taken out, so the next device to drop finds it empty and does not print the same table again.
+    let t = std::mem::take(&mut *KPROF_T.lock().unwrap());
+    if t.is_empty() { return; }
+    let mut v: Vec<_> = t.iter().collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let tot: f64 = v.iter().map(|e| e.1.0).sum();
+    eprintln!("kprof: {:<44} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
+    // Every row, not the top 30 as on CUDA: after a long prefill the decode kernels would all fall below the cut.
+    for (n, (ms, c)) in v.iter() {
+        eprintln!("kprof: {:<44} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
+    }
+    eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
+}
+
+/// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
+static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+// The device the calling thread has selected: `hipSetDevice` is per-thread, so a worker thread that never selected
+// the card runs its calls against device 0, where this card's streams, buffers and graphs are unknown.
+thread_local! {
+    static CURRENT_DEV: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+}
+
+mod ffi;
+
+pub struct Gpu {
+    /// The runtime, shared with every allocation and graph so none of them outlives the library that frees it.
+    hip: Arc<ffi::Hip>,
+    device: usize,
+    stream: ffi::Stream,
+    /// The copy queue of `htod_side`, and the events its marks are recorded in (reused round robin: a wait already
+    /// queued keeps the record it saw).
+    side: ffi::Stream,
+    marks: Vec<Event>,
+    next_mark: std::sync::atomic::AtomicUsize,
+    /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
+    /// directly, and `host_ptr` hands kernels the device address.
+    pinned: std::sync::RwLock<Vec<(usize, usize, u64, bool)>>,
+    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
+    beside: std::sync::atomic::AtomicBool,
+    /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
+    beside_lag: Mutex<Option<usize>>,
+    /// The queue of `copy_beside`, the flag that routes `htod` to it inside one, and the event
+    /// `copy_join` waits on: its own, not a ring mark, because the mixer's marks between the two could wrap the ring
+    /// and re-record the slot at an earlier point than the copies.
+    copyq: ffi::Stream,
+    copying: std::sync::atomic::AtomicBool,
+    copy_ev: Event,
+    copy_pending: std::sync::atomic::AtomicBool,
+    /// The loaded kernels: `fns` point into it.
+    module: ffi::Module,
+    fns: HashMap<String, ffi::Func>,
+    /// "gfx1201": the target hiprtc compiled for.
+    arch: String,
+    /// `--kv q8` (the kernels were compiled with `KV_MODE` 0 or 1; HIP has no q4/q2 cache rows).
+    /// (0 = f16, 1 = q8, 2 = q4, 3 = q2, 4 = turbo4, 5 = turbo3, 6 = turbo2).
+    pub kv_mode: u32,
+    pub kv_k_mode: u32,
+    pub kv_v_mode: u32,
+    /// The Inkling 2 kernel-choice flags, read once at creation.
+    flags: crate::backend::cuda::InkFlags,
+    /// The card's PCI address ("0000:0c:00.0"), read once: `mem_info` finds the card's sysfs entry by it.
+    pci: Option<String>,
+    /// Opt-in shared memory per block on this device (64 KiB on RDNA).
+    max_smem: usize,
+    /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
+    margin: std::sync::atomic::AtomicUsize,
+    /// What `alloc`'s buffers gave back lately, which the driver's counter still shows as used (`mem_info`).
+    freed: Arc<RecentFrees>,
+    /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
+    sms: usize,
+    /// `mla_attn_wmma` exists: the card has matrix cores.
+    mla_wmma: bool,
+    /// `argmax_rows` partials.
+    am: Buf,
+    /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
+    /// rows. Made zeroed with the backend, because a step cannot allocate while its graph records, and the kernels
+    /// rely on the histograms in it being zero between calls (`qsa_sel_write` clears them again).
+    qsel: Buf,
+    /// Recorded graphs by `Backend::graph` key.
+    graphs: Mutex<HashMap<u64, Graph>>,
+    /// Set when a capture or instantiate on this device failed for want of memory: captures are then skipped here and
+    /// every forward runs its ops directly. Per device, so one card's out-of-memory does not cost the others their
+    /// graphs.
+    graph_failed: std::sync::atomic::AtomicBool,
+    /// Rope frequency tables, `base` and `n_rot` to the device buffer that holds them.
+    fr: Mutex<(HashMap<(u32, usize), Buf>, Vec<(f32, usize)>)>,
+    /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
+    /// region while the card reads the previous one (expert streaming in prefill).
+    staging: Mutex<Staging>,
+    blas: Option<ffi::Blas>,
+    att_kv: std::cell::RefCell<Option<Buf>>,
+    att_q: std::cell::RefCell<Option<Buf>>,
+    att_s: std::cell::RefCell<Option<Buf>>,
+    att_inv: std::cell::RefCell<Option<Buf>>,
+    blas_w: std::cell::RefCell<Option<Buf>>,
+    blas_x: std::cell::RefCell<Option<Buf>>,
+    blas_y: std::cell::RefCell<Option<Buf>>,
+    blas_idx: std::cell::RefCell<Option<(Buf, *mut u64, usize)>>,
+    moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
+    /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
+    /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
+    q8: Mutex<(Buf, Option<[u64; 4]>)>,
+    /// The same for the routed experts' gate and up (`MOE_GATE_X`): their down GEMMs quantize other rows into `q8` in
+    /// between, which would otherwise make every step quantize the layer's input again. As on CUDA (`moe_gate_q8`).
+    q8_gate: Mutex<(Buf, Option<[u64; 4]>)>,
+}
+
+// The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
+// requires `Send`: transfers, launches and synchronization may come from any thread.
+unsafe impl Send for Gpu {}
+
+struct Graph {
+    exec: ffi::GraphExec,
+    graph: ffi::Graph,
+    hip: Arc<ffi::Hip>,
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        unsafe {
+            (self.hip.graph_exec_destroy)(self.exec);
+            (self.hip.graph_destroy)(self.graph);
+        }
+    }
+}
+
+/// One launch: grid and block dimensions and the dynamic shared memory the kernel asks for.
+#[derive(Clone, Copy)]
+pub struct LaunchConfig {
+    pub grid_dim: (u32, u32, u32),
+    pub block_dim: (u32, u32, u32),
+    pub shared_mem_bytes: u32,
+}
+
+pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: smem }
+}
+
+/// Launch kernel `$name` with `cfg`. Every argument is evaluated into a local, so `hipModuleLaunchKernel` reads it
+/// from a live address; the type of the expression gives the parameter width, as the kernel's signature expects.
+macro_rules! launch {
+    ($g:expr, $name:expr, $cfg:expr, $($a:expr),* $(,)?) => {{
+        let c = $cfg;
+        $g.launch(&$name, c, &mut [ $(&mut { $a } as &mut dyn Any),* ])
+            .with_context(|| format!("launch {}", $name))?;
+    }};
+}
+
+/// `kernels.cu` assembled for hiprtc: the compatibility layer, the quant tables, the compile-time switches, the file.
+fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
+    use crate::quant::tables::*;
+    let join = |v: Vec<String>| v.join(",");
+    // `STRATA_HIP_DPP=0` keeps `__shfl_xor` (ds_bpermute) for the xor shuffles; the define is in the source, so the cache key sees it.
+    let dpp = "";
+    format!(
+        "{}{}\n\
+         __device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
+         __device__ const unsigned long long iq2xxs_grid[256] = {{{}}};\n\
+         __device__ const unsigned long long iq2s_grid[1024] = {{{}}};\n\
+         __device__ const unsigned long long iq1s_grid[2048] = {{{}}};\n\
+         __device__ const unsigned int iq3xxs_grid[256] = {{{}}};\n\
+         __device__ const unsigned int iq3s_grid[512] = {{{}}};\n\
+         __device__ const unsigned char ksigns_iq2xs[128] = {{{}}};\n\
+         __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
+         __device__ const float tq_lut[4096] = {{{}}};\n\
+         #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
+         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n#define MMA_AMD {}\n\
+         #define FA_BQ {}\n#define FA_BK {}\n{}",
+        dpp,
+        include_str!("compat.h"),
+        join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(IQ2S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(IQ1S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(IQ3XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(IQ3S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
+        join(KSIGNS_IQ2XS.iter().map(|v| v.to_string()).collect()),
+        join(KVALUES_IQ4NL.iter().map(|v| v.to_string()).collect()),
+        join(crate::quant::TQ_LUT.iter().flatten().map(|v| format!("{v:e}f")).collect()),
+        crate::backend::cuda::llama_numerics() as u8,
+        k_mode as u8,
+        k_mode as u8,
+        v_mode as u8,
+        crate::backend::cuda::tq_bits(k_mode),
+        crate::backend::cuda::tq_bits(v_mode),
+        hip_wmma as u8,
+        GEMM_BM,
+        crate::backend::cuda::GEMM_BK,
+        0,
+        1,
+        crate::backend::cuda::FA_BQ,
+        crate::backend::cuda::FA_BK,
+        include_str!("../cuda/kernels.cu"),
+    )
+}
+
+/// Cache key for a compiled code object: the source, the target, the hiprtc version and the code generation options.
+fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (src, arch, rtc, ffi::CODEGEN_OPTS).hash(&mut h);
+    h.finish()
+}
+
+fn turbo(mode: u32) -> bool {
+    mode >= 4 && mode < 7
+}
+
+impl Gpu {
+    /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
+    /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
+    /// other processes hold. Allocations under 1 MiB are not checked: they are short-lived scratch, and a check costs
+    /// a `hipMemGetInfo` and a sysfs read. Shared by `Backend::alloc` and the lazily grown scratch buffers.
+    fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
+        if margin > 0 && bytes >= 1 << 20 {
+            let (free, _) = self.mem_info()?;
+            crate::backend::check_margin(bytes, free, margin)?;
+        }
+        Ok(())
+    }
+
+
+    fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
+        let mut b = cell.borrow_mut();
+        if b.as_ref().map(|buf| buf.len() < bytes).unwrap_or(true) {
+            *b = None;
+            *b = Some(self.alloc(bytes)?);
+        }
+        Ok(b.as_ref().unwrap().addr())
+    }
+
+    fn gemm_grouped_blas(&self, ty: GgmlType, rows: usize, cols: usize, tiles_host: &[u64],
+                         x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let mut ex: Vec<(u64, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i * 2 < tiles_host.len() {
+            let (w, m0) = (tiles_host[2 * i], (tiles_host[2 * i + 1] as u32) as usize);
+            let mut cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+            i += 1;
+            while i * 2 < tiles_host.len() && tiles_host[2 * i] == w && (tiles_host[2 * i + 1] as u32) as usize == m0 + cnt {
+                cnt += (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+                i += 1;
+            }
+            if cnt > 0 { ex.push((w, m0, cnt)); }
+        }
+        let worst = ex.iter().map(|e| (e.2 + 15) / 16).sum::<usize>();
+        if ex.len() >= 2 && worst <= MOE_ITEMS_MAX && blas.gemm_batched.is_some() {
+            return self.moe_rounds(blas, ty, rows, cols, &ex, x, x_stride, xrow, y, y_stride, act);
+        }
+        let slot = rows * cols;
+        let most = ex.iter().map(|e| e.2).max().unwrap_or(1);
+        let w_buf = self.blas_buf(&self.blas_w, slot * 2)?;
+        let xp = self.blas_buf(&self.blas_x, most * cols * 2)?;
+        let yp = self.blas_buf(&self.blas_y, most * rows * 4)?;
+        for (i, &(w, m0, cnt)) in ex.iter().enumerate() {
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
+                launch!(g, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
+                if act == 0 {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
+                                         0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
+                } else {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
+                    launch!(g, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
+                            yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+                }
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn moe_idx(&self, items: &[(u64, usize, usize, usize)]) -> anyhow::Result<u64> {
+        const WORDS: usize = 3 * MOE_ITEMS_MAX;
+        const SLOTS: usize = 128;
+        if self.blas_idx.borrow().is_none() {
+            let (buf, host) = self.host_mailbox(WORDS * SLOTS * 2)?;
+            *self.blas_idx.borrow_mut() = Some((buf, host as *mut u64, 0));
+        }
+        let mut b = self.blas_idx.borrow_mut();
+        let (buf, host, next) = b.as_mut().unwrap();
+        if *next == SLOTS { self.sync()?; *next = 0; }
+        let n = items.len();
+        let p = unsafe { host.add(*next * WORDS) };
+        for (i, &(w, m0, cnt, _)) in items.iter().enumerate() {
+            unsafe { *p.add(i) = w; *p.add(n + i) = m0 as u64; *p.add(2 * n + i) = cnt as u64; }
+        }
+        *next += 1;
+        Ok(buf.addr() + ((*next - 1) * WORDS * 8) as u64)
+    }
+
+    fn moe_sizes(rows: usize, cols: usize) -> &'static [(usize, f32)] {
+        if rows < cols {
+            &[(16, 9.8), (32, 15.9), (48, 27.1), (64, 29.1), (96, 40.6), (384, 47.7), (448, 48.0), (512, 47.0), (768, 70.2), (1536, 123.4)]
+        } else {
+            &[(16, 14.3), (32, 16.1), (48, 18.8), (64, 21.8), (192, 20.5), (256, 22.1), (384, 31.5), (640, 47.4), (1024, 71.4)]
+        }
+    }
+
+    fn moe_plan(&self, rows: usize, cols: usize, cnt: usize) -> Vec<u32> {
+        let sizes = Self::moe_sizes(rows, cols);
+        let mut cell = self.moe_plan.borrow_mut();
+        let entry = match cell.as_mut() {
+            Some(e) if e.0 == rows && e.1 == cols => e,
+            _ => { *cell = Some((rows, cols, vec![0], vec![0.0])); cell.as_mut().unwrap() }
+        };
+        let (_, _, plan, cost) = entry;
+        for c in cost.len()..=cnt {
+            let (mut best, mut take) = (f32::INFINITY, sizes[0].0 as u32);
+            for &(s, k) in sizes {
+                let total = k + MOE_ITEM_US + if s < c { cost[c - s] } else { 0.0 };
+                if total < best { (best, take) = (total, s as u32); }
+            }
+            cost.push(best);
+            plan.push(take);
+        }
+        plan.clone()
+    }
+
+    fn moe_rounds(&self, blas: &ffi::Blas, ty: GgmlType, rows: usize, cols: usize, ex: &[(u64, usize, usize)],
+                  x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let plan = self.moe_plan(rows, cols, ex.iter().map(|e| e.2).max().unwrap_or(1));
+        let mut items: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ex.len() * 2);
+        for &(w, m0, cnt) in ex {
+            let (mut m0, mut c) = (m0, cnt);
+            while c > 0 {
+                let s = (plan[c] as usize).min(c);
+                items.push((w, m0, s, plan[c] as usize));
+                m0 += s;
+                c -= s;
+            }
+        }
+        items.sort_by_key(|it| it.3);
+        let n = items.len();
+        anyhow::ensure!(n <= MOE_ITEMS_MAX, "moe_rounds: {n} items");
+        if *MOE_STATS && MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 < 6 {
+            let mut counts: Vec<usize> = ex.iter().map(|e| e.2).collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let slots: usize = ex.iter().map(|e| e.2).sum();
+            let us: f32 = items.iter().map(|it| Self::moe_sizes(rows, cols).iter().find(|s| s.0 == it.3).unwrap().1 + MOE_ITEM_US).sum();
+            crate::say!("moe stats: {rows}x{cols} experts={} slots={} items={} padded={} about {us:.0} us; top {:?}",
+                        ex.len(), slots, n, items.iter().map(|it| it.3).sum::<usize>(), &counts[..counts.len().min(16)]);
+        }
+        let idx = self.moe_idx(&items)?;
+        let (wp, m0p, cntp) = (idx, idx + (8 * n) as u64, idx + (16 * n) as u64);
+        let w_items = (BLAS_W_BYTES / (rows * cols * 2)).max(1);
+        let b_max = MOE_BATCH.min(n).min(w_items);
+        let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
+        let round = |i: usize| {
+            let p = items[i].3;
+            let mut b = 1;
+            while i + b < n && b < b_max && items[i + b].3 == p && b < row_cap / p { b += 1; }
+            (b, p)
+        };
+        let (mut x_cap, mut c_cap) = (0usize, 0usize);
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            x_cap = x_cap.max(b * p * cols * 2);
+            c_cap = c_cap.max(b * p * rows * 2);
+            i += b;
+        }
+        let w_buf = self.blas_buf(&self.blas_w, b_max * rows * cols * 2)?;
+        let xp = self.blas_buf(&self.blas_x, x_cap)?;
+        let c = self.blas_buf(&self.blas_y, c_cap)?;
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
+                        wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
+                launch!(g, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+                blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
+                                          xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                launch!(g, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                        c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+            i += b;
+        }
+        Ok(())
+    }
+    fn gemm_dense_blas(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, cols) = (w.rows, w.cols);
+        let w16 = self.blas_buf(&self.blas_w, rows * cols * 2)?;
+        launch!(self, &kname("dequant_h", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, w16, cols as i32, w.scale);
+        let step_cap = (BLAS_W_BYTES / (2 * rows.max(cols).max(1))).max(1);
+        let step = (if rows >= 4096 && n > 4096 { 4096 } else { n }).min(step_cap);
+        let x16 = self.blas_buf(&self.blas_x, step * cols * 2)?;
+        let c16 = self.blas_buf(&self.blas_y, step * rows * 2)?;
+        for n0 in (0..n).step_by(step) {
+            let b = step.min(n - n0);
+            let done = (|| -> anyhow::Result<()> {
+                launch!(self, "x_to_h", cfg(((b * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                        x + (4 * n0 * x_stride) as u64, x_stride as i32, cols as i32, (b * cols) as i32, x16);
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, b, cols, 1.0, w16, cols, x16, cols, 0.0, c16, rows)?;
+                launch!(self, "blas_scatter_d", cfg(((b * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                        c16, y + (4 * n0 * y_stride) as u64, y_stride as i32, rows as i32, act, (b * rows) as i32);
+                Ok(())
+            })();
+            if let Err(e) = done {
+                if n0 > 0 { DENSE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let kv_bytes = rows * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_h", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0), q, q16, (t * nh * hd) as i32, scale);
+        let qb = (ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, ATT_QB).min(t).max(1);
+        let s = self.blas_buf(&self.att_s, nh * qb * ((pos + t + 7) & !7) * 2)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 4)?;
+        for q0 in (0..t).step_by(qb) {
+            let (b, l) = (qb.min(t - q0), pos + q0 + qb.min(t - q0));
+            let lp = (l + 7) & !7;
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, l, b, hd, 1.0,
+                                     k16 + ((h / (nh / nkv)) * hd * 2) as u64, n, q16 + ((q0 * nh + h) * hd * 2) as u64, nh * hd,
+                                     0.0, sh, lp)?;
+            }
+            launch!(self, "att_softmax", cfg(((b * nh).div_ceil(8) as u32, 1), 256, 0),
+                    s, inv + (q0 * nh * 4) as u64, qb as i32, lp as i32, pos as i32, q0 as i32, nh as i32, (b * nh) as i32,
+                    qm, mw as i32);
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, b, l, 1.0,
+                                     v16 + ((h / (nh / nkv)) * hd * 2) as u64, n, sh, lp, 0.0,
+                                     out + ((q0 * nh + h) * hd * 4) as u64, nh * hd)?;
+            }
+            launch!(self, "att_scale", cfg(((b * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                    out + (q0 * nh * hd * 4) as u64, inv + (q0 * nh * 4) as u64,
+                    if qg == 0 { 0 } else { qg + (q0 * nh * 2 * hd * 4) as u64 },
+                    nh as i32, hd as i32, (b * nh * hd) as i32);
+        }
+        Ok(())
+    }
+    pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        let (kv_k_mode, kv_v_mode) = (crate::backend::cuda::kv_k_mode(), crate::backend::cuda::kv_v_mode());
+        anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::backend::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
+        let hip = ffi::Hip::open()?;
+        hip.check(unsafe { (hip.init)(0) }, "hipInit")
+            .map_err(|e| anyhow::anyhow!("{e} (check that `rocminfo` lists the card and that this user can open /dev/kfd)"))?;
+        let n = {
+            let mut n = 0;
+            hip.check(unsafe { (hip.device_count)(&mut n) }, "hipGetDeviceCount")?;
+            n as usize
+        };
+        anyhow::ensure!(device < n, "HIP device {device}: {n} device(s) present");
+        hip.check(unsafe { (hip.set_device)(device as i32) }, "hipSetDevice")?;
+        CURRENT_DEV.with(|c| c.set(device as i32));
+        // On an APU the spinning core shares the package's power and thermal budget with the GPU.
+        let arch = hip.arch(device as i32)?;
+        let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
+        let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
+        anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        // The dense GEMV sizes its launch by the CU count; fall back to 64 (the RX 9070 XT's) if it cannot be read.
+        // RDNA (gfx10-12) runs in WGP mode and reports WGPs, two CUs each: the RX 9070 XT reports 32 for its 64 CUs.
+        let per_mp = if ["gfx10", "gfx11", "gfx12"].iter().any(|p| arch.starts_with(p)) { 2 } else { 1 };
+        let n_cu = match hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32) {
+            Ok(n) if n > 0 => per_mp * n as usize,
+            _ => { crate::say!("hip: warning: cannot read the device's CU count, using 64"); 64 }
+        };
+        // By device index, not one for the process: a second card with another CU count sizes its own launches.
+        {
+            let mut cus = N_CU.write().unwrap();
+            if cus.len() <= device { cus.resize(device + 1, 64) }
+            cus[device] = n_cu;
+        }
+        // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
+        // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
+        let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
+        if max_smem < (16 << 10) {
+            max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK, device as i32).unwrap_or(16 << 10) as usize;
+        }
+        anyhow::ensure!(max_smem >= (16 << 10), "HIP device reports {max_smem} B of shared memory a block");
+        let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
+        let (maj, min) = rtc.version();
+        let tag = format!("{maj}.{min}");
+        crate::say!("hip: {} ({arch}, wave{wave}, {} B shared memory a block)",
+                  hip.device_name(device as i32), max_smem);
+        // Read once: the same value compiles the kernels and picks the WMMA-only launches.
+        let src = source(kv_k_mode, kv_v_mode, true);
+        let obj = compile_cached(rtc, &src, &arch, &tag)?;
+        let mut stream: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
+        let mut side: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
+        let mut copyq: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut copyq, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(copy)")?;
+        let copy_ev = Event::new(&hip)?;
+        let marks = (0..MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
+        let mut module: ffi::Module = std::ptr::null_mut();
+        crate::say!("hip: loading kernels for {arch} with hipModuleLoadData (hiprtc {tag})");
+        hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
+        let mut fns = HashMap::new();
+        for name in kernel_names() {
+            let c = std::ffi::CString::new(name.clone())?;
+            let mut f: ffi::Func = std::ptr::null_mut();
+            hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"))?;
+            // The kernels ask for up to 49 KiB of dynamic shared memory, more than HIP allows by default. The ceiling
+            // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
+            // here, so an over-ask is halved instead of failing the backend.
+            if let Some((_, need)) = dyn_shmem_need(&name) {
+                // An `attn_prefill_{hd}` launch asks for more here than on CUDA (`attn_prefill_smem_hip`). With CUDA's
+                // size as the limit, head_dim 64 and 128 were refused as an invalid argument; 256 passed because its
+                // CUDA size is already above the device ceiling.
+                let need = name.strip_prefix("attn_prefill_").and_then(|hd| hd.parse().ok()).map_or(need, attn_prefill_smem_hip);
+                let mut want = need.min(max_smem);
+                loop {
+                    let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
+                    if r == ffi::HIP_SUCCESS { break }
+                    if want < 8192 {
+                        bail!("hipFuncSetAttribute({name}, {want}): {}", hip.err(r));
+                    }
+                    want /= 2;
+                }
+            }
+            fns.insert(name, f);
+        }
+        // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
+        let am_buf = alloc_raw(&hip, None, 64 * AMAX_PARTS * 8)?;
+        let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
+        hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
+        // Pinned ring for large host-to-device copies.
+        let mut host: *mut c_void = std::ptr::null_mut();
+        hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
+        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
+        let pci = hip.pci_bus_id(device as i32);
+        let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
+        let wm = wmma_arch(&arch);
+        let mla_wmma = wm;
+        let q8 = alloc_raw(&hip, None, 1)?;
+        let q8_gate = alloc_raw(&hip, None, 1)?;
+        let rdna2 = arch.starts_with("gfx103");
+        let blas = rdna2.then(|| ffi::Blas::open().ok()).flatten()
+            .filter(|b| b.set_stream(stream).is_ok());
+        if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, am: am_buf, qsel,
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
+    }
+
+    pub fn arch(&self) -> &str { &self.arch }
+
+    /// Select this card on the calling thread: `Gpu::new` selected it only on its own, and every other thread
+    /// (the rayon workers among them) starts on device 0. A thread-local read on the hot path, one runtime call
+    /// per thread.
+    fn use_dev(&self) {
+        CURRENT_DEV.with(|c| {
+            let d = self.device as i32;
+            if c.get() != d && unsafe { (self.hip.set_device)(d) } == ffi::HIP_SUCCESS { c.set(d); }
+        });
+    }
+
+    /// Launch kernel `name` with `cfg`; `args` are the kernel parameters, in order, read from the given addresses.
+    pub fn launch(&self, name: &str, c: LaunchConfig, args: &mut [&mut dyn Any]) -> anyhow::Result<()> {
+        self.use_dev();
+        let f = *self.fns.get(name).ok_or_else(|| anyhow::anyhow!("HIP kernel {name} is not loaded"))?;
+        let mut params: Vec<*mut c_void> = args.iter_mut().map(|a| (*a as *mut dyn Any).cast::<c_void>()).collect();
+        let kt = if *KPROF { self.wait()?; Some(std::time::Instant::now()) } else { None };
+        let r = unsafe {
+            (self.hip.launch)(f, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0, c.block_dim.1, c.block_dim.2,
+                              c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
+        };
+        if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if let Some(t) = kt {
+            self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, &format!("kernel {name} failed"))?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let mut m = KPROF_T.lock().unwrap();
+            let e = m.entry(format!("{} g{}x{}z{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0)).or_insert((0.0, 0));
+            e.0 += ms;
+            e.1 += 1;
+        }
+        // Debugging only: no overlap and no graphs.
+        Ok(())
+    }
+
+    fn wait(&self) -> anyhow::Result<()> {
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.copyq) }, "hipStreamSynchronize(copy)")?;
+        self.wait_compute()
+    }
+
+    /// `wait` without the `copy_beside` queue: its copies only fill the prefill staging, which the host never reads,
+    /// so a read-back (the router's expert ids) need not wait for the next layer's early copies.
+    fn wait_compute(&self) -> anyhow::Result<()> {
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
+    }
+
+    /// Record the point `stream` has reached in the next mark event, and return the slot it went to.
+    ///
+    /// The 64 events are a ring, so a mark held across 64 later marks refers to a later point by the time it is
+    /// waited on. That over-synchronises, which is safe: the marks exist to save a wait between the two streams,
+    /// never to stand in for one, and no caller may depend on a mark being exactly the point it recorded.
+    fn mark(&self, stream: ffi::Stream) -> anyhow::Result<usize> {
+        self.use_dev();
+        let i = self.next_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % MARKS;
+        self.marks[i].record(stream)?;
+        Ok(i)
+    }
+
+    /// `htod` on `stream`: queue the copy and return once `src` may be reused. From pageable memory the runtime
+    /// stages the buffer inside the call, and large copies go through the pinned ring so the DMA does not stop the
+    /// host (expert streaming during prefill).
+    fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        self.use_dev();
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
+        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
+                                                     ffi::MEMCPY_H2D, stream) };
+            return self.hip.check(r, "hipMemcpyAsync(htod)");
+        }
+        let mut g = self.staging.lock().unwrap();
+        for (i, c) in src.chunks(RING).enumerate() {
+            if g.head + c.len() > RING { g.head = 0; }
+            let (a, b) = (g.head, g.head + c.len());
+            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
+            // event is recorded on the stream its copy went to, so this waits on the right queue.
+            while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
+                let (_, _, ev) = g.busy.pop_front().unwrap();
+                self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), g.host.add(a), c.len()) };
+            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
+                                                     g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
+            self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
+            let ev = Event::new(&self.hip)?;
+            ev.record(stream)?;
+            g.busy.push_back((a, b, ev));
+            g.head = b;
+        }
+        Ok(())
+    }
+
+    /// Wait on `stream` until the point mark `n` recorded has run.
+    ///
+    /// Once the ring has wrapped, slot `n % MARKS` holds a later mark: waiting on it orders `stream` after that later
+    /// point, which is past the one asked for. Over-synchronising is safe and costs only a longer wait, where a host
+    /// `hipStreamSynchronize` here would stall the CPU on every layer run of a long prompt.
+    fn wait_mark(&self, stream: ffi::Stream, n: usize) -> anyhow::Result<()> {
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(stream, self.marks[n % MARKS].ev, 0) }, "hipStreamWaitEvent")
+    }
+
+    fn ptr(&self, b: &Buf) -> u64 { b.addr() }
+
+    /// Float-input types: `gemv_*`/`moe_gemv_*` for these are the `DEF_FGEMV` kernels, which read x as f32, ignore
+    /// `rpw`, and cover exactly one row per warp, so they must take the float launch config (`gemv_cfg`) and no
+    /// quantized-x shared memory. The trellis types (TQ2_T, TQK6, TQK7) are float types too, as on CUDA
+    /// (`cuda::Gpu::float_ty`): giving them the int8 grid (rpw > 1) leaves most rows of the GEMV unwritten.
+    fn float_ty(ty: GgmlType) -> bool { ty.float_x() }
+
+    fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
+        let b = ty.block_elems().max(32);
+        if cols % b != 0 { bail!("{} tensor with {cols} columns: GEMV needs a multiple of {b}", ty.name()); }
+        Ok((cols as i32, kname(prefix, ty) + if cols % 256 != 0 { "_p" } else { "" }))
+    }
+
+    /// Rows per warp for a dense launch: about 2 blocks per CU. hc_attn_up 8192x256 Q8_0 measures 12.9/25.5/22.5/6.7/9.2
+    /// us at rpw 1/2/4/8/16 (Vulkan 8.3), and the best rpw of each measured shape is the one that gives ~2 blocks
+    /// per CU; the old row thresholds (`rows >= 65536` 8, `>= 8192` or 2048 2, else 1) missed that on small shapes.
+    fn rpw_dense(rows: usize, warps_per_block: usize, n_cu: usize) -> usize {
+        let per_block = (warps_per_block * 2 * n_cu.max(1)).max(1);
+        let q = rows / per_block;
+        if q == 0 { return 1 }
+        (1usize << (usize::BITS - 1 - q.leading_zeros())).min(16)
+    }
+
+    fn n_cu(&self) -> usize { N_CU.read().unwrap().get(self.device).copied().unwrap_or(64) }
+
+    /// MoE (k > 1): the k experts' rows count together for the blocks-per-CU rule. Qwen4 moe8 on gfx1201, µs at rpw
+    /// 2/4/16 (256 threads): gate/up 512x2048 Q4_K 22.5/10.8/28.4 (Vulkan 14), down 2048x512 Q6_K 14.9/30.1/15.7 and
+    /// Q5_K 15.9/15.7/17.2 (Vulkan 15, 17). The down shape (cols <= 512) is fastest at 2, not where the rule lands.
+    fn rpw(&self, rows: usize, cols: usize, k: usize) -> usize { Self::rpw_on(rows, cols, k, self.n_cu()) }
+
+    /// `rpw` for a card of `n_cu` CUs, so the rule can be tested without a device.
+    fn rpw_on(rows: usize, cols: usize, k: usize, n_cu: usize) -> usize {
+        let wpb = GEMV_BLOCK as usize / 32;
+        if k > 1 && cols <= 512 { 2 } else { Self::rpw_dense(rows * k, wpb, n_cu) }
+    }
+
+
+    fn xq_smem(ty: GgmlType, cols: usize) -> u32 {
+        if Self::float_ty(ty) { 0 } else { (cols + cols / 8) as u32 }
+    }
+
+    fn gemv_cfg(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
+        if Self::float_ty(ty) {
+            let wpb = if rows >= 4096 { 8 } else { 1 };
+            return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
+        }
+        let (rpw, wpb) = (self.rpw(rows, cols, k), GEMV_BLOCK as usize / 32);
+        (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
+    }
+
+    /// Whether the stream is capturing a graph: no allocation and no synchronous copy may be issued inside one. Whether
+    /// `kernels.cu` compiles its int8 WMMA branch for this build.
+    fn wmma_gemm(&self) -> bool {
+        wmma_arch(&self.arch)
+    }
+
+    fn capturing(&self) -> bool {
+        self.use_dev();
+        let mut status = 0;
+        unsafe { (self.hip.stream_is_capturing)(self.stream, &mut status) };
+        status != 0
+    }
+
+    /// The rope frequencies base^(-2i / n_rot) as `rms_norm_rope` computes them in f64, made once by `rope_freq`.
+    /// While a graph is captured a missing table gives 0 (the kernel computes the frequencies itself) and is made
+    /// after the capture, which `graph` then repeats.
+    fn rope_fr(&self, base: f32, n_rot: usize) -> anyhow::Result<u64> {
+        self.use_dev();
+        let mut fr = self.fr.lock().unwrap();
+        if let Some(b) = fr.0.get(&(base.to_bits(), n_rot)) { return Ok(b.addr()) }
+        if self.capturing() {
+            fr.1.push((base, n_rot));
+            return Ok(0);
+        }
+        let buf = alloc_raw(&self.hip, None, 8 * (n_rot / 2).max(1))?;
+        let p = buf.addr();
+        let (bs, nr) = (base, n_rot as i32);
+        launch!(self, "rope_freq", cfg((1, 1), 256, 0), p, bs, nr);
+        self.wait()?;
+        fr.0.insert((base.to_bits(), n_rot), buf);
+        Ok(p)
+    }
+
+    /// `gemvq`; with z = 2 also the matrix of `pair.2` rows at byte offset `pair.0` into the output at byte offset
+    /// `pair.1` (token stride `pair.2`). `hsc` != 0: hc_silu fused into the store of `w` (the kernels' hsc).
+    fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
+                  pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
+        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
+        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
+        if nt > 4 {
+            for t0 in (0..nt).step_by(4) {
+                let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
+                // The second matrix writes at y + pair.1 with a token stride of its own row count.
+                let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
+                let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z, hsc)?;
+            }
+            return Ok(());
+        }
+        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z, hsc)
+    }
+
+    /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
+    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
+        if nt == 0 { bail!("gemvn: no inputs"); }
+        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (mut c, mut rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let per = c.shared_mem_bytes;
+        c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
+        c.grid_dim.2 = z;
+        // The hyper-connection read's pair (`hsc`) on a quantized x runs one row a warp whatever the family is set
+        // to: its few wide rows (256 x 8192) are 16 blocks of work at 2 rows a warp, and a block no longer repeats
+        // the quantization, so twice the blocks is all gain. gfx1100, 3 tokens: 29.9 us a launch at 2 rows, 23.3 at 1.
+        if hsc != 0.0 && xq != 0 {
+            rpw = 1;
+            c.grid_dim.0 = w.rows.div_ceil(c.block_dim.0 as usize / 32) as u32;
+        }
+        // gemvn caches one x row per token in shared memory; when that exceeds the block's limit, run a token at a time.
+        if xq == 0 && c.shared_mem_bytes as usize > self.max_smem {
+            c.shared_mem_bytes = per;
+            for t in 0..nt {
+                let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
+                launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, hsc);
+            }
+            return Ok(());
+        }
+        if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
+            launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, hsc);
+            return Ok(());
+        }
+        let kn = k1.replacen("gemv", "gemvn", 1);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo, hsc);
+        Ok(())
+    }
+
+    /// Prefill GEMM over a tile list (or one dense matrix when `tiles` is 0). A dense GEMM of an integer type with
+    /// `cols % 128 == 0` on an int8-WMMA target takes the int8 path (`quant_q8` + `gemmi_*`/`gemmis_*`); everything
+    /// else runs the f16 `gemm_*`/`gemms_*` kernels (`gemm_tc` is compiled out of this build, `GEMM_TC 0`).
+    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize,
+                x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+        if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
+        if n_tiles == 0 { return Ok(()) }
+        // Only the activation reaches the kernel: SAME_X and BATCHED (the same kernels here) are flags for the host.
+        let (same, moe_gate, act) = (act & SAME_X != 0, act & MOE_GATE_X != 0, act & 3);
+        let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
+        let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
+        let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
+        // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
+        // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
+        let mut q8 = if moe_gate { self.q8_gate.lock().unwrap() } else { self.q8.lock().unwrap() };
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let reuse = same && q8.1 == key;
+        let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
+        let int8 = self.wmma_gemm() && self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        if !int8 {
+            if !same { q8.1 = None; }
+            launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                    tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
+            if tiles != 0 {
+                launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                        tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            }
+            return Ok(());
+        }
+        // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
+        if !same { q8.1 = None; }
+        let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+        // Tile lists: gemmi_* skips the tiles of at most 32 positions, which gemmis_* takes.
+        if tiles != 0 {
+            launch!(self, &kname("gemmis", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                    tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+        }
+        Ok(())
+    }
+
+    /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
+    /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+        if !crate::backend::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
+        let need = n_x * (cols + cols / 8 + cols / 4);
+        if q8.0.len() < need {
+            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        }
+        let xq = self.ptr(&q8.0);
+        launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
+        q8.1 = key;
+        Ok(Some(xq))
+    }
+
+    /// Decode attention: `attn_decode_gq` plus `attn_merge`, which also writes `out` quantized into xq.
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
+            scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
+        if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        let group = nh / nkv;
+        let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
+        let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+        // Fewer blocks than CUs: half the heads a block, once. The kernel is bound by a CU's ALUs, not by the reads
+        // (two blocks then read each K/V row), and each head's sums do not depend on its block, so the output keeps
+        // its bits. gfx1100 (96 CUs), 16 heads on 2 KV heads of 256, one token, 8 against 4 heads a block: 58 and
+        // 58 us at 4K positions, 177 and 144 at 32K, 1048 and 861 at 229K. Halving again loses (1500 us at 229K).
+        let g = if g >= 2 && nh / g * nt * ns < self.n_cu() { g / 2 } else { g };
+        let pz = (nh * ns * (hd + 2)) as i32;
+        if gq_min != 0 {
+            launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32),
+                    q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt);
+        }
+        // No cp.async double buffering here: that path is the sm_80+ one (`ATT_RUN_CP`), so the K/V tile comes
+        // through registers and the kernel needs no extra shared memory.
+        let (name, cp) = (format!("attn_decode_gqa_{hd}"), 0);
+        if gq_min != i32::MAX {
+            launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32),
+                    q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt);
+        }
+        launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
+        Ok(())
+    }
+
+    fn grid(n: usize) -> LaunchConfig { cfg((n.div_ceil(256) as u32, 1), 256, 0) }
+
+
+}
+
+
+fn ink_flags() -> crate::backend::cuda::InkFlags { crate::backend::cuda::InkFlags { fast: !crate::settings::get().fixed_experts, q8: false } }
+
+/// Pinned host allocation freed with the runtime that made it.
+struct PinnedHost { hip: Arc<ffi::Hip>, p: *mut c_void }
+
+unsafe impl Send for PinnedHost {}
+unsafe impl Sync for PinnedHost {}
+
+impl Drop for PinnedHost {
+    fn drop(&mut self) { unsafe { (self.hip.host_free)(self.p) }; }
+}
+
+/// Pinned host memory used as a ring for `htod`: a region is free again once the copy that read it has completed.
+struct Staging {
+    /// Owns the pinned allocation; dropping it frees the ring.
+    _pin: Buf,
+    host: *mut u8,
+    head: usize,
+    busy: VecDeque<(usize, usize, Event)>,
+}
+
+impl Drop for Gpu {
+    /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
+    fn drop(&mut self) {
+        let _ = self.wait();
+        if *KPROF { kprof_dump(); }
+        for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
+        // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
+        // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        unsafe {
+            (self.hip.module_unload)(self.module);
+            (self.hip.stream_destroy)(self.copyq);
+            (self.hip.stream_destroy)(self.side);
+            (self.hip.stream_destroy)(self.stream);
+        }
+    }
+}
+
+/// A `hipEvent_t` that destroys itself.
+struct Event { hip: Arc<ffi::Hip>, ev: ffi::Event }
+
+impl Event {
+    fn new(hip: &Arc<ffi::Hip>) -> anyhow::Result<Event> {
+        let mut ev: ffi::Event = std::ptr::null_mut();
+        hip.check(unsafe { (hip.event_create)(&mut ev, ffi::EVENT_DISABLE_TIMING) }, "hipEventCreate")?;
+        Ok(Event { hip: hip.clone(), ev })
+    }
+    fn record(&self, stream: ffi::Stream) -> anyhow::Result<()> {
+        self.hip.check(unsafe { (self.hip.event_record)(self.ev, stream) }, "hipEventRecord")
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) { unsafe { (self.hip.event_destroy)(self.ev) }; }
+}
+
+/// `Backend::qsa_par_min`. The default is every step whose rows select at all: gfx1100, score and select in a graph
+/// replay, 1 row, `qsa_select` against the chain: 24.0 and 22.2 us at 640 pooled keys, 24.8 and 22.9 at 2K, 81.9 and
+/// 41.3 at 32K, 119.0 and 53.2 at 57K (3 rows: 169.6 and 99.7). The chain's own time is flat, 5 launches and about
+/// 6 us of work.
+const QSA_PAR: usize = 1;
+/// kernels.cu's `QSEL_G` and `QSEL_ROW`, and the rows a call of the chain may have.
+const QSEL_G: usize = 256;
+const QSEL_ROW: usize = 3 * 2048 + 8 + 2 * QSEL_G;
+const QSEL_ROWS: usize = 8;
+
+/// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
+const GRAPHS_MAX: usize = 32;
+
+const RING: usize = 64 << 20;
+/// Mark events of the copy queue (`Gpu::mark`).
+const MARKS: usize = 64;
+
+const ATT_QB: usize = 1024;
+const ATT_S_BYTES: usize = 768 << 20;
+static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ATT_DENSE_MAX: usize = 1 << 40;
+const BLAS_W_BYTES: usize = 384 << 20;
+const MOE_BATCH: usize = 32;
+const MOE_C_BYTES: usize = 64 << 20;
+const MOE_ITEMS_MAX: usize = 2048;
+const MOE_ITEM_US: f32 = 10.0;
+const DENSE_MIN: usize = 512;
+static DENSE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static MOE_STATS: LazyLock<bool> = LazyLock::new(|| crate::settings::profile());
+static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const RING_MIN: usize = 256 << 10;
+
+/// VRAM this device's allocations gave back in the last `RecentFrees::WINDOW`. The driver's `mem_info_vram_used`
+/// counts a freed buffer for up to half a second more (measured on gfx1201: 6 GiB freed, sysfs caught up between 0
+/// and 0.5 s, while the process's own `fdinfo` count dropped at once). `mem_info` adds these back, so a caller that
+/// frees and allocates again (a pool that retries a smaller size) does not see its own memory as taken.
+#[derive(Default)]
+pub(crate) struct RecentFrees(Mutex<VecDeque<(std::time::Instant, usize)>>);
+
+impl RecentFrees {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    /// Only frees of this size or more are kept: small scratch cannot move the margin.
+    const MIN: usize = 1 << 20;
+    pub(crate) fn note(&self, bytes: usize) {
+        if bytes >= Self::MIN { self.0.lock().unwrap().push_back((std::time::Instant::now(), bytes)); }
+    }
+    /// Bytes freed within the window before `now`; older entries are dropped.
+    pub(crate) fn sum_at(&self, now: std::time::Instant) -> usize {
+        let mut q = self.0.lock().unwrap();
+        while q.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW) { q.pop_front(); }
+        q.iter().map(|&(_, b)| b).sum()
+    }
+}
+
+fn alloc_raw(hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize) -> anyhow::Result<Buf> {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    hip.check(unsafe { (hip.malloc)(&mut p, bytes.max(1)) }, "hipMalloc")?;
+    // The Buf owns the allocation through its address; the free happens when the owner (the backend or the tensor)
+    // drops, so the owner is a small RAII handle.
+    struct DevAlloc { hip: Arc<ffi::Hip>, p: *mut c_void, bytes: usize, freed: Option<Arc<RecentFrees>> }
+    unsafe impl Send for DevAlloc {}
+    unsafe impl Sync for DevAlloc {}
+    impl Drop for DevAlloc {
+        fn drop(&mut self) {
+            unsafe { (self.hip.free)(self.p) };
+            if let Some(f) = &self.freed { f.note(self.bytes) }
+        }
+    }
+    Ok(Buf::new(p as u64, bytes.max(1), DevAlloc { hip: hip.clone(), p, bytes: bytes.max(1), freed: freed.cloned() }))
+}
+
+/// The dynamic shared memory an `attn_prefill_{hd}` launch requests on HIP; the load opts the kernel in to the same.
+fn attn_prefill_smem_hip(hd: usize) -> usize {
+    // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
+    // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
+    // while 16 keys need 58 KiB. A smaller depth here would under-allocate what the kernel addresses.
+    let bk = if hd == 256 { 16 } else { FA_BK };
+    // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
+    // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
+    attn_prefill_smem_bk(hd, bk) + 4 * crate::backend::cuda::FA_BQ * (bk + 8)
+}
+
+fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
+    let dir = crate::experts::slots::cache_dir();
+    let path = dir.join(format!("{:016x}.amdgcn", cache_key(src, arch, tag)));
+    // A read that fails the ELF check is a partial write from a process that died, or two runs racing the same file:
+    // compile again instead of handing the loader a truncated object (which fails as "no kernel image is available"
+    // and silently leaves the model on the CPU).
+    if let Ok(b) = std::fs::read(&path) {
+        if b.starts_with(b"\x7fELF") {
+            crate::detail!("hip: cached kernels from {}", path.display());
+            return Ok(b);
+        }
+        crate::say!("HIP kernel cache {:016x} is not an ELF object; compiling again", cache_key(src, arch, tag));
+        let _ = std::fs::remove_file(&path);
+    }
+    crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
+    let b = rtc.compile(src, "kernels.cu", arch, &[])?;
+    // Written beside the target and renamed: a concurrent reader (or a kill) then sees either no file or the whole
+    // object, never a truncated one. The counter keeps two devices of one process off the same temporary file.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{:016x}.{}.{seq}.tmp", cache_key(src, arch, tag), std::process::id()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &b)).and_then(|_| std::fs::rename(&tmp, &path));
+    let _ = std::fs::remove_file(&tmp);
+    Ok(b)
+}
+
+/// Free VRAM as the kernel driver counts it, for the amdgpu card at PCI address `bus`. When the runtime gives no
+/// address or no card has it, the card whose VRAM size is `total` (to 256 MiB; with two cards of one size that may be
+/// the other card). `hipMemGetInfo` counts only compute allocations, so the desktop and other graphics clients look
+/// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
+/// Vulkan's memory budget already counts them.
+fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
+    static SHOWN_IGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok();
+    let free_where = |ours: &dyn Fn(&std::path::Path, usize) -> bool| std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
+        let dev = e.path().join("device");
+        let t = read(dev.join("mem_info_vram_total"))?;
+        if !ours(&dev, t) { return None }
+        // Integrated GPU (unified memory): the VRAM figure is only the BIOS carve-out, and compute allocations come
+        // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
+        // MemAvailable counts the pages of the model this process maps, so a pool sized from it over-allocates by
+        // that much.
+        if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
+            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
+            // Once per process: this runs on every mem_info, and the numbers are the load's, not each query's.
+            if crate::settings::get().verbose && !SHOWN_IGPU.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
+                            total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
+            }
+            return Some(gt.saturating_sub(gu).min(avail));
+        }
+        Some(t.saturating_sub(read(dev.join("mem_info_vram_used"))?))
+    });
+    let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).is_some_and(|n| n == b));
+    free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
+}
+
+/// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
+/// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
+fn kernel_names() -> Vec<String> {
+    let mut v = crate::backend::cuda::kernel_names_with(false, true);
+    v.extend(["mla_attn_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+    v
+}
+
+fn wmma_arch(arch: &str) -> bool {
+    const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
+    ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
+}
+
+impl Gpu {
+    fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
+        self.use_dev();
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let held = self.pinned.read().unwrap().iter().find(|&&(s, e, _, _)| s <= a && b <= e).map(|&(_, _, _, ro)| ro);
+        if let Some(ro) = held { return Ok(!ro || read_only); }
+        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let mut flags = vec![ffi::HOST_REGISTER_PORTABLE];
+        if read_only { flags.insert(0, ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE) }
+        let mut last = 0;
+        for f in flags {
+            last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, f) };
+            if last == ffi::HIP_SUCCESS {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
+                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
+                    return Ok(false);
+                }
+                let ro = f & ffi::HOST_REGISTER_READ_ONLY != 0;
+                self.pinned.write().unwrap().push((pa, pb, dev as u64, ro));
+                return Ok(true);
+            }
+        }
+        self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+}
+
+/// `hipHostMalloc` host memory the GPU maps, zeroed. `cpu_reads`: the CPU attention reads and writes it, so it must
+/// stay coherent; otherwise the GPU is the only reader and the non-coherent allocation is used (with the portable,
+/// mapped one as the fallback for runtimes that reject the flag).
+fn alloc_host_buf(hip: &Arc<ffi::Hip>, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    let flags = if cpu_reads { ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED } else { ffi::HOST_MALLOC_NONCOHERENT };
+    match host_malloc_buf(hip, bytes, flags) {
+        Ok(b) => Ok(b),
+        Err(e) if !cpu_reads => {
+            crate::say!("hipHostMalloc(non-coherent) failed ({e}); using portable|mapped host memory");
+            host_malloc_buf(hip, bytes, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Result<Buf> {
+    let n = bytes.max(1);
+    let mut host: *mut c_void = std::ptr::null_mut();
+    hip.check(unsafe { (hip.host_malloc)(&mut host, n, flags) }, "hipHostMalloc")?;
+    // The device address is what the kernels use; it is not required to equal the host address.
+    let mut dev: *mut c_void = std::ptr::null_mut();
+    if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer") {
+        unsafe { (hip.host_free)(host) };
+        return Err(e);
+    }
+    unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
+    Ok(Buf::new(dev as u64, n, PinnedHost { hip: hip.clone(), p: host }))
+}
+
+impl Backend for Gpu {
+    crate::backend::launch::shared!();
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let full_act = act;
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let _ = (same, n_x);
+        let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
+        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
+            return dot2(self);
+        }
+        MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
+        match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
+            Ok(()) => Ok(()),
+            Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
+            Err(e) => {
+                if !MOE_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::say!("hipblas experts: {e:#}; the dot2 kernel takes over");
+                }
+                dot2(self)
+            }
+        }
+    }
+
+    fn name(&self) -> &'static str { "hip" }
+
+    fn device(&self) -> String { self.hip.device_name(self.device as i32) }
+
+    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        self.use_dev();
+        self.check_floor(bytes)?;
+        let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
+        self.memset(&b)?;
+        Ok(b)
+    }
+
+    fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
+
+    /// `--kv-host` on HIP: the K/V cache in pinned host memory mapped into the device address space, so the
+    /// GPU kernels read it over PCIe and the VRAM it would take is free for experts. The CPU attention reads and
+    /// writes this cache when the layer decodes on the CPU, so the pages stay CPU-coherent.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, true) }
+
+    /// A host cache only the GPU reads (a sparse layer's K/V): allocated non-coherent, which lets the GPU cache the
+    /// pages and makes the scattered per-cell reads noticeably cheaper (gfx11: 433-461 -> 151-194 us a launch).
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, false) }
+
+    /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
+    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = if self.copying.load(Relaxed) { self.copyq } else if self.beside.load(Relaxed) { self.side } else { self.stream };
+        self.htod_on(st, src, dst, off)
+    }
+
+    fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
+
+    /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
+    /// mapped read-only).
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
+    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
+    fn unpin_host(&self, data: &[u8]) {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.write().unwrap().retain(|&(s, e, _, _)| {
+            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
+            true
+        });
+    }
+    /// `htod` from a range this registered reads `src` directly, without the ring.
+    fn host_is_pinned(&self, data: &[u8]) -> bool {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().any(|&(s, e, _, _)| s <= a && b <= e)
+    }
+    fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().find(|&&(s, e, d, _)| s <= a && b <= e && d != 0).map(|&(s, _, d, _)| d + (a - s) as u64)
+    }
+    fn side_mark(&self) -> anyhow::Result<usize> { self.mark(self.side) }
+    fn main_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.stream, m) }
+    fn main_mark(&self) -> anyhow::Result<usize> { self.mark(self.stream) }
+    fn side_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.side, m) }
+
+    fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        self.wait_compute()?;
+        let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                           ffi::MEMCPY_D2H) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+    }
+
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()),
+            "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                                 ffi::MEMCPY_D2H, st) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+    }
+
+    fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+        self.use_dev();
+        anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
+        let r = unsafe { (self.hip.memcpy_async)((dst.addr() + dst_off as u64) as *mut c_void,
+                                                 (src.addr() + src_off as u64) as *const c_void, bytes, ffi::MEMCPY_D2D, self.stream) };
+        self.hip.check(r, "hipMemcpyAsync(dtod)")
+    }
+
+    /// On the stream, so it is ordered against the copies and launches around it (the plain `hipMemset` goes to the
+    /// null stream and can land after a copy that was queued for the same buffer).
+    fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.memset_async)(dst.addr() as *mut c_void, 0, dst.len(), self.stream) }, "hipMemsetAsync")
+    }
+
+    fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+        self.use_dev();
+        let (mut free, mut total) = (0usize, 0usize);
+        self.hip.check(unsafe { (self.hip.mem_get_info)(&mut free, &mut total) }, "hipMemGetInfo")?;
+        // The driver's figure counts the desktop and other processes, which HIP's does not; it lags our own frees.
+        // Our own recent frees are added back only with `--vram-margin`, whose floor needs the figure to be current.
+        let back = if crate::backend::margin_floor() { self.freed.sum_at(std::time::Instant::now()) } else { 0 };
+        let drm = drm_free(total, self.pci.as_deref()).map(|d| d + back);
+        Ok((free.min(drm.unwrap_or(usize::MAX)), total))
+    }
+
+    fn beside_active(&self) -> bool { self.beside.load(std::sync::atomic::Ordering::Relaxed) }
+
+    /// CUDA's shape on the copy queue `htod_side` already has: the side queue waits for the main one as it stands
+    /// now, `f`'s copies queue there beside its launches, and the main queue waits on the PREVIOUS `beside`'s mark
+    /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
+    /// waited on at the next `beside`, one mark later, and a wait on a wrapped slot over-synchronises, which is safe.
+    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let start = self.mark(self.stream)?;
+        self.wait_mark(self.side, start)?;
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
+        }
+        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let _off = Off(&self.beside, prev);
+        let r = f();
+        let m = self.mark(self.side)?;
+        // Only the previous beside's copies: waiting on this one would put the kernels behind them.
+        if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
+        r
+    }
+
+
+
+
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if !self.copy_pending.swap(false, std::sync::atomic::Ordering::Relaxed) { return Ok(()) }
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_ev.ev, 0) }, "hipStreamWaitEvent(copy)")
+    }
+
+
+
+    /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
+    fn beside_join(&self) -> anyhow::Result<()> {
+        self.beside_lag.lock().unwrap().take();
+        let m = self.mark(self.side)?;
+        self.wait_mark(self.stream, m)
+    }
+
+    /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
+    /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
+    /// CUDA's stream-ordered allocator allows it, so anything a step allocates has to be made before the capture (the
+    /// rope table defers itself, see `rope_fr`).
+    fn capturing(&self) -> bool { self.capturing() }
+    fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.use_dev();
+        if *KPROF || self.graph_failed.load(Ordering::Relaxed) { return f() }
+        if let Some(g) = self.graphs.lock().unwrap().get(&key) {
+            let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
+            return self.hip.check(r, "hipGraphLaunch");
+        }
+        // Each graph holds device memory and `step_rows` keys one per combination of sequence slots: past the cap a
+        // forward runs uncaptured (the CUDA backend caps for the same reason).
+        if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f() }
+        if self.capturing() { return f() }  // never nest captures
+        // A capture or instantiate failure is not fatal, and the ops of a failed capture never ran: latch the flag
+        // (later forwards here run uncaptured) and run `f`. An out-of-memory instantiate — seen on a 16 GB card when the
+        // core graph holds the whole repeating core — is exactly the case to survive. An empty graph is not: nothing
+        // was recorded, so a forward would compute nothing, and that is a bug that must fail loudly.
+        let failed = |e: anyhow::Error, f: &mut dyn FnMut() -> anyhow::Result<()>| {
+            self.graph_failed.store(true, Ordering::Relaxed);
+            crate::say!("hip: graph capture failed ({e:#}); forwards run uncaptured from here");
+            f()
+        };
+        if let Err(e) = self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture") {
+            return failed(e, f);
+        }
+        let r = f();
+        let mut graph: ffi::Graph = std::ptr::null_mut();
+        let end = unsafe { (self.hip.stream_end_capture)(self.stream, &mut graph) };
+        r?;
+        self.hip.check(end, "hipStreamEndCapture")?;
+        anyhow::ensure!(!graph.is_null(), "empty HIP graph");
+        let mut exec: ffi::GraphExec = std::ptr::null_mut();
+        if let Err(e) = self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate") {
+            unsafe { (self.hip.graph_destroy)(graph) };
+            return failed(e, f);
+        }
+        self.hip.check(unsafe { (self.hip.graph_launch)(exec, self.stream) }, "hipGraphLaunch")?;
+        // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
+        let want = std::mem::take(&mut self.fr.lock().unwrap().1);
+        if !want.is_empty() {
+            for (base, n_rot) in want { self.rope_fr(base, n_rot)?; }
+            return Ok(());
+        }
+        self.graphs.lock().unwrap().insert(key, Graph { exec, graph, hip: self.hip.clone() });
+        Ok(())
+    }
+
+    fn graph_clear(&self) -> anyhow::Result<()> {
+        self.sync()?;
+        self.graphs.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// Pinned host memory mapped into the device address space (the CPU expert worker's mailbox).
+    fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+        self.use_dev();
+        let n = words.max(1);
+        let mut host: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_malloc)(&mut host, 4 * n, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc")?;
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer")?;
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, 4 * n) };
+        let owner = PinnedHost { hip: self.hip.clone(), p: host };
+        Ok((Buf::new(dev as u64, 4 * n, owner), host.cast()))
+    }
+
+    fn kv_words(&self, n: usize, hd: usize) -> usize { crate::backend::cuda::kv_mode_words(self.kv_k_mode, n, hd) }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize { crate::backend::cuda::kv_mode_words(self.kv_v_mode, n, hd) }
+
+    // ---- kernels -------------------------------------------------------------------------------------------------
+
+    fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let (rows, cols) = (w.rows, w.cols);
+        let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
+        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
+        let take = true && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
+            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !self.int8_gemm(w.ty)
+            && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
+            && x_stride >= cols && y_stride >= rows;
+        if take {
+            match self.gemm_dense_blas(w, n, x, x_stride, y, y_stride, act & 3) {
+                Ok(()) => return Ok(()),
+                Err(e) if DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
+                Err(e) => {
+                    if !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
+                    DENSE_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.gemm_raw(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+    }
+
+    /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
+    /// target where `kernels.cu` compiles the int8 WMMA branch. The column gate (cols % 128) is per call, in
+    /// `gemm_raw`.
+    fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::backend::cuda::Gpu::mmq(ty) }
+
+    /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
+    /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait
+    /// default is CUDA's type policy alone, with no device in it.
+    fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
+
+    fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, 0.0f32);
+        Ok(())
+    }
+
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        // `gemvq2` with hc_silu fused into the store of `a` (the kernels' hsc, blockIdx.z 0 only): the quantized
+        // store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
+        // The launch is sized for `a`, so it must be the larger matrix; the float GEMV has no hsc.
+        if Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || sc == 0.0 { return Ok(false); }
+        self.gemvq_pair(a, x, a.cols, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, sc)?;
+        Ok(true)
+    }
+
+    fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1, 0.0)
+    }
+
+    fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
+        if a.ty != b.ty || a.cols != b.cols {
+            self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
+            return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
+        }
+        let ((a, ya), (b, yb)) = if a.rows >= b.rows { ((a, ya), (b, yb)) } else { ((b, yb), (a, ya)) };
+        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, 0.0)
+    }
+
+    /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch
+    /// (as `cuda::Gpu::gemv_rows_n`; the `gemvr_*` kernels are the same source). Without `xq` the kernel keeps its own
+    /// quantized copy of each input in shared memory: a launch then takes as many inputs as fit there.
+    fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
+        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if nt == 0 { bail!("gemv_rows_n: no inputs"); }
+        if n_rows == 0 { return Ok(()); }
+        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
+        let (mut c, rpw) = self.gemv_cfg(w.ty, n_rows, w.cols, 1);
+        let per = c.shared_mem_bytes;
+        let cap = if xq == 0 { (self.max_smem / (per as usize).max(1)).clamp(1, 4) } else { 4 };
+        for t0 in (0..nt).step_by(cap) {
+            let n = (nt - t0).min(cap);
+            let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * n_rows) as u64);
+            let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+            c.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
+            if c.shared_mem_bytes as usize > self.max_smem { bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, c.shared_mem_bytes); }
+            launch!(self, &kn, c, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+        }
+        Ok(())
+    }
+
+    fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
+                xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
+        if rpw == 1 && !Self::float_ty(ty) {
+            rpw = 2;
+            c.grid_dim.0 = rows.div_ceil(2 * (GEMV_BLOCK as usize / 32)) as u32;
+        }
+        let (w2, y2) = pair.unwrap_or((0, 0));
+        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
+        if xq != 0 { c.shared_mem_bytes = 0; }
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        Ok(())
+    }
+
+    fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
+        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        Ok(())
+    }
+
+    fn rms_norm_streams_q8(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<bool> {
+        let (cols, need) = (hc * n, nt * (hc * n + hc * n / 8 + hc * n / 4));
+        let mut q8 = self.q8.lock().unwrap();
+        q8.1 = None;
+        if !self.wmma_gemm() || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
+        if q8.0.len() < need {
+            if self.capturing() { return Ok(false); }
+            self.check_floor(need)?;
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        }
+        let xq = self.ptr(&q8.0);
+        launch!(self, "rms_norm_streams_q8", cfg(((nt * hc) as u32, 1), 512, 0), x, w, out, n as i32, eps, hc as i32, xq);
+        // The key a gemm_dense of `out` (rows hc * n apart) has: the rows are those it would quantize.
+        q8.1 = Some([out, cols as u64, nt as u64, cols as u64]);
+        Ok(true)
+    }
+
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
+        Ok(())
+    }
+
+    fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
+        let part = self.ptr(&self.am);
+        anyhow::ensure!(rows * AMAX_PARTS * 8 <= self.am.len(), "argmax_rows: {rows} rows");  // len is in bytes
+        launch!(self, "argmax_part", cfg((AMAX_PARTS as u32, rows as u32), 256, 0), x, n as i32, part);
+        launch!(self, "argmax_rows", cfg((rows as u32, 1), AMAX_PARTS as u32, 0), part, n as i32, out);
+        Ok(())
+    }
+
+    fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
+    }
+
+    fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize,
+                        step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(n_rot <= n.min(512) && n % 32 == 0, "rms_norm_rope: head of {n}, n_rot {n_rot}");
+        let fr = self.rope_fr(base, n_rot)?;
+        launch!(self, "rms_norm_rope", cfg((rows as u32, 1), 256, 0), x, x_stride as i32, w, out, n as i32, eps, per as i32, n_rot as i32,
+                step, base, v, kc, vc, 0i32, 0u64, 0i32, 0u64, 0u64, 0i32, fr, 0u64, 0u64);
+        Ok(())
+    }
+
+    fn rms_norm_rope_qk(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64,
+                        krows: usize, kper: usize, n: usize, eps: f32, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(n_rot <= n.min(512) && n % 32 == 0, "rms_norm_rope: head of {n}, n_rot {n_rot}");
+        let fr = self.rope_fr(base, n_rot)?;
+        launch!(self, "rms_norm_rope", cfg(((qrows + krows) as u32, 1), 256, 0), k, n as i32, kw, ko, n as i32, eps, kper as i32, n_rot as i32,
+                step, base, v, kc, vc, qrows as i32, q, q_stride as i32, qw, qo, qper as i32, fr, 0u64, 0u64);
+        Ok(())
+    }
+
+    fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize,
+                             hd: usize, eps: f32, n_rot: usize, step: u64, base: f32, v: u64, kvt: u64, nt: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n_rot <= hd.min(512) && hd % 32 == 0, "rms_norm_rope: head of {hd}, n_rot {n_rot}");
+        let fr = self.rope_fr(base, n_rot)?;
+        launch!(self, "rms_norm_rope", cfg(((nt * (nh + nkv)) as u32, 1), 256, 0), k, hd as i32, kw, ko, hd as i32, eps, nkv as i32, n_rot as i32,
+                step, base, v, 0u64, 0u64, (nt * nh) as i32, q, q_stride as i32, qw, qo, nh as i32, fr, kvt, 0u64);
+        Ok(())
+    }
+
+    fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "add", Self::grid(n), x, y, n as i32);
+        Ok(())
+    }
+
+    fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
+        Ok(())
+    }
+
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
+        Ok(())
+    }
+    fn swiglu_q2(&self, a: (u64, u64, usize, usize, u64), b: (u64, u64, usize, usize, u64)) -> anyhow::Result<bool> {
+        let mut c = cfg((a.2.max(b.2).div_ceil(256) as u32, a.3.max(b.3) as u32), 32, 0);
+        c.grid_dim.2 = 2;
+        launch!(self, "swiglu_q2", c, a.0, a.1, a.2 as i32, a.3 as i32, a.4, b.0, b.1, b.2 as i32, b.3 as i32, b.4);
+        Ok(true)
+    }
+
+    // Nano kernels are compiled from the shared CUDA source in wave32 mode.
+    fn nemo_act(&self, x: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_act", Self::grid(n), x, n as i32);
+        Ok(())
+    }
+
+    fn nemo_delta(&self, y: u64, old: u64, next: u64, alpha: u64, beta: u64, dt: u64, a: u64, gate: u64, norm: u64, out: u64, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_delta", cfg((24, 8), 256, 0), y, old, next, alpha, beta, dt, a, gate, out, nt as i32);
+        launch!(self, "nemo_norm", cfg(((nt * 24) as u32, 1), 64, 0), out, norm);
+        Ok(())
+    }
+
+    fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
+        self.graphs.lock().unwrap().remove(&key);
+        Ok(())
+    }
+
+    // ---- NemoChonk (the HIP kernels in kernels.cu, the same shapes as the Vulkan shaders) ----
+
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        launch!(self, "relu_sqr", Self::grid(n), x, n as i32, lim);
+        Ok(())
+    }
+
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_read", cfg((1, 1), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_write", Self::grid(n), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        launch!(self, "nemo_attn", cfg((nh as u32, 1), 256, 0), q, kc, vc, o, n as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        launch!(self, "nemo_attn_chunk", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, o, p0 as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
+        launch!(self, "nemo_gdp", cfg((h as u32, 1), 64, 0), mixed, al, be, gt, dtb, a, norm, s, o,
+                h as i32, dk as i32, dv as i32, r as i32, scale, eps, dmin.unwrap_or(0.0), dmin.is_some() as i32);
+        Ok(())
+    }
+
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_chunk", cfg((ch.div_ceil(128) as u32, nt as u32), 128, 0), qkv, st, w, y, ch as i32, nt as i32, nn as i32, 0i32);
+        Ok(())
+    }
+
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_chunk", cfg((ch.div_ceil(128) as u32, 1), 128, 0), qkv, st, 0u64, 0u64, ch as i32, nt as i32, 0i32, 1i32);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
+        launch!(self, "nemo_gdp_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+                h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or(0.0), dmin.is_some() as i32);
+        launch!(self, "nemo_gdp_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
+        Ok(())
+    }
+
+    // ---- Inkling 2 (the same kernels and launch shapes as src/backend/cuda) ----
+
+    fn ink_clip_n(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize, thr: f32, eps: f32, mul: f32,
+                  dst: u64, dst_at0: usize, dst_ring: usize, pos0: usize, log_alpha: f32, log_floor: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(w <= 128, "ink_clip_n: w={w} > 128");
+        anyhow::ensure!(crate::backend::cuda::kv_mode() == 0 || dst == 0 || w % 32 == 0, "ink_clip_n: quantized KV requires w % 32 == 0 (got {w})");
+        let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        launch!(self, "ink_clip", cfg((rows as u32, nt as u32), 128, 0),
+            x, scale, w as i32, thr, eps, mul, dst, dst_at0 as i32, ring as i32, pos0 as i32, log_alpha, fl, 0u64);
+        Ok(())
+    }
+
+    fn ink_clip_pos(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize, thr: f32, eps: f32, mul: f32,
+                    dst: u64, dst_ring: usize, pos_ptr: u64, log_alpha: f32, log_floor: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(w <= 128, "ink_clip_pos: w={w} > 128");
+        anyhow::ensure!(crate::backend::cuda::kv_mode() == 0 || dst == 0 || w % 32 == 0, "ink_clip_pos: quantized KV requires w % 32 == 0 (got {w})");
+        let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        launch!(self, "ink_clip", cfg((rows as u32, nt as u32), 128, 0),
+            x, scale, w as i32, thr, eps, mul, dst, 0i32, ring as i32, 0i32, log_alpha, fl, pos_ptr);
+        Ok(())
+    }
+
+    fn ink_attn(&self, q: u64, r: u64, sink: u64, gate: u64, k: u64, v: u64, bias: u64, sc: u64, out: u64, rows: usize, at: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize) -> anyhow::Result<()> {
+        let (kn, ck) = crate::backend::cuda::ink_attn_pick(self.kv_mode, self.flags.fast, hd, nr);
+        let chunks = rows.div_ceil(ck) as u32;
+        launch!(self, kn, cfg((nh as u32, chunks), 128, 0), q, r, sink, k, v, bias, sc, rows as i32, at as i32, 1i32, nkv as i32, hd as i32, nr as i32, ext as i32, 0u64);
+        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
+        Ok(())
+    }
+
+    fn ink_attn_pos(&self, q: u64, r: u64, sink: u64, gate: u64, k: u64, v: u64, bias: u64, sc: u64, out: u64, max_rows: usize, ring: usize, pos_ptr: u64, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize) -> anyhow::Result<()> {
+        let (kn, ck) = crate::backend::cuda::ink_attn_pick(self.kv_mode, self.flags.fast, hd, nr);
+        let chunks = max_rows.div_ceil(ck) as u32;
+        launch!(self, kn, cfg((nh as u32, chunks), 128, 0), q, r, sink, k, v, bias, sc, 0i32, 0i32, ring.max(1) as i32, nkv as i32, hd as i32, nr as i32, ext as i32, pos_ptr);
+        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
+        Ok(())
+    }
+
+    fn ink_attn_prefill(&self, q: u64, r: u64, sink: u64, gate: u64, kc: u64, vc: u64, kc_new: u64, vc_new: u64, bias: u64, out: u64,
+                        pos: usize, nt: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize) -> anyhow::Result<()> {
+        if hd == 128 && self.kv_mode == 0 && self.flags.fast {
+            launch!(self, "ink_attn_prefill_128_kp16", cfg((nt.div_ceil(16) as u32, nh as u32), 128, 0),
+                q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
+                pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
+            return Ok(());
+        }
+        let kn = match hd {
+            32 => "ink_attn_prefill_32",
+            64 => "ink_attn_prefill_64",
+            128 => "ink_attn_prefill_128",
+            _ => bail!("ink_attn_prefill: unsupported hd={hd}"),
+        };
+        launch!(self, kn, cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
+            q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
+            pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
+        Ok(())
+    }
+
+    fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
+        launch!(self, "dflash2_conv", cfg((h.div_ceil(256) as u32, t as u32), 256, 0), x, dyn_w, base, out, h as i32, gs as i32, k as i32, t as i32, part as i32);
+        Ok(())
+    }
+
+    fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                      scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        let smem = attn_prefill_smem_hip(hd) as u32;
+        // The V-turbo inverse-rotation tile is static shared memory in the compiled kernel (`__shared__ float
+        // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
+        // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
+        // dispatch as HSA_STATUS_ERROR_INVALID_ALLOCATION).
+        let stat = if turbo(self.kv_v_mode) { 2 * 4 * 128 * 4 } else { 0 };
+        anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
+        launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, 0i32);  // no tile skip on HIP
+        Ok(())
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
+        if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            && !turbo(self.kv_k_mode) && !turbo(self.kv_v_mode)
+            && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
+            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+                Ok(()) => return Ok(()),
+                Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+                    crate::say!("hipblas attention: {e:#}; the flash kernel takes over");
+                }
+                Err(_) => {}
+            }
+        }
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::backend::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(crate::backend::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = crate::backend::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    fn has_qsa_gather(&self) -> bool { crate::backend::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) }
+
+    fn qsa_par_min(&self) -> usize { QSA_PAR }
+
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, par: bool) -> anyhow::Result<()> {
+        // A decode or verify step (one CTA row): about 2 blocks per CU, as `rpw_dense` sizes a GEMV. The kernel's warps
+        // stride by the grid width, so the scores are the same; 64 blocks leave a third of a 96-CU card idle
+        // (gfx1100, 57K pooled keys: 90 us at 64 blocks, 51 at 192). More rows keep 64.
+        let gx = if rows <= 8 { 2 * self.n_cu() as u32 } else { 64 };
+        // A prefill chunk scores with `qsa_score_s`, as on CUDA: one scatter sum for 8 rows' heads instead of a warp sum
+        // each. The scores are `qsa_score`'s to the bit (both call `qsa_dot4`, and `-ffp-contract=on` compiles it the
+        // same way in both). 8 rows a block, where CUDA takes 16: gfx1100, prefill at 229K positions, 2032 tok/s with
+        // `qsa_score`, 2410 at 8 rows, 2349 at 16, 2328 at 24, 2236 at 32. At 32K 2955, 3036 at 8 and 3025 at 16.
+        const R: usize = 8;
+        if rows >= 16 {
+            launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(R) as u32), 256, (R * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, R as i32);
+        } else {
+            launch!(self, "qsa_score", cfg((gx, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        if par && mw == 0 && rows <= QSEL_ROWS {
+            // One 1024-thread block fills a workgroup processor (2 CUs), and a launch with more blocks than the card
+            // has of those gets much slower: gfx1100 (48), 57K pooled keys, score and select in a graph replay, 1 row
+            // 50 us at 48 slices and 93 at 96, 3 rows 99 us at 16 slices and 145 at 32. Fewer slices cost little
+            // (1 row at 8: 53 us), because the chain is 5 launches of 2.7 us before any work.
+            let gx = (self.n_cu() / 2 / rows).clamp(1, QSEL_G);
+            let (c, scr) = (cfg((gx as u32, rows as u32), 1024, 0), self.qsel.addr());
+            for d in 0..3 {
+                launch!(self, "qsa_sel_hist", c, score, scr, step, r0 as i32, nbs as i32, top as i32, win as i32, d as i32);
+            }
+            launch!(self, "qsa_sel_count", c, score, scr, step, r0 as i32, nbs as i32, top as i32, win as i32);
+            launch!(self, "qsa_sel_write", c, score, sel, scr, step, r0 as i32, nbs as i32, top as i32, sst as i32, win as i32);
+            return Ok(());
+        }
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        Ok(())
+    }
+
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        let per = nh / nkv.max(1);
+        anyhow::ensure!(nkv > 0 && nh % nkv == 0 && (1..=32).contains(&per) && hd > 0 && hd <= 256 && hd % 32 == 0,
+            "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        let tile = if hd == 256 && per == 16 { 8 } else { 32 };
+        let shared = ((per + 2 * tile) * hd + per * 32 + tile) * 4;
+        anyhow::ensure!(shared <= self.max_smem, "attn_sel: {shared} bytes of shared memory required");
+        launch!(self, "attn_sel", cfg((nt as u32, nkv as u32), (per * 32) as u32, shared as u32),
+            q, kc, vc, idx, cnt, out, nh as i32, nkv as i32, hd as i32, ns as i32, scale, 0i32, 0i32);
+        Ok(())
+    }
+
+    /// Vision encoder attention: the scalar `vit_attn` of `kernels.cu` (32 query rows a block, 4 wave32 waves). CUDA's
+    /// tensor-core variant needs m16n8k16, which gfx11/12 do not have, so this is the only one. The head dim is capped at 117 (48 KiB of LDS), as on CUDA.
+    fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
+        launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
+            q, k, v, out, n as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16, which Wave32 cards (gfx11/12) do
+    /// not have; a prompt or split queries take `mla_attn_wmma` instead, the same kernel on the WMMA matrix cores.
+    /// Without WMMA the one-wave-a-head kernel runs every query count, its split or scaled queries packed into whole
+    /// scaled rows by `mla_qpack` first. Key splitting is like CUDA's.
+    fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
+        // A prompt or split queries: 32 heads a block on the matrix cores (`mla_attn_wmma`), else 4 (one wave a head).
+        let wm = (nt > 1 || qp != 0) && self.mla_wmma && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
+            && vd <= hd;
+        let packed = if !wm && (qp != 0 || qsc != 1.0) {
+            let b = self.alloc(4 * nt * nh * hd)?;
+            launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
+            Some(b)
+        } else { None };
+        let (q, qp, qsc) = match &packed { Some(b) => (b.addr(), 0u64, 1.0f32), None => (q, qp, qsc) };
+        let hb = if wm { 32 } else { 4 };
+        let smem = if wm { 2 * 32 * (hd + 8) + 4 * 2 * 32 * 33 + 2 * 32 * 40 + 4 * 64 } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
+        anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        let part = if nsp > 1 { Some(self.alloc(nt * nh * nsp * (vd + 2) * 4)?) } else { None };
+        let pa = part.as_ref().map_or(0, |b| b.addr());
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if wm { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        if wm {
+            launch!(self, "mla_attn_wmma", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
+        } else {
+            launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
+        }
+        if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
+        Ok(())
+    }
+
+    fn norm_gate_q(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32, xq: u64) -> anyhow::Result<u64> {
+        let xq = if crate::backend::cuda::llama_numerics() || n % 32 != 0 { 0 } else { xq };
+        launch!(self, "norm_gate", cfg((heads as u32, 1), 128, 0), o, w, z, n as i32, eps, xq, 0i32);
+        Ok(xq)
+    }
+
+    fn norm_gate_sig(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32, xq: u64) -> anyhow::Result<u64> {
+        let xq = if crate::backend::cuda::llama_numerics() || n % 32 != 0 { 0 } else { xq };
+        launch!(self, "norm_gate", cfg((heads as u32, 1), 128, 0), o, w, z, n as i32, eps, xq, 1i32);
+        Ok(xq)
+    }
+
+    // The norm quantizes each stream row of n on its own, so its rows are quant_xq's only when n is whole 32-blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
+
+    // The `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch (`hc_up_mix_q8_0`), with the bits of the
+    // two: a block owns 32 mixed values of one token and computes the hc * 32 rows of `up` they need.
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+        let smem = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
+        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
+        launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
+        Ok(true)
+    }
+
+    fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        if turbo(self.kv_k_mode) || turbo(self.kv_v_mode) {
+            anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
+            launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+        } else {
+            launch!(self, "kv_store", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+        }
+        Ok(())
+    }
+
+    fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
+                     scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        let xq = if crate::backend::cuda::llama_numerics() { 0 } else { xq };
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
+        Ok(xq)
+    }
+
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64,
+                 mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
+        anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
+                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, 0u64, 0i32);
+        Ok(())
+    }
+
+    fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }
+
+    /// One block per CU of 256 threads, one 128-byte line a thread a round (2 MiB a round).
+    fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
+        launch!(self, "dense_prefetch", cfg((2 * self.sms as u32, 1), 256, 0), mb, slots, kt as i32, step, ranges, nr as i32);
+        Ok(())
+    }
+
+}
+
+#[cfg(test)]
+mod tests;

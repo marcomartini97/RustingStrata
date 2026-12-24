@@ -5,7 +5,7 @@
 //! (p0, p0 + i / nx, p0 + i % nx, 0)` (row before column, matching llama.cpp's M-RoPE sections).
 //! Text after `<|vision_end|>` resumes at `p0 + max(nx, ny)`.
 
-use crate::model::{Model, State};
+use crate::models::qwen::host::{Model, State};
 use anyhow::{Context, bail};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

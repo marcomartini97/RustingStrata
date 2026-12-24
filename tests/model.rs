@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, models::qwen::host::{Model, State}, cpu::ops, text::tokenizer::Tokenizer};
 
 #[test]
 fn greedy_continuation_is_sane() {
@@ -22,7 +22,7 @@ fn greedy_continuation_is_sane() {
 #[test]
 #[ignore]
 fn mtp_draft_acceptance() {
-    use rusting_strata::model::Mtp;
+    use rusting_strata::models::qwen::host::Mtp;
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let m = Model::exact(&g).unwrap();
@@ -64,7 +64,7 @@ fn qwen4_greedy_paris() {
 #[test]
 #[ignore]
 fn qwen4_mtp_draft_acceptance() {
-    use rusting_strata::model::Mtp;
+    use rusting_strata::models::qwen::host::Mtp;
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let m = Model::exact(&g).unwrap();
@@ -118,7 +118,7 @@ fn qwen4exp_greedy_paris() {
 #[test]
 #[ignore]
 fn qwen4exp_mtp_draft_acceptance() {
-    use rusting_strata::model::Mtp;
+    use rusting_strata::models::qwen::host::Mtp;
     let (p, d) = (std::path::Path::new(QWEN4EXP), std::path::Path::new("/mnt/ollama/qwen4exp/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"));
     if !p.exists() || !d.exists() { return }
     let (g, ag) = (Gguf::open(p).unwrap(), Gguf::open(d).unwrap());
@@ -218,7 +218,7 @@ fn qwen4exp_batched_prefill_matches_steps() {
     }
     assert!(same_bits(&want, &got), "prefill logits differ from the steps'");
     assert!(same_bits(&a.ple_hist, &b.ple_hist), "PLE history differs");
-    use rusting_strata::model::LayerState::*;
+    use rusting_strata::models::qwen::host::LayerState::*;
     for (il, (one, batch)) in a.layers.iter().zip(&b.layers).enumerate() {
         let equal = match (one, batch) {
             (Recurrent { conv, s }, Recurrent { conv: bc, s: bs }) => same_bits(conv, bc) && same_bits(s, bs),

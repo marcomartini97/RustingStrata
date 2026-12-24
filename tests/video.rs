@@ -223,7 +223,7 @@ fn encoder_frame0_uses_the_first_kernel() {
     let mut bias = vec![0f32; n_embd];
     p.model.tensor("v.patch_embd.bias").unwrap().row(0, &mut bias);
     // Frame b is all-zero, so only the `.weight` term contributes.
-    let want = rusting_strata::weights::dot(&row0, &patch) + bias[0];
+    let want = rusting_strata::files::weights::dot(&row0, &patch) + bias[0];
     let got = qwen3vl_patch_embed(&p, &a, Some(&z)).unwrap()[0];
     assert!((got - want).abs() <= 1e-3, "frame 0 kernel: {got} vs {want}");
 }
@@ -300,8 +300,8 @@ fn tokenizer_video_prompt_layout() {
     let Some(p) = mmproj() else { return };
     let input = rusting_strata::vision::encode_video(&p, &VideoSource::Path(test_pattern())).unwrap();
     let tok_path = match std::env::var("STRATA_QWEN4") { Ok(p) => p, Err(_) => { eprintln!("skip: STRATA_QWEN4 unset"); return; } };
-    let g = rusting_strata::gguf::Gguf::open(Path::new(&tok_path)).expect("open tokenizer gguf");
-    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
+    let g = rusting_strata::files::gguf::Gguf::open(Path::new(&tok_path)).expect("open tokenizer gguf");
+    let tok = rusting_strata::text::tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
     for t in ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] {
         assert!(tok.token_id(t).is_some(), "missing {t}");
     }

@@ -1,6 +1,6 @@
 //! Prompts: token ids with the embeddings of the images among them.
 use super::{Arch, Model, Room};
-use crate::{chat::IMAGE_MARK, tokenizer::Tokenizer, vision::{self, VideoSource, VisionProjector}};
+use crate::{text::{chat::IMAGE_MARK, tokenizer::Tokenizer}, vision::{self, VideoSource, VisionProjector}};
 use anyhow::{Context, Result, ensure};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
@@ -131,7 +131,7 @@ impl<'m> Images<'m> {
     fn get<A: Arch>(&self, sources: &[&str], ctx: usize) -> Result<Vec<Arc<Media>>> {
         // A panic in an encode leaves both locks usable: the map is only written with finished images.
         let kept = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<Key> = sources.iter().map(|s| (hash(s), ctx * crate::chat::video_source(s).is_some() as usize)).collect();
+        let keys: Vec<Key> = sources.iter().map(|s| (hash(s), ctx * crate::text::chat::video_source(s).is_some() as usize)).collect();
         let look = || { let mut k = kept(); keys.iter().map(|h| k.get(h)).collect::<Vec<_>>() };
         let mut found = look();
         if found.iter().any(Option::is_none) {
@@ -151,7 +151,7 @@ impl<'m> Images<'m> {
     fn encode<A: Arch>(&self, p: &VisionProjector, src: &str, ctx: usize) -> Result<Media> {
         let t = std::time::Instant::now();
         let mut out = None;
-        let video = match crate::chat::video_source(src) {
+        let video = match crate::text::chat::video_source(src) {
             Some(url) => Some(VideoSource::Bytes(vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?.into())),
             None if src == LOCAL_VIDEO => Some(VideoSource::Path(self.video.clone().context("no --video")?)),
             None => None,
@@ -164,7 +164,7 @@ impl<'m> Images<'m> {
         }
         let img = vision::load_image(src)?;
         let (x, y) = p.count_tokens(img.width() as usize, img.height() as usize)?;
-        ensure!(x * y < ctx, "{}", crate::serve::too_long(x * y, ctx));
+        ensure!(x * y < ctx, "{}", crate::server::http::too_long(x * y, ctx));
         let need = if vision::gpu_enabled() { p.vram_bytes(x, y) } else { 0 };
         let mut done = None;
         (self.room)(need, &mut || { done = Some(vision::encode_image(p, &img)?); Ok(()) })?;
@@ -182,7 +182,7 @@ impl<'m> Images<'m> {
         let around = t.before.is_some() as usize + t.after.is_some() as usize;
         let p = self.open::<A>(self.mmproj.as_deref().context("images need a --mmproj")?)?;
         for s in sources {
-            n += if crate::chat::video_source(s).is_some() { self.get::<A>(&[s], ctx)?[0].count(tok, around)? } else {
+            n += if crate::text::chat::video_source(s).is_some() { self.get::<A>(&[s], ctx)?[0].count(tok, around)? } else {
                 let (w, h) = vision::image_dimensions(s)?;
                 let (x, y) = p.count_tokens(w, h)?;
                 x * y + around
@@ -205,14 +205,14 @@ impl<'m> Images<'m> {
     #[allow(clippy::too_many_arguments)]
     fn build<A: Arch>(&self, a: &A, tok: &Tokenizer, text: &str, sources: &[&str], ctx: usize, raw: bool, rows: bool) -> Result<Prompt> {
         let enc = |s: &str, first: bool| if raw && A::RAW_BOS { tok.encode_special(s, first) } else { tok.encode(s) };
-        let too_long = |n: usize| crate::serve::too_long(n, ctx);
+        let too_long = |n: usize| crate::server::http::too_long(n, ctx);
         let mut out = Prompt::default();
         if sources.is_empty() {
             out.ids = enc(text, true)?;
         } else {
             let t = a.image_tokens(tok).context("this model takes no images")??;
             ensure!(text.matches(IMAGE_MARK).count() == sources.len(), "image placeholder count differs from the number of images");
-            for s in sources { ensure!(A::VIDEO || crate::chat::video_source(s).is_none() && *s != LOCAL_VIDEO, "this model takes no video"); }
+            for s in sources { ensure!(A::VIDEO || crate::text::chat::video_source(s).is_none() && *s != LOCAL_VIDEO, "this model takes no video"); }
             let mut parts = text.split(IMAGE_MARK).enumerate().map(|(i, p)| enc(p, i == 0)).collect::<Result<Vec<_>>>()?.into_iter();
             let words: usize = parts.as_slice().iter().map(Vec::len).sum();
             ensure!(words < ctx, "{}", too_long(words));

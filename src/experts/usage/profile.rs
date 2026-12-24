@@ -2,7 +2,7 @@
 //! Entries follow layer / expert order. A restore re-plans against the
 //! current budget and only actually used groups are uploaded.
 use super::{Entry, Tier, Usage};
-use crate::gguf::{Gguf, fnv1a64};
+use crate::files::gguf::{Gguf, fnv1a64};
 use std::{fs, io::{self, Read, Write}, path::PathBuf};
 
 const MAGIC: &[u8; 8] = b"DS41LUT2";

@@ -1,6 +1,6 @@
 //! Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF with its MTP block) and a GPU. Skips when unset.
 use rusting_strata::engine::kv::Sequence as _;
-use rusting_strata::{engine::Model, gguf::Gguf, gigachat4, tokenizer::Tokenizer};
+use rusting_strata::{engine::Model, files::gguf::Gguf, models::gigachat4, text::tokenizer::Tokenizer};
 
 /// Greedy tokens with MTP drafts (accepted ones and rolled-back ones) match plain steps on the same model.
 #[test]
@@ -18,9 +18,9 @@ fn mtp_decode_matches_plain_steps() {
     let mut with = vec![];
     let mut l = m.prefill(&ids);
     while with.len() < n {
-        let t = rusting_strata::grammar::greedy(&mut None, &mut l);
+        let t = rusting_strata::text::grammar::greedy(&mut None, &mut l);
         with.push(t);
-        l = match Model::draft(&mut m, t, 2, &[], &mut rusting_strata::ops::Sampler::greedy()).unwrap() {
+        l = match Model::draft(&mut m, t, 2, &[], &mut rusting_strata::cpu::ops::Sampler::greedy()).unwrap() {
             Some(d) => { with.extend(d.toks); d.logits.unwrap() }
             None => m.step(t),
         };
@@ -31,7 +31,7 @@ fn mtp_decode_matches_plain_steps() {
     let mut l = m.prefill(&ids);
     let mut plain = vec![];
     for i in 0..n {
-        let t = rusting_strata::grammar::greedy(&mut None, &mut l);
+        let t = rusting_strata::text::grammar::greedy(&mut None, &mut l);
         plain.push(t);
         if i + 1 < n { l = m.step(t); }
     }

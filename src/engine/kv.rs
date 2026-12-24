@@ -206,7 +206,7 @@ pub(crate) struct CardRows<const N: usize> {
 impl<const N: usize> CardRows<N> {
     /// Upload the rows from `from` on of `stores`, which hold `n` each. `key`: `N` numbers from there on are this
     /// layer's own. Returns where the stores are, None without room.
-    pub fn sync(&mut self, dev: &mut crate::deepseek::mat::dev::Dev, card: usize, key: usize, stores: [&[u8]; N], from: usize, n: usize) -> Option<[u64; N]> {
+    pub fn sync(&mut self, dev: &mut crate::tensor::mat::dev::Dev, card: usize, key: usize, stores: [&[u8]; N], from: usize, n: usize) -> Option<[u64; N]> {
         let from = self.rows.min(from);
         let mut at = [0; N];
         let placed = !self.full && (0..N).all(|i| dev.rows_on(card, key + i, from, stores[i], stores[i].len() / n).map(|a| at[i] = a).is_some());
@@ -214,7 +214,7 @@ impl<const N: usize> CardRows<N> {
         placed.then_some(at)
     }
     /// Where the stores are when the card has all `n` rows and room for `more`, of `row` bytes each.
-    pub fn room(&self, dev: &crate::deepseek::mat::dev::Dev, key: usize, row: [usize; N], n: usize, more: usize) -> Option<[u64; N]> {
+    pub fn room(&self, dev: &crate::tensor::mat::dev::Dev, key: usize, row: [usize; N], n: usize, more: usize) -> Option<[u64; N]> {
         if self.full || self.rows != n { return None; }
         let mut at = [0; N];
         (0..N).all(|i| dev.rows_room(key + i, (n + more) * row[i]).map(|a| at[i] = a).is_some()).then_some(at)

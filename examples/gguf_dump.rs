@@ -1,5 +1,5 @@
 //! Print a GGUF's metadata (arrays abbreviated) and tensor table. Usage: gguf_dump FILE [tensors|meta]
-use rusting_strata::gguf::{Gguf, Value};
+use rusting_strata::files::gguf::{Gguf, Value};
 
 fn show(v: &Value) -> String {
     match v {

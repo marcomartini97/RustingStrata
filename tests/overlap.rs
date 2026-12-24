@@ -3,7 +3,7 @@
 #[path = "../src/testutil.rs"]
 mod testutil;
 
-use rusting_strata::{backend, gguf::Gguf, gpu_model::GpuModel, model::Model, overlap};
+use rusting_strata::{backend, files::gguf::Gguf, models::qwen::{gpu::GpuModel, host::Model}, engine::overlap};
 
 #[test]
 #[ignore = "requires a GPU backend, select with STRATA_TEST_GPU"]

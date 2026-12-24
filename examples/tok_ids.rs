@@ -1,5 +1,5 @@
 //! Tokenize each JSON string on stdin (one per line) with the GGUF's tokenizer; print the ids as a JSON array.
-use rusting_strata::{gguf::Gguf, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, text::tokenizer::Tokenizer};
 use std::io::BufRead;
 
 fn main() -> anyhow::Result<()> {

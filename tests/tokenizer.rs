@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, text::tokenizer::Tokenizer};
 
 #[test]
 fn matches_llama_cpp() {
@@ -23,7 +23,7 @@ fn matches_llama_cpp() {
 
 #[test]
 fn minicpm5_chat_tokens_match_llama_cpp_with_one_bos() {
-    use rusting_strata::chat::{Msg, Template};
+    use rusting_strata::text::chat::{Msg, Template};
 
     let Some(path) = common::model_path() else { return };
     let gguf = Gguf::open(&path).unwrap();
@@ -64,10 +64,10 @@ fn tokenize_endpoints() {
     let g = Gguf::open(&p).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "Hello wörld 你好 <|im_end|>\n";
-    let v = rusting_strata::serve::tokenize(&tok, serde_json::json!({"content": text}).to_string().as_bytes()).unwrap();
+    let v = rusting_strata::server::http::tokenize(&tok, serde_json::json!({"content": text}).to_string().as_bytes()).unwrap();
     let ids: Vec<u32> = v["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
     assert_eq!(ids, tok.encode(text).unwrap());
-    let v = rusting_strata::serve::tokenize(&tok, serde_json::json!({"content": text, "with_pieces": true}).to_string().as_bytes()).unwrap();
+    let v = rusting_strata::server::http::tokenize(&tok, serde_json::json!({"content": text, "with_pieces": true}).to_string().as_bytes()).unwrap();
     let mut bytes = vec![];
     for (t, &id) in v["tokens"].as_array().unwrap().iter().zip(&ids) {
         assert_eq!(t["id"], id);
@@ -78,18 +78,18 @@ fn tokenize_endpoints() {
         }
     }
     assert_eq!(bytes, text.as_bytes());
-    let back = rusting_strata::serve::detokenize(&tok, serde_json::json!({"tokens": ids}).to_string().as_bytes()).unwrap();
+    let back = rusting_strata::server::http::detokenize(&tok, serde_json::json!({"tokens": ids}).to_string().as_bytes()).unwrap();
     assert_eq!(back["content"], text);
-    assert!(rusting_strata::serve::detokenize(&tok, br#"{"tokens": [-1]}"#).is_err());
-    assert!(rusting_strata::serve::tokenize(&tok, br#"{"content": 1}"#).is_err());
+    assert!(rusting_strata::server::http::detokenize(&tok, br#"{"tokens": [-1]}"#).is_err());
+    assert!(rusting_strata::server::http::tokenize(&tok, br#"{"content": 1}"#).is_err());
 }
 
 /// A grammar on the real vocabulary: whatever the logits, the picked tokens spell what it allows, greedy and
 /// sampled, and the reply can end only once it is whole. `logit_bias` bans and boosts by id and by text.
 #[test]
 fn grammar_and_logit_bias_constrain_picks() {
-    use rusting_strata::grammar::{BiasKey, Constraint, Grammar};
-    use rusting_strata::ops::Sampler;
+    use rusting_strata::text::grammar::{BiasKey, Constraint, Grammar};
+    use rusting_strata::cpu::ops::Sampler;
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();

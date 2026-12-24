@@ -3,7 +3,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
-use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
+use rusting_strata::backend::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -62,7 +62,7 @@ fn llama_mode_attention() {
     rusting_strata::settings::update(|s| s.llama_numerics = true);
     let llama = Gpu::new(0).unwrap();
     // Vulkan in llama mode must give CUDA's llama-mode bits.
-    let vk = match rusting_strata::vulkan::Vk::new(0) {
+    let vk = match rusting_strata::backend::vulkan::Vk::new(0) {
         Ok(v) => Some(v),
         Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); None }
         Err(e) => panic!("{e:#}"),

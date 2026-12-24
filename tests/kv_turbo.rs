@@ -6,7 +6,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
-use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
+use rusting_strata::backend::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -232,7 +232,7 @@ fn turbo3_uses_3_bit_packing() {
 }
 
 fn wht64(x: &mut [f32; 64], inv: bool) {
-    use rusting_strata::kv_turbo::{WHT_S1, WHT_S2};
+    use rusting_strata::quant::kv_turbo::{WHT_S1, WHT_S2};
     let (sa, sb) = if inv { (&WHT_S2, &WHT_S1) } else { (&WHT_S1, &WHT_S2) };
     for i in 0..64 { x[i] *= sa[i]; }
     let mut h = 1;
@@ -252,10 +252,10 @@ fn wht64(x: &mut [f32; 64], inv: bool) {
 }
 
 /// CUDA turbo3 at head width 64: buffer size is 13 u16 words (26 B) per 64-value row, packed codes/signs match
-/// `kv_turbo::quantize3`, `kv_turbo::dequantize3` reconstructs the input, and Inkling 2 attention matches f16.
+/// `quant::kv_turbo::quantize3`, `quant::kv_turbo::dequantize3` reconstructs the input, and Inkling 2 attention matches f16.
 #[test]
 fn turbo3_hd64_matches_cpu_quantize3() {
-    use rusting_strata::kv_turbo::{CENTROIDS3, dequantize3, quantize3};
+    use rusting_strata::quant::kv_turbo::{CENTROIDS3, dequantize3, quantize3};
     let _gpu = common::gpu_lock();
     let Some(g3) = open("turbo3", "turbo3") else { return };
     let Some(g16) = open("f16", "f16") else { return };

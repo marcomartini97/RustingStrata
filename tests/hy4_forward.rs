@@ -1,5 +1,5 @@
 //! Gated by STRATA_HY4_MODEL (path to shard 1 of Hy4-flash). Skips when unset.
-use rusting_strata::{gguf::Gguf, hy4::forward::Hy4Model, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, models::hy4::forward::Hy4Model, text::tokenizer::Tokenizer};
 
 #[test]
 fn first_token_after_france_prompt_is_paris() {

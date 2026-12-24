@@ -1,5 +1,5 @@
 //! cargo run --release --example host_attn_bench -- [positions]: one CPU decode-attention call over a q4 cache.
-use rusting_strata::host_attn::{HostAttn, run};
+use rusting_strata::cpu::attention::{HostAttn, run};
 fn main() {
     let n: usize = std::env::args().nth(1).map_or(52_000, |s| s.parse().unwrap());
     let (nh, nkv, hd) = (24, 4, 256);

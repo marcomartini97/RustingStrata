@@ -8,6 +8,8 @@ pub(crate) mod forward;
 pub(crate) mod hybrid;
 pub mod kv;
 pub mod moe;
+pub mod ngram;
+pub mod overlap;
 mod prompt;
 mod reply;
 pub(crate) mod rows;
@@ -28,7 +30,7 @@ pub use run::{Attached, chat, decode, generate, greedy};
 pub use serve::{Host, SlotOp, host};
 pub use steer::{Marks, Steer};
 
-use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
+use crate::{text::{chat::{Json, Msg}, tokenizer::Tokenizer}, files::gguf::Gguf, cpu::ops::Sampler};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -44,7 +46,7 @@ pub struct Opts {
     pub thinking_budget: usize,
     pub mmproj: Option<PathBuf>,
     pub draft_model: Option<PathBuf>,
-    pub ngram: crate::ngram::NgramConfig,
+    pub ngram: crate::engine::ngram::NgramConfig,
     /// Tokens the model's own draft head proposes a step (0: off).
     pub mtp: usize,
     /// Prompt tokens read at once, when set.
@@ -56,7 +58,7 @@ pub struct Opts {
     /// The model answers a server's requests.
     pub serving: bool,
     /// Every option of the command and the model's file, for a loader with more to choose.
-    pub flags: std::sync::Arc<crate::options::Engine>,
+    pub flags: std::sync::Arc<crate::app::options::Engine>,
     pub model: PathBuf,
 }
 
@@ -177,7 +179,7 @@ pub trait Model: Send + Sized {
     fn expert_stats(&self) -> Option<ExpertStats> { crate::experts::served().map(|c| c.stats()) }
     /// The backend, the name of the card or cards and their VRAM in use and in total.
     fn device(&self) -> (String, String, Option<(u64, u64)>) {
-        crate::deepseek::mat::dev_stats().map_or(("cpu".into(), String::new(), None), |(b, d, v)| (b.into(), d, v))
+        crate::tensor::mat::dev_stats().map_or(("cpu".into(), String::new(), None), |(b, d, v)| (b.into(), d, v))
     }
     /// What image encodes run in.
     fn encoder_room<'m>(&self) -> Room<'m> where Self: 'm { Box::new(|_, f| { let _room = crate::experts::image_room(); f() }) }
@@ -234,7 +236,7 @@ pub trait Arch: Default + Send + Sync + 'static {
         Ok((a, String::new()))
     }
     /// What stands for an image in a raw prompt, with the tokens the template puts around one.
-    fn raw_image(&self) -> String { crate::chat::IMAGE_MARK.into() }
+    fn raw_image(&self) -> String { crate::text::chat::IMAGE_MARK.into() }
     /// `rustingstrata check`: every tensor is there. For weights too large to load just for that, override it.
     fn check(g: &Gguf) -> Result<String> { let tok = Tokenizer::from_gguf(g)?;
         let m = Self::load(g, &tok, &Opts::default())?;
@@ -271,7 +273,7 @@ pub trait Arch: Default + Send + Sync + 'static {
     /// The `reasoning_effort` levels that make a difference, the one without thinking first and the default or highest last.
     fn efforts(&self, _g: &Gguf) -> Vec<String> { levels("none high") }
     /// The thinking budget of a request that sets none, for a reply of at most `n` tokens.
-    fn budget(&self, _q: &crate::serve::ChatRequest, server: usize, _n: usize) -> usize { server }
+    fn budget(&self, _q: &crate::server::http::ChatRequest, server: usize, _n: usize) -> usize { server }
 }
 
 /// A list of effort levels.
@@ -283,8 +285,8 @@ pub fn levels(s: &str) -> Vec<String> { s.split(' ').map(String::from).collect()
 macro_rules! with_arch {
     ($arch:expr, $A:ident => $body:expr) => {
         $crate::with_arch!(@ $arch, $A => $body,
-            $crate::deepseek::DeepSeek, $crate::gemma4::Gemma4, $crate::glm::Glm, $crate::hy4::Hy4, $crate::kolibri::Kolibri,
-            $crate::gigachat4::GigaChat4, $crate::inkling2::Inkling2, $crate::raon::Raon, $crate::nemochonk::NemoChonk, $crate::muse_glimmer::Muse, $crate::qwen::Qwen, $crate::kazet::Kaze)
+            $crate::models::deepseek::DeepSeek, $crate::models::gemma4::Gemma4, $crate::models::glm::Glm, $crate::models::hy4::Hy4, $crate::models::kolibri::Kolibri,
+            $crate::models::gigachat4::GigaChat4, $crate::models::inkling2::Inkling2, $crate::models::raon::Raon, $crate::models::nemochonk::NemoChonk, $crate::models::muse_glimmer::Muse, $crate::models::qwen::Qwen, $crate::models::kazet::Kaze)
     };
     (@ $arch:expr, $A:ident => $body:expr, $($t:ty),+) => {{
         let arch: &str = $arch;
@@ -324,12 +326,12 @@ pub fn chunk(default: usize) -> usize {
 pub fn in_chunks<M>(m: &mut M, ids: &[u32], default: usize, mut feed: impl FnMut(&mut M, &[u32], bool) -> Vec<f32>) -> Vec<f32> {
     forward::prompt(ids, chunk(default), forward::Tail::Separate, |c, part| {
         let out = feed(m, c, part.last);
-        if !part.last { crate::term::prefilled(c.len()); }
+        if !part.last { crate::app::term::prefilled(c.len()); }
         out
     })
 }
 
-/// How an architecture wants `deepseek::mat` to use the GPUs.
+/// How an architecture wants `tensor::mat` to use the GPUs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
     /// Share of the free VRAM for weights and experts, one for each card or one for all.

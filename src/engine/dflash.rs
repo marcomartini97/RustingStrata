@@ -1,10 +1,10 @@
 //! DFlash2, a parallel block-diffusion drafter that reads the hidden features of the model it drafts for.
 //! Uses `GroupedDynamicCausalConv` (prepare/finish), sliding-window bidirectional block attention with
 //! QK-RMSNorm + NeoX RoPE, SwiGLU FFN, and low-rank `CandidateSelector` (`top_k = 16`).
-use crate::deepseek::mat::{Mat, matvec_rows, vec_f32};
-use crate::deepseek::ops::rms_norm_w;
-use crate::gguf::Gguf;
-use crate::weights::dot;
+use crate::tensor::mat::{Mat, matvec_rows, vec_f32};
+use crate::tensor::ops::rms_norm_w;
+use crate::files::gguf::Gguf;
+use crate::files::weights::dot;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::path::Path;
@@ -83,7 +83,7 @@ fn rope_neox_inplace(v: &mut [f32], n_heads: usize, hd: usize, pos: usize, base:
     }
 }
 
-/// DFlash2 `GroupedDynamicCausalConv` (matches `src/vulkan/shaders/dflash2_conv.comp`).
+/// DFlash2 `GroupedDynamicCausalConv` (matches `src/backend/vulkan/shaders/dflash2_conv.comp`).
 /// `x`: `[T, H]`, `dyn_w`: `[T, 2, K, G]`, `base`: `[2, K, H]`, `part`: 0 (prepare) or 1 (finish).
 fn dflash2_conv(x: &[f32], dyn_w: &[f32], base: &[f32], h: usize, gs: usize, k: usize, t_len: usize, part: usize) -> Vec<f32> {
     let g_cnt = h / gs;
@@ -440,7 +440,7 @@ impl<'a> DFlash<'a> {
             let mrefs: Vec<&[f32]> = m_in.chunks_exact(ne).collect();
             let mut gy = matvec_rows(&dl.gate, &mrefs);
             let uy = matvec_rows(&dl.up, &mrefs);
-            for (g, u) in gy.iter_mut().zip(&uy) { *g = crate::ops::silu(*g) * *u; }
+            for (g, u) in gy.iter_mut().zip(&uy) { *g = crate::cpu::ops::silu(*g) * *u; }
             let nf = dl.gate.rows;
             let grefs: Vec<&[f32]> = gy.chunks_exact(nf).collect();
             let mut fo = matvec_rows(&dl.down, &grefs);
@@ -501,7 +501,7 @@ impl<'a> DFlash<'a> {
             (0..k_eff)
                 .map(|i| {
                     let row = &logits[i * n_voc..(i + 1) * n_voc];
-                    crate::ops::argmax(row) as u32
+                    crate::cpu::ops::argmax(row) as u32
                 })
                 .collect()
         }
@@ -517,6 +517,26 @@ pub trait Target {
     /// Reads `id` and `draft`, keeps `id` and the drafts it would have picked itself, and returns these with the logits after them.
     fn verify(&mut self, id: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>);
 }
+
+/// Lets DFlash draft for model `$m`, which `$seq` holds as `m` beside `dflash: Option<Drafter>`: what the drafter
+/// remembers goes back with the model.
+macro_rules! drafts {
+    ($seq:ident, $m:path) => {
+        impl $crate::engine::dflash::Target for $m {
+            fn embed_tok(&self, tok: u32, out: &mut [f32]) { Self::embed_tok(self, tok, out) }
+            fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { Self::lm_head_rows(self, xs) }
+            fn take_feats(&mut self) -> Vec<Vec<f32>> { self.take_pending_feats() }
+            fn verify(&mut self, id: u32, draft: &[u32], eos: &[u32]) -> (Vec<u32>, Vec<f32>) { self.verify_greedy(id, draft, eos) }
+        }
+        impl $crate::engine::kv::Sequence for $seq<'_> {
+            fn kv(&self) -> &$crate::engine::kv::Kv { &self.m.kv }
+            fn kv_mut(&mut self) -> &mut $crate::engine::kv::Kv { &mut self.m.kv }
+            fn holds(&mut self, p: &mut $crate::engine::kv::Parts) { self.m.holds(p); if let Some(d) = &mut self.dflash { d.holds(p); } }
+            fn moved(&mut self) { self.m.moved(); }
+        }
+    };
+}
+pub(crate) use drafts;
 
 /// DFlash with the size of its blocks, which follows how many drafts are accepted.
 pub struct Drafter { net: DFlash<'static>, block: usize, pause: usize, pub drafts: (usize, usize) }

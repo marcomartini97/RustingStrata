@@ -2,7 +2,7 @@
 //! with both activations and a shared expert of the routed ones' width or another. `STRATA_TEST_GPU=cuda` runs it
 //! with a VRAM cache.
 mod common;
-use rusting_strata::{deepseek::mat::Mat, engine::moe::{Act, Balance, Experts, Ffn, Moe, route_sigmoid}, quant::GgmlType};
+use rusting_strata::{tensor::mat::Mat, engine::moe::{Act, Balance, Experts, Ffn, Moe, route_sigmoid}, quant::GgmlType};
 
 const NL: usize = 64;
 const NF: usize = 96;

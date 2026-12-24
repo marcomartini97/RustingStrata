@@ -1,0 +1,392 @@
+//! GLM-5.3-Flash (GGUF arch `glm5-next`): hyperparameters and tensor-table validation.
+//! Mirrors llama.cpp `src/models/glm5-next.cpp` (hparams and tensor creation).
+
+pub mod forward;
+use crate::{text::{chat::{Json, Msg}, tokenizer::Tokenizer}, engine::{self, Arch, Calls, Opts, Place, Rows, Turn}, files::gguf::Gguf};
+use anyhow::{Context, ensure};
+
+/// Token mixer of a layer: Kimi Delta Attention (linear) or DSA (MLA with a k-pool indexer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind { Kda, Dsa }
+
+#[derive(Clone, Debug)]
+pub struct GlmConfig {
+    /// All blocks in the file, including the trailing NextN (MTP) block.
+    pub n_layer_file: usize,
+    /// Blocks used for normal decoding (file blocks minus NextN blocks).
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_head: usize,
+    pub n_vocab: usize,
+    pub n_ff: usize,
+    pub n_dense: usize,
+    pub eps: f32,
+    pub kda_eps: f32,
+    pub kind: Vec<LayerKind>,
+    pub conv_k: usize,
+    pub kda_head_dim: usize,
+    pub gate_lower_bound: f32,
+    pub q_lora: usize,
+    pub kv_lora: usize,
+    /// MLA per-head widths before absorption (k = v = 256).
+    pub k_mla: usize,
+    pub v_mla: usize,
+    pub idx_n_head: usize,
+    pub idx_head_dim: usize,
+    pub idx_top_k: usize,
+    /// Trained context (`glm5-next.context_length`), the default request limit.
+    pub n_ctx_train: usize,
+    pub kpool: usize,
+    pub hc_n: usize,
+    pub hc_eps: f32,
+    pub hc_iters: usize,
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
+    pub n_shared: usize,
+    pub weights_norm: bool,
+    pub weights_scale: f32,
+    pub clamp_exp: Vec<f32>,
+    pub clamp_shexp: Vec<f32>,
+    pub n_nextn: usize,
+}
+
+impl GlmConfig {
+    pub fn from_gguf(g: &Gguf) -> anyhow::Result<GlmConfig> {
+        let arch = g.get("general.architecture")?.as_str().unwrap_or("");
+        ensure!(arch == "glm5-next", "architecture '{arch}' is not glm5-next");
+        let k = |s: &str| format!("glm5-next.{s}");
+        let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
+        let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
+        let arr_f = |s: &str| -> anyhow::Result<Vec<f32>> {
+            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_f32().with_context(|| k(s))).collect()
+        };
+        let n_layer_file = u("block_count")?;
+        let n_nextn = u("nextn_predict_layers")?;
+        ensure!(n_nextn <= n_layer_file, "nextn_predict_layers > block_count");
+        let kv_heads: Vec<usize> = g.get(&k("attention.head_count_kv"))?.as_arr().context("head_count_kv")?
+            .iter().map(|v| v.as_u64().context("head_count_kv entry")).collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter().map(|x| x as usize).collect();
+        ensure!(kv_heads.len() >= n_layer_file, "head_count_kv has {} entries for {n_layer_file} layers", kv_heads.len());
+        let kind = kv_heads.iter().take(n_layer_file).map(|&h| if h == 0 { LayerKind::Kda } else { LayerKind::Dsa }).collect();
+        let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
+        let c = GlmConfig {
+            n_layer_file,
+            n_layer: n_layer_file - n_nextn,
+            n_embd: u("embedding_length")?,
+            n_head: u("attention.head_count")?,
+            n_vocab: emb.dims[1] as usize,
+            n_ff: u("feed_forward_length")?,
+            n_dense: u("leading_dense_block_count")?,
+            eps: f("attention.layer_norm_rms_epsilon")?,
+            kda_eps: f("attention.layer_norm_epsilon")?,
+            kind,
+            conv_k: u("ssm.conv_kernel")?,
+            kda_head_dim: u("kda.head_dim")?,
+            gate_lower_bound: f("kda.gate_lower_bound")?,
+            q_lora: u("attention.q_lora_rank")?,
+            kv_lora: u("attention.kv_lora_rank")?,
+            k_mla: u("attention.key_length_mla")?,
+            v_mla: u("attention.value_length_mla")?,
+            idx_n_head: u("attention.indexer.head_count")?,
+            idx_head_dim: u("attention.indexer.key_length")?,
+            idx_top_k: u("attention.indexer.top_k")?,
+            n_ctx_train: u("context_length")?,
+            kpool: u("attention.indexer.kpool")?,
+            hc_n: u("hyper_connection.count")?,
+            hc_eps: f("hyper_connection.epsilon")?,
+            hc_iters: u("hyper_connection.sinkhorn_iterations")?,
+            n_expert: u("expert_count")?,
+            n_used: u("expert_used_count")?,
+            n_ff_exp: u("expert_feed_forward_length")?,
+            n_ff_shexp: u("expert_shared_feed_forward_length")?,
+            n_shared: u("expert_shared_count")?,
+            weights_norm: g.get(&k("expert_weights_norm"))?.as_u64().unwrap_or(0) != 0,
+            weights_scale: f("expert_weights_scale")?,
+            clamp_exp: arr_f("swiglu_clamp_exp")?,
+            clamp_shexp: arr_f("swiglu_clamp_shexp")?,
+            n_nextn,
+        };
+        ensure!(u("expert_gating_func")? == 2, "only sigmoid expert gating (2) is supported");
+        ensure!(c.hc_n == 4, "only 4 hyper-connection streams are supported");
+        ensure!(c.n_shared == 1 && c.n_ff_shexp == c.n_ff_exp, "unexpected shared-expert shape");
+        ensure!(c.n_head * c.kda_head_dim == 8192 && c.kda_head_dim == 128, "unexpected KDA dimensions");
+        ensure!(c.clamp_exp.len() >= n_layer_file && c.clamp_shexp.len() >= n_layer_file, "swiglu clamp arrays too short");
+        ensure!(c.n_dense <= c.n_layer, "leading_dense_block_count out of range");
+        Ok(c)
+    }
+
+    pub fn n_kda(&self) -> usize { self.kind[..self.n_layer].iter().filter(|&&k| k == LayerKind::Kda).count() }
+    pub fn n_dsa(&self) -> usize { self.n_layer - self.n_kda() }
+
+    /// Every tensor of the model with its expected dims (GGUF order: fastest first), as llama.cpp creates them.
+    pub fn expected_tensors(&self) -> Vec<(String, Vec<u64>)> {
+        let (e, h, nh) = (self.n_embd as u64, self.hc_n as u64, self.n_head as u64);
+        let (ff, ffe, ne) = (self.n_ff as u64, self.n_ff_exp as u64, self.n_expert as u64);
+        let (ql, kl, kd) = (self.q_lora as u64, self.kv_lora as u64, self.k_mla as u64);
+        let (vd, di) = (self.v_mla as u64, nh * self.kda_head_dim as u64);
+        let (ni, nih, hd) = (self.idx_head_dim as u64, self.idx_n_head as u64, self.kda_head_dim as u64);
+        let mix = (2 + h) * h;
+        let mut v: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![e, self.n_vocab as u64]),
+            ("output_norm.weight".into(), vec![e]),
+            ("output.weight".into(), vec![e, self.n_vocab as u64]),
+        ];
+        for il in 0..self.n_layer_file {
+            let b = |n: &str| format!("blk.{il}.{n}");
+            let mut t = |n: &str, d: Vec<u64>| v.push((b(n), d));
+            t("attn_norm.weight", vec![e]);
+            t("ffn_norm.weight", vec![e]);
+            for s in ["attn", "ffn"].into_iter().filter(|_| il < self.n_layer) { // the NextN block has no hyper-connections
+                t(&format!("hc_{s}_fn.weight"), vec![h * e, mix]);
+                t(&format!("hc_{s}_base.weight"), vec![mix]);
+                t(&format!("hc_{s}_scale.weight"), vec![3]);
+            }
+            match self.kind[il] {
+                LayerKind::Kda => {
+                    t("attn_q.weight", vec![e, di]);
+                    t("attn_k.weight", vec![e, di]);
+                    t("attn_v.weight", vec![e, di]);
+                    t("attn_output.weight", vec![di, e]);
+                    t("ssm_a", vec![nh]);
+                    t("ssm_beta.weight", vec![e, nh]);
+                    for s in ["q", "k", "v"] { t(&format!("ssm_conv1d_{s}.weight"), vec![self.conv_k as u64, 1, di]); }
+                    t("ssm_dt.bias", vec![di]);
+                    t("ssm_f_a.weight", vec![e, hd]);
+                    t("ssm_f_b.weight", vec![hd, di]);
+                    t("ssm_g_a.weight", vec![e, hd]);
+                    t("ssm_g_b.weight", vec![hd, di]);
+                    t("ssm_norm.weight", vec![hd]);
+                }
+                LayerKind::Dsa => {
+                    t("attn_q_a.weight", vec![e, ql]);
+                    t("attn_q_a_norm.weight", vec![ql]);
+                    t("attn_q_b.weight", vec![ql, nh * kd]);
+                    t("attn_kv_a_mqa.weight", vec![e, kl]);
+                    t("attn_kv_a_norm.weight", vec![kl]);
+                    t("attn_k_b.weight", vec![kd, kl, nh]);
+                    t("attn_v_b.weight", vec![kl, vd, nh]);
+                    t("attn_output.weight", vec![nh * vd, e]);
+                    t("indexer.attn_k.weight", vec![e, ni]);
+                    t("indexer.attn_q_b.weight", vec![ql, nih * ni]);
+                    t("indexer.k_norm.weight", vec![ni]);
+                    t("indexer.k_norm.bias", vec![ni]);
+                    t("indexer.proj.weight", vec![e, nih]);
+                    t("indexer_compressor_ape.weight", vec![ni, self.kpool as u64]);
+                    t("indexer_compressor_gate.weight", vec![e, ni]);
+                }
+            }
+            if il < self.n_dense {
+                t("ffn_gate.weight", vec![e, ff]);
+                t("ffn_up.weight", vec![e, ff]);
+                t("ffn_down.weight", vec![ff, e]);
+            } else {
+                t("ffn_gate_inp.weight", vec![e, ne]);
+                t("exp_probs_b.bias", vec![ne]);
+                t("ffn_gate_exps.weight", vec![e, ffe, ne]);
+                t("ffn_up_exps.weight", vec![e, ffe, ne]);
+                t("ffn_down_exps.weight", vec![ffe, e, ne]);
+                let fs = ffe * self.n_shared as u64;
+                t("ffn_gate_shexp.weight", vec![e, fs]);
+                t("ffn_up_shexp.weight", vec![e, fs]);
+                t("ffn_down_shexp.weight", vec![fs, e]);
+            }
+            if il >= self.n_layer {
+                t("nextn.eh_proj.weight", vec![2 * e, e]);
+                t("nextn.enorm.weight", vec![e]);
+                t("nextn.hnorm.weight", vec![e]);
+                t("nextn.shared_head_norm.weight", vec![e]);
+            }
+        }
+        v
+    }
+
+    /// Check every expected tensor exists with the expected dims and a supported quant type, and nothing else is in the file.
+    pub fn validate(&self, g: &Gguf) -> anyhow::Result<()> {
+        let mut errs = vec![];
+        let exp = self.expected_tensors();
+        for (name, dims) in &exp {
+            match g.tensors.get(name) {
+                None => errs.push(format!("missing tensor {name}")),
+                Some(t) => {
+                    // Per-expert and 2-D conv tensors may carry trailing 1s; compare ignoring them.
+                    let trim = |d: &[u64]| { let mut d = d.to_vec(); while d.len() > 1 && d.last() == Some(&1) { d.pop(); } d };
+                    if trim(&t.dims) != trim(dims) { errs.push(format!("{name}: dims {:?}, expected {:?}", t.dims, dims)); }
+                    if let Err(e) = crate::quant::GgmlType::from_u32(t.ty) { errs.push(format!("{name}: {e}")); }
+                }
+            }
+        }
+        if g.tensors.len() != exp.len() {
+            let known: std::collections::HashSet<&str> = exp.iter().map(|(n, _)| n.as_str()).collect();
+            for n in g.tensors.keys().filter(|n| !known.contains(n.as_str())) { errs.push(format!("unexpected tensor {n}")); }
+        }
+        ensure!(errs.is_empty(), "{} tensor problems:\n{}", errs.len(), errs.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+        Ok(())
+    }
+}
+
+/// GLM-5.3 chat template (default reasoning effort, thinking on). `msgs` = (role, content) with role system|user|assistant.
+/// Matches llama.cpp `/apply-template` for plain text messages (no tools).
+pub fn chat_prompt(msgs: &[(&str, &str)]) -> String {
+    chat_prompt_tools(&msgs.iter().map(|(r, c)| Msg::new(r, c)).collect::<Vec<_>>(), &[])
+}
+
+/// The template with tools (from `chat::tool_def`), assistant `calls` and `tool` messages; matches llama.cpp
+/// `/apply-template` (tools/glm_ref/tpl_tools.json).
+// ponytail: tool results print in message order; the template re-sorts them by tool_call_id to the order of the calls.
+pub fn chat_prompt_tools(msgs: &[Msg], tools: &[Json]) -> String {
+    let mut s = String::from("[gMASK]<sop><|system|>Reasoning Effort: Max");
+    if !tools.is_empty() {
+        s += "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        for t in tools { s += "\n"; s += &t.get("function").dump(); }
+        s += "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+    }
+    for (i, m) in msgs.iter().enumerate() {
+        let c = m.content.as_str();
+        match m.role.as_str() {
+            "user" => s += &format!("<|user|>{c}"),
+            "assistant" => {
+                let (r, a) = match (&m.reasoning, c.split_once("</think>")) {
+                    // earlier reasoning is kept (template default clear_thinking=false)
+                    (Some(r), _) => (r.as_str(), c),
+                    (None, Some((r, a))) => (r.rsplit("<think>").next().unwrap_or(r), a),
+                    (None, None) => ("", c),
+                };
+                s += &format!("<|assistant|><think>{r}</think>{}", a.trim());
+                for call in &m.calls {
+                    s += &format!("<tool_call>{}", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o { s += &format!("<arg_key>{k}</arg_key><arg_value>{}</arg_value>", v.as_str().map_or_else(|| v.dump(), String::from)); }
+                    }
+                    s += "</tool_call>";
+                }
+            }
+            "tool" => {
+                if i == 0 || msgs[i - 1].role != "tool" { s += "<|observation|>"; }
+                s += &format!("<tool_response>{c}</tool_response>");
+            }
+            _ => s += &format!("<|system|>{c}"),
+        }
+    }
+    s + "<|assistant|><think>"
+}
+
+/// Tool calls in a reply (after its think block): the text before them and each call's name and JSON arguments.
+/// None when there is no call or one is malformed. A value is a string when the tool's schema says so, else JSON if
+/// it parses, else a string.
+fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+    crate::text::chat::parse_after_think(text, "<think>", "</think>", |from| {
+        let start = from + text[from..].find("<tool_call>")?;
+        let (mut rest, mut calls) = (&text[start..], vec![]);
+        let mut end = start;
+        while !rest.trim_start().is_empty() {
+            let (inner, r) = rest.trim_start().strip_prefix("<tool_call>")?.split_once("</tool_call>")?;
+            end = text.len() - r.len();
+            rest = r;
+            let p = inner.find("<arg_key>").unwrap_or(inner.len());
+            let (name, mut a) = (inner[..p].trim(), &inner[p..]);
+            if !crate::text::chat::valid_tool_name(name) { return None; }
+            let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name)).map_or(&Json::Null, |f| f.get("parameters").get("properties"));
+            let mut args = vec![];
+            while let Some(x) = a.strip_prefix("<arg_key>") {
+                let (k, x) = x.split_once("</arg_key>")?;
+                let (v, x) = x.strip_prefix("<arg_value>")?.split_once("</arg_value>")?;
+                a = x;
+                let string = props.get(k).get("type").as_str() == Some("string");
+                args.push((k.to_string(), if string { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+            }
+            if !a.is_empty() { return None; }
+            calls.push((name.to_string(), Json::Obj(args).tool_args()));
+        }
+        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
+    })
+}
+
+#[derive(Default)]
+pub struct Glm;
+
+impl engine::Model for forward::GlmModel<'_> {
+    engine::sequence!(self, forks);
+    fn ctx(&self) -> usize { crate::ctx_limit(self.cfg.n_ctx_train) }
+    fn dims(&self) -> (usize, usize) { (self.cfg.n_vocab, self.cfg.n_embd) }
+    fn chunk(&self) -> usize { engine::chunk(Glm::CHUNK) }
+    fn prefill(&mut self, ids: &[u32], _: Rows) -> anyhow::Result<Vec<f32>> { Ok(Self::prefill(self, ids)) }
+    fn step(&mut self, id: u32) -> anyhow::Result<Vec<f32>> { Ok(Self::step(self, id)) }
+    fn experts(&self) -> Option<(usize, usize, usize)> { Some((self.cfg.n_layer.saturating_sub(self.cfg.n_dense), self.cfg.n_expert, 0)) }
+    fn describe(&self) -> String {
+        let c = &self.cfg;
+        format!("glm5-next: {} layers ({} KDA, {} DSA) + {} NextN, {} experts ({} used)", c.n_layer, c.n_kda(), c.n_dsa(), c.n_nextn, c.n_expert, c.n_used)
+    }
+}
+
+impl Arch for Glm {
+    type Model<'a> = forward::GlmModel<'a>;
+    const NAMES: &'static [&'static str] = &["glm5-next"];
+    const CHUNK: usize = 512;
+    fn call_tag(&self) -> &'static str { "<tool_call>" }
+    /// Two layers of read-ahead cover the SSD's latency; more would evict the pages the current layer needs.
+    fn load<'a>(g: &'a Gguf, _: &'a Tokenizer, _: &Opts) -> anyhow::Result<forward::GlmModel<'a>> {
+        engine::place(Place { share: Some("0.9"), prefetch: Some(2), ..Default::default() });
+        forward::GlmModel::new(g)
+    }
+    /// The template has no switch for the reasoning.
+    fn render(&self, t: &Turn) -> anyhow::Result<String> { Ok(chat_prompt_tools(t.msgs, t.tools)) }
+    fn calls(&self, text: &str, tools: &[Json]) -> Option<(String, Calls)> { parse_calls(text, tools) }
+    /// The end-of-turn and end-of-message tokens end a reply too, as in llama.cpp.
+    fn stops(&self, tok: &Tokenizer) -> Vec<u32> {
+        let mut e = tok.eos_ids();
+        for t in ["<|user|>", "<|observation|>"] { if let Some(t) = tok.token_id(t) && !e.contains(&t) { e.push(t); } }
+        e
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::{chat_prompt, chat_prompt_tools, parse_calls};
+
+    /// Expected strings come from llama.cpp b12119 `/apply-template` (tools/glm_ref/llama_tok.json).
+    #[test]
+    fn template_matches_llama() {
+        let j: serde_json::Value = serde_json::from_str(include_str!("../../../tools/glm_ref/llama_tok.json")).unwrap();
+        let t = &j["tpl"];
+        assert_eq!(chat_prompt(&[("user", "Hello")]), t[0]["prompt"].as_str().unwrap());
+        let m = [("system", "Be brief."), ("user", "Hi"), ("assistant", "Hey"), ("user", "Bye")];
+        assert_eq!(chat_prompt(&m), t[1]["prompt"].as_str().unwrap());
+    }
+
+    #[test]
+    fn tools_match_llama() {
+        // crate Json keeps key order; serde_json::Value would sort the tool schemas' keys.
+        let j: crate::text::chat::Json = serde_json::from_str(include_str!("../../../tools/glm_ref/tpl_tools.json")).unwrap();
+        let crate::text::chat::Json::Arr(cases) = j else { panic!() };
+        for c in &cases {
+            let q = crate::server::http::chat_request(c.get("req").dump().as_bytes()).unwrap();
+            assert_eq!(chat_prompt_tools(&q.messages, &q.tools), c.get("prompt").as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn parses_calls() {
+        let t = r#"[{"type":"function","function":{"name":"f","parameters":{"properties":{"s":{"type":"string"},"lat":{"type":"number"}}}}}]"#;
+        let tools: Vec<crate::text::chat::Json> = serde_json::from_str(t).unwrap();
+        let (txt, c) = parse_calls("<think>a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value><arg_key>n</arg_key><arg_value>[1, 2]</arg_value></tool_call>", &tools).unwrap();
+        assert_eq!(txt, "<think>a <tool_call> b</think>ok");
+        assert_eq!(c, vec![("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string())]);
+        let (_, calls) = parse_calls("<tool_call>f<arg_key>lat</arg_key><arg_value>37.7749295</arg_value></tool_call>", &tools).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["lat"].as_f64(), Some(37.7749295));
+        assert!(parse_calls("plain", &tools).is_none());
+        // Literal </think> inside an argument must not drop the call, while unclosed <think> must not fire calls.
+        let with_close = "<think>plan</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call>";
+        assert_eq!(parse_calls(with_close, &tools), Some(("<think>plan</think>ok".into(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into())])));
+        assert_eq!(parse_calls("<think>plan <tool_call>f</tool_call>", &tools), None);
+        assert_eq!(parse_calls("<tool_call></tool_call>", &tools), None);
+        // Literal </think> in the first of multiple calls without a think block keeps every call,
+        // while a prompt-opened think block mentioning an unclosed <tool_call> still parses the real call after </think>.
+        let multi = "<tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call><tool_call>g</tool_call>";
+        assert_eq!(parse_calls(multi, &tools), Some((String::new(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())])));
+        let prompt_tag = "a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value></tool_call>";
+        assert_eq!(parse_calls(prompt_tag, &tools), Some(("a <tool_call> b</think>ok".into(), vec![("f".into(), r#"{"s": "12"}"#.into())])));
+    }
+}

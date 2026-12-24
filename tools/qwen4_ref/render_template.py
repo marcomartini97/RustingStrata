@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the Qwen4-35B-A3B chat template with jinja2 for the cases in src/chat.rs qwen4_tests.
+"""Render the Qwen4-35B-A3B chat template with jinja2 for the cases in src/text/chat.rs qwen4_tests.
 usage: python3 -I render_template.py chat_template.jinja
 The template is the GGUF's tokenizer.chat_template. It uses the `generation` tag of transformers, which renders its body."""
 import json, sys, jinja2

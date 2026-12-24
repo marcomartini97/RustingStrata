@@ -1,7 +1,7 @@
 //! `--parallel`: several sequences on the same weights. A model says how to make one more; how many fit, and which request
 //! runs on which, is decided here and in `sched`.
 use super::kv::Sequence;
-use crate::deepseek::mat::dev;
+use crate::tensor::mat::dev;
 
 /// A sequence that can have others next to it on the same weights.
 pub trait Forks: Sequence + Sized {

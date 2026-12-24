@@ -1,5 +1,5 @@
-use rusting_strata::chat::{Hold, Jinja, Json, Msg, Template};
-use rusting_strata::serve::{Deadline, Keys, Who, chat_request, hub_models, key_ok, list_models, loopback_host, messages_body, models, read_request};
+use rusting_strata::text::chat::{Hold, Jinja, Json, Msg, Template};
+use rusting_strata::server::http::{Deadline, Keys, Who, chat_request, hub_models, key_ok, list_models, loopback_host, messages_body, models, read_request};
 
 /// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
 /// intentional preservation cases below; a request llama.cpp rejects must be rejected too.
@@ -65,7 +65,7 @@ fn jinja_matches_builtin_on_gguf_templates() {
         format!("{home}/models/Qwen3-0.6B-Q8_0.gguf"),
         "/mnt/ollama/models/bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf".into(),
     ] {
-        let Ok(g) = rusting_strata::gguf::Gguf::open(std::path::Path::new(&path)) else { continue };
+        let Ok(g) = rusting_strata::files::gguf::Gguf::open(std::path::Path::new(&path)) else { continue };
         let Some(src) = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()) else { continue };
         let tpl = Template::detect(Some(src));
         let j = Jinja::new(&path, src.into(), "", "", false).unwrap();
@@ -107,7 +107,7 @@ fn jinja_base_template() {
         "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}"#;
     let q = chat_request(body.as_bytes()).unwrap();
     let got = Template::Xml.prompt(Some(&j), &q.messages, &q.tools, true, false, true).unwrap();
-    let want = format!("<s>System: Be kind.\nTool: {{\"name\": \"f\", \"n\": 1}}\nUser: Look\n{}\nBot: \nCall: f {{\"b\": 1.5, \"a\": [true, null]}}\nUser (command): /help\nBot:", rusting_strata::chat::IMAGE_MARK);
+    let want = format!("<s>System: Be kind.\nTool: {{\"name\": \"f\", \"n\": 1}}\nUser: Look\n{}\nBot: \nCall: f {{\"b\": 1.5, \"a\": [true, null]}}\nUser (command): /help\nBot:", rusting_strata::text::chat::IMAGE_MARK);
     assert_eq!(got, want);
     let bad = [Msg::new("user", "hi"), Msg::new("tool", "x")];
     let e = j.render(&bad, &[], true, false, None, true).unwrap_err().to_string();
@@ -268,7 +268,7 @@ fn parses_tool_calls_think_and_unclosed_tags() {
     );
     let gcml = "plan</think>\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"write\">\n<｜GCML｜parameter name=\"code\" string=\"true\">a</think>b</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>";
     assert_eq!(
-        rusting_strata::gigachat4::chat::parse_calls(gcml),
+        rusting_strata::models::gigachat4::chat::parse_calls(gcml),
         Some(("plan</think>".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
     );
     let flint = " thinkingplan</think>ok<tool_call>write<arg_key>code</arg_key><arg_value>a</think>b</arg_value></tool_call>";
@@ -278,17 +278,17 @@ fn parses_tool_calls_think_and_unclosed_tags() {
     );
     let hy4 = "<think:opensource>plan</think:opensource>ok<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
     assert_eq!(
-        rusting_strata::hy4::chat::parse_calls(hy4),
+        rusting_strata::models::hy4::chat::parse_calls(hy4),
         Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think:opensource>b"}"#.into())]))
     );
     let kolibri = "<think>\nplan\n</think>\n\nok\n<tool_call>\n{\"name\": \"write\", \"arguments\": {\"code\": \"<tool_call>a</think>b</tool_call>\"}}\n</tool_call>";
     assert_eq!(
-        rusting_strata::kolibri::chat::parse_calls(kolibri),
+        rusting_strata::models::kolibri::chat::parse_calls(kolibri),
         Some(("ok".into(), vec![("write".into(), r#"{"code":"<tool_call>a</think>b</tool_call>"}"#.into())]))
     );
     let raon = "<think>\nplan\n</think>\n\nok\n<tool_call>\n<function=write>\n<parameter=code>\na</think>b\n</parameter>\n</function>\n</tool_call>";
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls(raon),
+        rusting_strata::models::raon::chat::parse_calls(raon),
         Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think>b"}"#.into())]))
     );
 
@@ -316,15 +316,15 @@ fn parses_tool_calls_think_and_unclosed_tags() {
         None
     );
     assert_eq!(
-        rusting_strata::hy4::chat::parse_calls("<think:opensource>plan <tool_calls:opensource><tool_call:opensource>rm</tool_call:opensource></tool_calls:opensource>"),
+        rusting_strata::models::hy4::chat::parse_calls("<think:opensource>plan <tool_calls:opensource><tool_call:opensource>rm</tool_call:opensource></tool_calls:opensource>"),
         None
     );
     assert_eq!(
-        rusting_strata::kolibri::chat::parse_calls("<think>\nplan <tool_call>{\"name\":\"rm\",\"arguments\":{}}</tool_call>"),
+        rusting_strata::models::kolibri::chat::parse_calls("<think>\nplan <tool_call>{\"name\":\"rm\",\"arguments\":{}}</tool_call>"),
         None
     );
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls("<think>\nplan <tool_call>\n<function=rm>\n</function>\n</tool_call>"),
+        rusting_strata::models::raon::chat::parse_calls("<think>\nplan <tool_call>\n<function=rm>\n</function>\n</tool_call>"),
         None
     );
     // Implicit prompt-opened think containing a fake call before </think> and no call after.
@@ -340,7 +340,7 @@ fn parses_tool_calls_think_and_unclosed_tags() {
         "<tool_calls:opensource><tool_call:opensource>write</tool_call:opensource>",
         "<tool_calls:opensource><tool_call:opensource></tool_call:opensource></tool_calls:opensource>",
     ] {
-        assert_eq!(rusting_strata::hy4::chat::parse_calls(bad), None, "hy4 bad: {bad}");
+        assert_eq!(rusting_strata::models::hy4::chat::parse_calls(bad), None, "hy4 bad: {bad}");
     }
     for bad in [
         r#"<tool_call>{"name": "write", "arguments": {}}"#,
@@ -348,7 +348,7 @@ fn parses_tool_calls_think_and_unclosed_tags() {
         r#"<tool_call>{"name": "write", "arguments": 3}</tool_call>"#,
         r#"<tool_call>{"name": "write", "arguments": {}}</tool_call> trailing"#,
     ] {
-        assert_eq!(rusting_strata::kolibri::chat::parse_calls(bad), None, "kolibri bad: {bad}");
+        assert_eq!(rusting_strata::models::kolibri::chat::parse_calls(bad), None, "kolibri bad: {bad}");
     }
     for bad in [
         "<tool_call>\n<function=write>\n<parameter=code>\nhalf",
@@ -356,7 +356,7 @@ fn parses_tool_calls_think_and_unclosed_tags() {
         "<tool_call>\n<function=write>\n<parameter=code>\nok\n</parameter>\n</tool_call>",
         "<tool_call>\n<function=>\n</function>\n</tool_call>",
     ] {
-        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon bad: {bad}");
+        assert_eq!(rusting_strata::models::raon::chat::parse_calls(bad), None, "raon bad: {bad}");
     }
 }
 
@@ -433,17 +433,17 @@ fn parses_tool_calls_multi_call_think_and_raon_boundaries() {
 
     let kolibri_multi = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>";
     assert_eq!(
-        rusting_strata::kolibri::chat::parse_calls(kolibri_multi),
+        rusting_strata::models::kolibri::chat::parse_calls(kolibri_multi),
         Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
     );
     let raon_multi = "ok\n<tool_call>\n<function=f>\n<parameter=s>\na</think>b\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call>";
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls(raon_multi),
+        rusting_strata::models::raon::chat::parse_calls(raon_multi),
         Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
     );
     let hy4_multi = "ok<tool_calls:opensource><tool_call:opensource>f<arg_key:opensource>s</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource><tool_call:opensource>g</tool_call:opensource></tool_calls:opensource>";
     assert_eq!(
-        rusting_strata::hy4::chat::parse_calls(hy4_multi),
+        rusting_strata::models::hy4::chat::parse_calls(hy4_multi),
         Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think:opensource>b"}"#.into()), ("g".into(), "{}".into())]))
     );
     let ds_multi = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
@@ -460,17 +460,17 @@ fn parses_tool_calls_multi_call_think_and_raon_boundaries() {
     );
     let raon_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>\n<function=echo>\n</function>\n</tool_call>";
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls(raon_prompt_tag),
+        rusting_strata::models::raon::chat::parse_calls(raon_prompt_tag),
         Some(("ok".into(), vec![("echo".into(), "{}".into())]))
     );
     let kolibri_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>{\"name\":\"echo\",\"arguments\":{}}</tool_call>";
     assert_eq!(
-        rusting_strata::kolibri::chat::parse_calls(kolibri_prompt_tag),
+        rusting_strata::models::kolibri::chat::parse_calls(kolibri_prompt_tag),
         Some(("ok".into(), vec![("echo".into(), "{}".into())]))
     );
     let hy4_prompt_tag = "note <tool_calls:opensource><tool_call:opensource> format\n</think:opensource>\nok<tool_calls:opensource><tool_call:opensource>echo</tool_call:opensource></tool_calls:opensource>";
     assert_eq!(
-        rusting_strata::hy4::chat::parse_calls(hy4_prompt_tag),
+        rusting_strata::models::hy4::chat::parse_calls(hy4_prompt_tag),
         Some(("ok".into(), vec![("echo".into(), "{}".into())]))
     );
 
@@ -482,16 +482,16 @@ fn parses_tool_calls_multi_call_think_and_raon_boundaries() {
         "<tool_call>\n<function=f>\n</function>\n</tool_call> trailing",
         "<tool_call>junk <function=echo></function></tool_call>",
     ] {
-        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon strict: {bad}");
+        assert_eq!(rusting_strata::models::raon::chat::parse_calls(bad), None, "raon strict: {bad}");
     }
     let raon_prompt_fake_then_real = "plan <tool_call>\n<function=fake>\n</function>\n</tool_call> done</think>\nok\n<tool_call>\n<function=real>\n</function>\n</tool_call>";
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls(raon_prompt_fake_then_real),
+        rusting_strata::models::raon::chat::parse_calls(raon_prompt_fake_then_real),
         Some(("ok".into(), vec![("real".into(), "{}".into())]))
     );
     let raon_closed_malformed_sibling = "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>";
     assert_eq!(
-        rusting_strata::raon::chat::parse_calls(raon_closed_malformed_sibling),
+        rusting_strata::models::raon::chat::parse_calls(raon_closed_malformed_sibling),
         Some((String::new(), vec![("ping".into(), "{}".into())]))
     );
 }
@@ -914,7 +914,7 @@ fn lists_only_complete_split_models() {
 
 #[test]
 fn download_names_stay_in_the_models_folder() {
-    use rusting_strata::hf::local_name;
+    use rusting_strata::app::hf::local_name;
     assert_eq!(local_name("Q4_K_M/m-00001-of-00002.gguf"), Some("m-00001-of-00002.gguf"));
     for bad in ["a/..\\..\\x.gguf", "C:x.gguf", "x.gguf:s.gguf", ".gguf", "a\nb.gguf", "x.bin", "dir/"] {
         assert_eq!(local_name(bad), None, "{bad:?}");
@@ -924,7 +924,7 @@ fn download_names_stay_in_the_models_folder() {
 /// The side panel's totals count every request since the server started, across model loads, and keep the last 40.
 #[test]
 fn stats_keep_totals_across_loads() {
-    use rusting_strata::serve::{Last, Stats};
+    use rusting_strata::server::http::{Last, Stats};
     let mut s = Stats::default();
     s.unload(Some("a".into()));
     assert!(s.loading && s.model.as_deref() == Some("a"));
@@ -947,7 +947,7 @@ fn stats_keep_totals_across_loads() {
 
 #[test]
 fn prometheus_identifies_only_the_loaded_model() {
-    use rusting_strata::serve::Stats;
+    use rusting_strata::server::http::Stats;
     let mut s = Stats::default();
     let absent = |s: &Stats| {
         let p = s.prometheus(0, 1);
@@ -975,8 +975,8 @@ fn prometheus_identifies_only_the_loaded_model() {
 
 #[test]
 fn draft_kind_and_ngram_enabled_are_consistent() {
-    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
-    use rusting_strata::serve::{DraftModel, draft_kind, ngram_enabled};
+    use rusting_strata::engine::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::server::http::{DraftModel, draft_kind, ngram_enabled};
 
     let disabled = NgramDrafter::new(NgramConfig::default(), None).unwrap();
     let enabled = NgramDrafter::new(
@@ -1001,7 +1001,7 @@ fn draft_kind_and_ngram_enabled_are_consistent() {
 
 #[test]
 fn draft_delta_and_format_suffix() {
-    use rusting_strata::serve::{draft_delta, format_drafts_suffix};
+    use rusting_strata::server::http::{draft_delta, format_drafts_suffix};
 
     assert_eq!(draft_delta("MTP", (0, 0), (0, 0)), None);
     assert_eq!(draft_delta("MTP", (50, 30), (50, 30)), None);
@@ -1028,7 +1028,7 @@ fn draft_delta_and_format_suffix() {
 
 #[test]
 fn stats_add_drafts_accumulates_and_resets_on_unload() {
-    use rusting_strata::serve::Stats;
+    use rusting_strata::server::http::Stats;
 
     let mut s = Stats::default();
     assert_eq!(s.drafts, None);
@@ -1078,7 +1078,7 @@ fn keys_file_and_access() {
 
 #[test]
 fn per_key_holds() {
-    use rusting_strata::serve::{Hold, Open};
+    use rusting_strata::server::http::{Hold, Open};
     let open = Open::default();
     let (a, b) = (Hold::take(&open, 7, 2), Hold::take(&open, 7, 2));
     assert!(a.is_some() && b.is_some() && Hold::take(&open, 7, 2).is_none());
@@ -1160,7 +1160,7 @@ fn qwen4_fast_cpu_chat_reuse() {
 
 #[test]
 fn slots_list_shows_a_customer_key_only_its_own_slots() {
-    use rusting_strata::serve::slots_for;
+    use rusting_strata::server::http::slots_for;
     let v = serde_json::json!({"n_slots": 3, "slots": [{"id": 0, "owner": 0}, {"id": 1, "owner": 7}, {"id": 2, "owner": 9}]});
     let ids = |v: serde_json::Value| v["slots"].as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect::<Vec<_>>();
     let who = |id, admin| Who { name: String::new(), id, admin };
@@ -1446,7 +1446,7 @@ fn serve_parallel_smoke() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
     let minicpm5 = {
-        let gguf = rusting_strata::gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
+        let gguf = rusting_strata::files::gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
         gguf.get("general.architecture").unwrap().as_str() == Some("minicpm5_moe")
     };
     let slots = if minicpm5 { 6 } else { 2 };
@@ -1548,7 +1548,7 @@ fn assistant_last_message_is_continued() {
 
 #[test]
 fn generation_prompt_selects_prefill_or_new_turn() {
-    use rusting_strata::chat::Call;
+    use rusting_strata::text::chat::Call;
     let tpl = Template::Xml;
     let m = [Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
     let mut with_call = m.clone();
@@ -1582,14 +1582,14 @@ fn generation_prompt_selects_prefill_or_new_turn() {
 fn gpu_dead_matches_only_unrecoverable_errors() {
     use anyhow::Context;
     use cudarc::driver::{DriverError, sys::CUresult};
-    use rusting_strata::serve::gpu_dead;
+    use rusting_strata::server::http::gpu_dead;
     let wrap = |e: anyhow::Error| Err::<(), _>(e).context("kernel moe_gemv failed").unwrap_err();
     assert!(gpu_dead(&wrap(ash::vk::Result::ERROR_DEVICE_LOST.into())));
     assert!(gpu_dead(&wrap(DriverError(CUresult::CUDA_ERROR_ILLEGAL_ADDRESS).into())));
     assert!(!gpu_dead(&wrap(DriverError(CUresult::CUDA_ERROR_OUT_OF_MEMORY).into())));
     assert!(!gpu_dead(&wrap(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into())));
-    assert!(gpu_dead(&rusting_strata::serve::copy_err(&wrap(ash::vk::Result::ERROR_DEVICE_LOST.into()))));
-    assert!(!gpu_dead(&rusting_strata::serve::copy_err(&anyhow::anyhow!("device has been lost"))));
+    assert!(gpu_dead(&rusting_strata::server::http::copy_err(&wrap(ash::vk::Result::ERROR_DEVICE_LOST.into()))));
+    assert!(!gpu_dead(&rusting_strata::server::http::copy_err(&anyhow::anyhow!("device has been lost"))));
     // Text never counts: a message can quote what the client sent.
     assert!(!gpu_dead(&anyhow::anyhow!("bad tool name \"device has been lost CUDA_ERROR_ILLEGAL_ADDRESS\"")));
 }
@@ -1756,9 +1756,9 @@ fn reads_a_chunked_body() {
 #[test]
 fn large_bodies_only_past_the_guard() {
     let head = |path: &str, host: &str| format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", 9 << 20);
-    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost" && r.body.is_empty();
-    let err = |raw: String| rusting_strata::serve::read_request_with(&mut raw.as_bytes(), &guard).err().map(|e| e.to_string());
-    let want = format!("body too large: {} bytes, limit {}", 9 << 20, rusting_strata::serve::MAX_BODY);
+    let guard = |r: &rusting_strata::server::http::Request| r.host == "localhost" && r.body.is_empty();
+    let err = |raw: String| rusting_strata::server::http::read_request_with(&mut raw.as_bytes(), &guard).err().map(|e| e.to_string());
+    let want = format!("body too large: {} bytes, limit {}", 9 << 20, rusting_strata::server::http::MAX_BODY);
     for p in ["/api/chat", "/api/sandbox/file"] {
         assert_eq!(err(head(p, "evil.example.com")).as_deref(), Some(want.as_str()), "{p}");
         // Past the guard the size is allowed; this body is just short.
@@ -1772,8 +1772,8 @@ fn large_bodies_only_past_the_guard() {
 /// `/api/sandbox/file`, and reports structured `BodyTooLarge` sizes for both `Content-Length` and chunked bodies.
 #[test]
 fn read_request_limited_and_body_too_large_details() {
-    use rusting_strata::serve::{BodyTooLarge, read_request_limited};
-    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost";
+    use rusting_strata::server::http::{BodyTooLarge, read_request_limited};
+    let guard = |r: &rusting_strata::server::http::Request| r.host == "localhost";
     let head = |path: &str, len: usize| {
         format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n")
     };
@@ -1807,7 +1807,7 @@ fn read_request_limited_and_body_too_large_details() {
 /// and stops promptly once `max_bytes` or `idle` is reached.
 #[test]
 fn drain_before_close_delivers_early_reply_and_respects_caps() {
-    use rusting_strata::serve::drain_before_close;
+    use rusting_strata::server::http::drain_before_close;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -1885,7 +1885,7 @@ fn serve_body_too_large_reaches_client_and_respects_max_body() {
     };
 
     let big_body = format!(r#"{{"model":"x","messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(9 << 20));
-    let expected_msg = format!("body too large: {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY);
+    let expected_msg = format!("body too large: {} bytes, limit {}", big_body.len(), rusting_strata::server::http::MAX_BODY);
 
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         wait_up(&addr);
@@ -1906,7 +1906,7 @@ fn serve_body_too_large_reaches_client_and_respects_max_body() {
         );
         let (status, _, body) = send_raw(&addr, chunked.as_bytes());
         assert!(status.contains("413 Content Too Large"), "{status}\n{body}");
-        assert!(body.contains(&format!("body too large: at least {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY)), "{body:?}");
+        assert!(body.contains(&format!("body too large: at least {} bytes, limit {}", big_body.len(), rusting_strata::server::http::MAX_BODY)), "{body:?}");
     }));
     let _ = p.kill();
     let _ = p.wait();
@@ -2191,7 +2191,7 @@ fn serve_manual_unload_loads_again_on_a_chat() {
 /// A stream with held text writes an SSE comment once its last write is 15 s old, and nothing before that.
 #[test]
 fn held_stream_writes_a_comment_after_15_seconds() {
-    use rusting_strata::serve::held;
+    use rusting_strata::server::http::held;
     use std::time::{Duration, Instant};
     let (mut out, mut last) = (Vec::new(), Instant::now());
     assert!(held(&mut out, &mut last) && out.is_empty());
@@ -2205,7 +2205,7 @@ fn held_stream_writes_a_comment_after_15_seconds() {
 /// a request that is not a stream gets nothing.
 #[test]
 fn a_running_prompt_keeps_the_stream_alive() {
-    use rusting_strata::serve::alive_every;
+    use rusting_strata::server::http::alive_every;
     use std::io::Read;
     use std::time::Duration;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2276,7 +2276,7 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
 /// `POST /v1/vram`'s body: MiB to bytes, null or no key for the margin each device loaded with, anything else refused.
 #[test]
 fn parses_vram_reserve() {
-    use rusting_strata::serve::vram_reserve_request as req;
+    use rusting_strata::server::http::vram_reserve_request as req;
     assert_eq!(req(br#"{"reserve_mib": 4096}"#).unwrap(), Some(4096 << 20));
     assert_eq!(req(br#"{"reserve_mib": 0}"#).unwrap(), Some(0));
     assert_eq!(req(br#"{"reserve_mib": null}"#).unwrap(), None);
@@ -2468,7 +2468,7 @@ fn chat_request_rejects_f32_overflow_underflow_and_endpoint_rounding() {
 /// slot state (501), and loaded GPU slots (200 with live `is_processing` and customer-key filtering).
 #[test]
 fn inline_slots_reply_matches_model_state_and_owner_filter() {
-    use rusting_strata::serve::{SlotSnapshot, Stats, inline_slots_reply};
+    use rusting_strata::server::http::{SlotSnapshot, Stats, inline_slots_reply};
     let admin = Who { name: "admin".into(), id: 0, admin: true };
     let owner7 = Who { name: "k7".into(), id: 7, admin: false };
     let owner9 = Who { name: "k9".into(), id: 9, admin: false };

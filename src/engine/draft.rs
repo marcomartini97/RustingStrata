@@ -1,7 +1,7 @@
 //! Speculative decoding for every model: something proposes the next tokens, the model reads them in one pass, and those
 //! the sampler would have picked anyway stay. A model only has to say how it reads them and how it goes back ([`Verify`]).
 use super::Drafted;
-use crate::{ngram::{NgramConfig, NgramDrafter}, ops::Sampler, tokenizer::Tokenizer};
+use crate::{engine::ngram::{NgramConfig, NgramDrafter}, cpu::ops::Sampler, text::tokenizer::Tokenizer};
 use anyhow::Result;
 
 /// A sequence that can read drafts and take some back.
@@ -23,7 +23,7 @@ pub fn agreed(draft: &[u32], eos: &[u32], mut right: impl FnMut(usize, u32) -> b
 /// How many tokens of `draft` the sampler takes, `logits[j]` being those before token `j`. When it has already drawn what
 /// follows them, that token too; otherwise the next pick is from `logits[n]`.
 pub fn check(draft: &[u32], logits: &[Vec<f32>], eos: &[u32], smp: &mut Sampler) -> (usize, Option<u32>) {
-    let top = |l: &[f32]| crate::ops::argmax(l) as u32;
+    let top = |l: &[f32]| crate::cpu::ops::argmax(l) as u32;
     if smp.is_greedy() { return (agreed(draft, eos, |j, d| top(&logits[j]) == d), None); }
     let mut other = None;
     let n = agreed(draft, &[], |j, d| {
@@ -189,7 +189,7 @@ impl Drafter {
     pub fn copy(&mut self, cfg: &NgramConfig, n_vocab: usize, tok: Option<&Tokenizer>) -> Result<()> {
         let mut cfg = NgramConfig { n_vocab, ..cfg.clone() };
         // They come and go with the time they take: not for replies that have to repeat exactly.
-        if cfg.auto && !crate::settings::get().fixed_experts { cfg.types = vec![crate::ngram::SpecType::NgramSimple]; }
+        if cfg.auto && !crate::settings::get().fixed_experts { cfg.types = vec![crate::engine::ngram::SpecType::NgramSimple]; }
         self.copies = if !cfg.is_enabled() { None } else {
             Some(Copies { asked: !cfg.auto, from: NgramDrafter::new(cfg, tok)?, drafts: (0, 0), len: Gate::default(), pays: Worth::default() })
         };
@@ -281,14 +281,14 @@ mod tests {
         let g = || Sampler::greedy();
         let (n, x) = run(&mut m, 1, &[2, 3, 7, 8], &[9], &mut g()).unwrap();
         assert_eq!((n, x.toks, m.toks.clone()), (2, vec![2, 3], vec![1, 2, 3]));
-        assert_eq!(crate::ops::argmax(&x.logits.unwrap()), 4);
+        assert_eq!(crate::cpu::ops::argmax(&x.logits.unwrap()), 4);
         // All of them, and none.
         assert_eq!(run(&mut m, 4, &[5, 6], &[9], &mut g()).unwrap().1.toks, [5, 6]);
         assert_eq!(run(&mut m, 7, &[1], &[9], &mut g()).unwrap().0, 0);
         assert_eq!(m.toks, [1, 2, 3, 4, 5, 6, 7]);
         // The end token is left for the next pick, or comes back as picked, but is never read.
         let (n, x) = run(&mut m, 8, &[9, 0], &[9], &mut g()).unwrap();
-        assert!(n == 0 && x.toks.is_empty() && crate::ops::argmax(&x.logits.unwrap()) == 9);
+        assert!(n == 0 && x.toks.is_empty() && crate::cpu::ops::argmax(&x.logits.unwrap()) == 9);
         // A token that may not come: neither from a draft nor as the next one.
         let (n, x) = run(&mut m, 1, &[2, 3], &[9], &mut Sampler { ban: Some(3), ..g() }).unwrap();
         assert!(n == 1 && x.logits.unwrap()[3] == f32::NEG_INFINITY && m.toks.ends_with(&[1, 2]));
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn ngrams_draft_what_followed_before() {
         let mut m = Counter { toks: (0..30).map(|i| i % 10).collect(), reads: 0 };
-        let cfg = NgramConfig { types: vec![crate::ngram::SpecType::NgramSimple], size_n: 3, draft_max: 5, n_vocab: 10, ..Default::default() };
+        let cfg = NgramConfig { types: vec![crate::engine::ngram::SpecType::NgramSimple], size_n: 3, draft_max: 5, n_vocab: 10, ..Default::default() };
         let mut ng = Drafter::default();
         ng.copy(&cfg, 10, None).unwrap();
         let x = ng.draft(&mut m, 0, 100, &[], &mut Sampler::greedy()).unwrap().expect("a repeated text gives drafts");
@@ -317,13 +317,13 @@ mod tests {
         for auto in [false, true] {
             let mut m = Counter::default();
             let mut d = Drafter::head(3);
-            let types = if auto { vec![] } else { vec![crate::ngram::SpecType::NgramSimple] };
+            let types = if auto { vec![] } else { vec![crate::engine::ngram::SpecType::NgramSimple] };
             d.copy(&NgramConfig { types, auto, size_n: 3, ..Default::default() }, 10, None).unwrap();
             let mut text = vec![1u32];
             while text.len() < 400 {
                 let x = d.draft(&mut m, *text.last().unwrap(), 100, &[], &mut Sampler::greedy()).unwrap().unwrap();
                 text.extend(&x.toks);
-                text.push(crate::ops::argmax(&x.logits.unwrap()) as u32);
+                text.push(crate::cpu::ops::argmax(&x.logits.unwrap()) as u32);
             }
             assert!(text.iter().enumerate().all(|(i, &t)| t == (i as u32 + 1) % 10));
             assert_eq!(m.toks, text[..text.len() - 1]);
@@ -368,7 +368,7 @@ mod tests {
         while text.len() < 400 {
             let x = h.draft(&mut m, *text.last().unwrap(), 100, &[], &mut Sampler::greedy()).unwrap().unwrap();
             text.extend(&x.toks);
-            text.push(crate::ops::argmax(&x.logits.unwrap()) as u32);
+            text.push(crate::cpu::ops::argmax(&x.logits.unwrap()) as u32);
         }
         assert!(text.iter().enumerate().all(|(i, &t)| t == (i as u32 + 1) % 10));
         assert_eq!(m.toks, text[..text.len() - 1]);

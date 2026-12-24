@@ -1,10 +1,10 @@
 //! Vision projector tests against the local Qwen3.5-2B mmproj. Skipped when the file is absent.
 
 mod common;
-use rusting_strata::gguf::Gguf;
-use rusting_strata::model::{Model, State};
-use rusting_strata::ops;
-use rusting_strata::tokenizer::Tokenizer;
+use rusting_strata::files::gguf::Gguf;
+use rusting_strata::models::qwen::host::{Model, State};
+use rusting_strata::cpu::ops;
+use rusting_strata::text::tokenizer::Tokenizer;
 use rusting_strata::vision::{PreprocessedImage, VisionProjector, expand_images};
 use std::path::{Path, PathBuf};
 
@@ -128,7 +128,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
     let (a, b) = (prompt(&format!("{hist}<|im_start|>assistant\n")), prompt(&format!("{turn2}<|im_start|>assistant\n")));
     let (keep_a, keep_b) = (prompt(hist).ids.len(), prompt(&turn2).ids.len());
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        let mut gm = rusting_strata::models::qwen::gpu::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
         let want = gm.prefill_image(&b, &embs).unwrap();
         assert_eq!(gm.prefill_image_with(&a, &embs, &[7], keep_a, &mut |_| Ok(())).unwrap().1, 0, "{name}");
         let (got, reused) = gm.prefill_image_with(&b, &embs, &[7], keep_b, &mut |_| Ok(())).unwrap();
@@ -168,7 +168,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_the_system_prompt() {
     assert!(a.ids.starts_with(&sys_ids) && a.images[0].start >= sys_ids.len());
     let keep = prompt(&format!("{sys}{user}"), n1).ids.len();
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        let mut gm = rusting_strata::models::qwen::gpu::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
         let want = gm.prefill_image(&b, std::slice::from_ref(&e2)).unwrap();
         assert_eq!(gm.prefill_image_cached_with(&a, std::slice::from_ref(&e1), &[7], sys_ids.len(), keep, &mut |_| Ok(())).unwrap().1, 0, "{name}");
         let (got, reused) = gm.prefill_image_cached_with(&b, std::slice::from_ref(&e2), &[8], sys_ids.len(), keep, &mut |_| Ok(())).unwrap();
@@ -209,7 +209,7 @@ fn qwen35_2b_gpu_image_prefill_matches_cpu() {
     let next = ops::argmax(&want) as u32;
     let want2 = m.step(&mut st, next);
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let mut gm = rusting_strata::models::qwen::gpu::GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
         for (w, got) in [(&want, gm.prefill_image(&pr, &embs).unwrap()), (&want2, gm.step(next).unwrap())] {
             let d = w.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
@@ -351,7 +351,7 @@ fn gemma4uv_image_forward() {
     if !Path::new(&path).exists() { eprintln!("skip: {path} missing"); return; }
     let g = Gguf::open(Path::new(&path)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(&g).unwrap();
+    let mut m = rusting_strata::models::gemma4::forward::Gemma4Model::new(&g).unwrap();
     let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
@@ -403,7 +403,7 @@ fn gemma4v_red_image_predicts_red() {
     };
     let g = Gguf::open(&model_path).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(&g).unwrap();
+    let mut m = rusting_strata::models::gemma4::forward::Gemma4Model::new(&g).unwrap();
     let img = image::RgbImage::from_pixel(128, 128, image::Rgb([200, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
@@ -491,17 +491,17 @@ fn inkling2v_red_image_predicts_red() {
     rusting_strata::engine::place(rusting_strata::engine::Place { share: Some("0.6,0.9"), plain_first: true, ..Default::default() });
     let g = Gguf::open(Path::new(&path)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, 2048).unwrap();
+    let mut m = rusting_strata::models::inkling2::forward::Inkling2Model::new_with_ctx(&g, 2048).unwrap();
     let img = image::RgbImage::from_pixel(160, 160, image::Rgb([220, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
     let feats = p.encode(&pre).unwrap();
     assert_eq!(feats.len(), nx * ny);
-    let mut msg = rusting_strata::chat::Msg::new("user", "What is the main color of this image? Answer with one word.");
+    let mut msg = rusting_strata::text::chat::Msg::new("user", "What is the main color of this image? Answer with one word.");
     msg.images = vec!["red.png".into()];
-    let rendered = rusting_strata::inkling2::chat::render_with_effort(&[msg], &[], "0");
-    let (before, after) = rendered.split_once(rusting_strata::chat::IMAGE_MARK).unwrap();
-    let pad = <rusting_strata::inkling2::Inkling2 as rusting_strata::engine::Arch>::image_tokens(&rusting_strata::inkling2::Inkling2, &tok).unwrap().unwrap().soft;
+    let rendered = rusting_strata::models::inkling2::chat::render_with_effort(&[msg], &[], "0");
+    let (before, after) = rendered.split_once(rusting_strata::text::chat::IMAGE_MARK).unwrap();
+    let pad = <rusting_strata::models::inkling2::Inkling2 as rusting_strata::engine::Arch>::image_tokens(&rusting_strata::models::inkling2::Inkling2, &tok).unwrap().unwrap().soft;
     let text = |t: &str| tok.encode(t).unwrap().into_iter().map(|t| (t, None)).collect::<Vec<(u32, Option<&[f32]>)>>();
     let seq = [text(before), feats.iter().map(|r| (pad, Some(&r[..]))).collect(), text(after)].concat();
     let logits = m.prefill_embds(&seq);

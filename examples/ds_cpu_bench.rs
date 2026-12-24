@@ -5,7 +5,7 @@
 //! Prints, per quant type: one-thread dot rate, the decode expert step (6 experts on one token) as three separate
 //! matvecs per expert and as two fused passes, and the prefill step (every expert of a chunk on its tokens).
 //! Set STRATA_BENCH_GAP_US=300 to idle 300 us before each timed run (the GPU part of a layer) and print the mean.
-use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
+use rusting_strata::tensor::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
 use rusting_strata::quant::GgmlType;
 use std::time::Instant;
 
@@ -55,13 +55,13 @@ fn main() {
         let bytes = USED as f64 * (2 * gb + db) as f64;
 
         // One thread, one matrix in L2: the kernel's own rate.
-        let xq = rusting_strata::cpu_moe::quantize_q8k(&x);
-        let dot = rusting_strata::cpu_moe::int_dot(ty).expect("no integer dot");
+        let xq = rusting_strata::cpu::moe::quantize_q8k(&x);
+        let dot = rusting_strata::cpu::moe::int_dot(ty).expect("no integer dot");
         let rb = ty.row_bytes(nn as u64);
         let rows = 256;
         let t = best(20, || { let mut s = 0f32; for i in 0..rows { s += dot(&g[i * rb..(i + 1) * rb], &xq); } std::hint::black_box(s); });
         println!("{}: 1-thread dot {:.2} GB/s ({:.0} ns/row of {nn})", ty.name(), (rows * rb) as f64 / t / 1e9, t / rows as f64 * 1e9);
-        if let Some(dot4) = rusting_strata::cpu_moe::int_dot4(ty) {
+        if let Some(dot4) = rusting_strata::cpu::moe::int_dot4(ty) {
             let t = best(20, || { let mut s = 0f32; for i in 0..rows { s += dot4(&g[i * rb..(i + 1) * rb], [&xq, &xq, &xq, &xq])[3]; } std::hint::black_box(s); });
             println!("{}: 1-thread dot4 {:.0} ns/row (4 activations)", ty.name(), t / rows as f64 * 1e9);
         }

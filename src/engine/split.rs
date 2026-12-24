@@ -1,7 +1,7 @@
 //! The layers of a model on several cards. A model does not take part in it: `Mat::load` puts `blk.N.*` on the card of
 //! layer N and the output matrix on the last one, and what a layer computes runs where its weights are.
-use crate::deepseek::mat::dev::Dev;
-use crate::gguf::Gguf;
+use crate::tensor::mat::dev::Dev;
+use crate::files::gguf::Gguf;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 

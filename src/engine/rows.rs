@@ -1,6 +1,6 @@
 //! The K or V rows of a sequence in host memory, in one of the `--kv` formats. A model's attention reads them with `unpack`,
 //! or gives the bytes to a kernel.
-use crate::{engine::kv::Parts, kv_turbo::{dequantize4, quantize4, rotate_forward, rotate_inverse}, ops::dot};
+use crate::{engine::kv::Parts, quant::kv_turbo::{dequantize4, quantize4, rotate_forward, rotate_inverse}, cpu::ops::dot};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 

@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{config::{LayerKind, ModelConfig}, gguf::Gguf, weights::{Tensor, Weights}};
+use rusting_strata::files::{config::{LayerKind, ModelConfig}, gguf::Gguf, weights::{Tensor, Weights}};
 
 fn w_str(b: &mut Vec<u8>, s: &str) {
     b.extend((s.len() as u64).to_le_bytes());

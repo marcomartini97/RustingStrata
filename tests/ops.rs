@@ -1,4 +1,4 @@
-use rusting_strata::ops::*;
+use rusting_strata::cpu::ops::*;
 
 #[test]
 fn rms() {

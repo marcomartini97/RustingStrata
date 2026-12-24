@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the DeepSeek-V4.1 template with tools (cases for src/chat.rs ds_tests) to tools/deepseek_ref/tpl_tools.json.
+"""Render the DeepSeek-V4.1 template with tools (cases for src/text/chat.rs ds_tests) to tools/deepseek_ref/tpl_tools.json.
 usage: render_tools.py chat_template.jinja   (the template is tokenizer.chat_template of the GGUF)"""
 import json, sys, jinja2
 def raise_exception(m): raise Exception(m)

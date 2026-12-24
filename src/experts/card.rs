@@ -1,7 +1,7 @@
 //! Experts of two matrices (`ungated`) on one GPU: those in VRAM, and those copied there for a chunk. They read their input
 //! from the GPU and leave the weighted sums there, so nothing waits for the GPU.
 use super::ungated::Shape;
-use crate::{backend::{Backend, Buf, GEMM_BM}, cuda::exl3::experts, deepseek::mat::{Mat, dev}, quant::GgmlType};
+use crate::{backend::{Backend, Buf, GEMM_BM, cuda::exl3::experts}, tensor::mat::{Mat, dev}, quant::GgmlType};
 use anyhow::{Context, Result, ensure};
 
 /// Hidden rows computed at once in a prompt chunk (64 MiB of 4096 floats).
@@ -45,7 +45,7 @@ fn exl3_job(dev: &dev::Dev, [up, down]: [u32; 2], pairs: Vec<(usize, f32)>) -> e
 
 /// Bytes an EXL3 expert takes in the staging buffer.
 fn exl3_bytes([up, down]: [&[u8]; 2]) -> usize {
-    crate::gguf::exl3_slice(down).map_or(usize::MAX / 2, |d| up.len() + down.len() - d.suh_off).next_multiple_of(256)
+    crate::files::gguf::exl3_slice(down).map_or(usize::MAX / 2, |d| up.len() + down.len() - d.suh_off).next_multiple_of(256)
 }
 
 /// Copy an EXL3 expert to byte `at` of `stage`, beside the kernels or in order with them.

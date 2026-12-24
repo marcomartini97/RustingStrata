@@ -3,7 +3,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
-use rusting_strata::cuda::Gpu;
+use rusting_strata::backend::cuda::Gpu;
 
 fn xs(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect() }
 

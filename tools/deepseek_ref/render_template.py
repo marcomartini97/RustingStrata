@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the DeepSeek-V4.1 chat template with jinja2 for the cases in src/chat.rs ds_tests.
+"""Render the DeepSeek-V4.1 chat template with jinja2 for the cases in src/text/chat.rs ds_tests.
 usage: render_template.py chat_template.jinja"""
 import json, sys, jinja2
 def raise_exception(m): raise Exception(m)

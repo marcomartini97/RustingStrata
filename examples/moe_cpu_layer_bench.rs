@@ -1,10 +1,10 @@
-//! CPU routed-expert step on a real GGUF: `cpu_moe::experts` for `k` random experts of every MoE layer in turn (the
+//! CPU routed-expert step on a real GGUF: `cpu::moe::experts` for `k` random experts of every MoE layer in turn (the
 //! decode worker's work for one token), timed per token with the bytes it read. Picks new experts every call, so the
 //! weights come from RAM (or the page cache), not from the CPU caches.
 //!     cargo run --release --example moe_cpu_layer_bench -- MODEL.gguf [experts per layer, default 6] [tokens, default 64]
 //! Set RAYON_NUM_THREADS to try other thread counts, and STRATA_BENCH_GAP_US=N to idle N us between layers (the GPU part).
-use rusting_strata::gguf::Gguf;
-use rusting_strata::model::Model;
+use rusting_strata::files::gguf::Gguf;
+use rusting_strata::models::qwen::host::Model;
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
@@ -41,21 +41,21 @@ fn main() -> anyhow::Result<()> {
             while sel.len() < k { let e = (next() % c.n_expert as u64) as usize; if !sel.iter().any(|s| s.0 == e) { sel.push((e, 0.1)); } }
             by += sel.iter().map(|s| bytes_of(il, s.0)).sum::<usize>();
             if let Some(gp) = gap { std::thread::sleep(gp); }
-            if std::env::var_os("BENCH_WARM").is_some() { std::hint::black_box(rusting_strata::cpu_moe::experts(&m, il, &h, &sel)); }
+            if std::env::var_os("BENCH_WARM").is_some() { std::hint::black_box(rusting_strata::cpu::moe::experts(&m, il, &h, &sel)); }
             let t = Instant::now();
             let ntok: usize = std::env::var("BENCH_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             let fused = std::env::var_os("BENCH_FUSED").is_some();
             let y = if ntok > 1 {
                 let hs: Vec<Vec<f32>> = (0..ntok).map(|t| h.iter().map(|v| v * (1.0 + t as f32 * 0.01)).collect()).collect();
                 let pairs: Vec<(usize, usize, f32)> = sel.iter().flat_map(|&(e, _)| (0..ntok).map(move |t| (t, e, 0.0))).collect();
-                rusting_strata::cpu_moe::expert_rows(&m, il, &hs, &pairs)
-            } else if fused { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) };
+                rusting_strata::cpu::moe::expert_rows(&m, il, &hs, &pairs)
+            } else if fused { rusting_strata::cpu::moe::experts_fused(&m, il, &h, &sel) } else { rusting_strata::cpu::moe::experts(&m, il, &h, &sel) };
             if std::env::var_os("BENCH_CHECK").is_some() {
                 let r = if ntok > 1 {
                     let hs: Vec<Vec<f32>> = (0..ntok).map(|t| h.iter().map(|v| v * (1.0 + t as f32 * 0.01)).collect()).collect();
                     let pairs: Vec<(usize, usize, f32)> = sel.iter().flat_map(|&(e, _)| (0..ntok).map(move |t| (t, e, 0.0))).collect();
-                    rusting_strata::cpu_moe::expert_rows_two_pass(&m, il, &hs, &pairs)
-                } else if fused { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) };
+                    rusting_strata::cpu::moe::expert_rows_two_pass(&m, il, &hs, &pairs)
+                } else if fused { rusting_strata::cpu::moe::experts(&m, il, &h, &sel) } else { rusting_strata::cpu::moe::experts_fused(&m, il, &h, &sel) };
                 assert!(y.len() == r.len() && y.iter().zip(&r).all(|(a, b)| a.to_bits() == b.to_bits()), "layer {il}: fused differs");
             }
             let dt = t.elapsed().as_nanos(); ns += dt;

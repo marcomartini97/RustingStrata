@@ -1,7 +1,7 @@
 mod common;
 
 use std::io::Write;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops};
+use rusting_strata::{files::gguf::Gguf, models::qwen::{gpu::GpuModel, host::{Model, State}}, cpu::ops};
 
 fn write_str(b: &mut Vec<u8>, s: &str) {
     b.extend_from_slice(&(s.len() as u64).to_le_bytes());

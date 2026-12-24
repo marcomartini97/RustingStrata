@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{cpu_moe, gguf::Gguf, model::Model};
+use rusting_strata::{cpu::moe, files::gguf::Gguf, models::qwen::host::Model};
 
 /// Integer Q8_K expert path matches the f32 reference within activation-quantization error, and is timed.
 #[test]
@@ -12,9 +12,9 @@ fn fast_experts_match_reference() {
     for il in [0, 17, m.cfg.n_layer - 1] {
         let sel = m.route(il, &h);
         let want = m.routed_experts(il, &h);
-        let mut got = cpu_moe::experts(&m, il, &h, &sel);
+        let mut got = moe::experts(&m, il, &h, &sel);
         let t0 = std::time::Instant::now();
-        for _ in 0..10 { got = cpu_moe::experts(&m, il, &h, &sel); }
+        for _ in 0..10 { got = moe::experts(&m, il, &h, &sel); }
         let dt = t0.elapsed() / 10;
         let num: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
         let den: f32 = want.iter().map(|b| b * b).sum();
@@ -35,13 +35,13 @@ fn experts_multi_matches_experts() {
     for il in [0, m.cfg.n_layer - 1] {
         // Token 2 routes like token 0; one token with nothing missed.
         let sels = vec![m.route(il, &hs[0]), m.route(il, &hs[1]), m.route(il, &hs[0])];
-        let want: Vec<Vec<f32>> = hs.iter().zip(&sels).map(|(h, s)| cpu_moe::experts(&m, il, h, s)).collect();
-        assert_eq!(cpu_moe::experts_multi(&m, il, &hs, &sels), want, "layer {il}");
+        let want: Vec<Vec<f32>> = hs.iter().zip(&sels).map(|(h, s)| moe::experts(&m, il, h, s)).collect();
+        assert_eq!(moe::experts_multi(&m, il, &hs, &sels), want, "layer {il}");
         let none = vec![sels[0].clone(), vec![], sels[1].clone()];
-        let got = cpu_moe::experts_multi(&m, il, &hs, &none);
+        let got = moe::experts_multi(&m, il, &hs, &none);
         assert_eq!(got[0], want[0], "layer {il}");
         assert!(got[1].iter().all(|&v| v == 0.0), "layer {il}");
-        assert_eq!(got[2], cpu_moe::experts(&m, il, &hs[2], &sels[1]), "layer {il}");
+        assert_eq!(got[2], moe::experts(&m, il, &hs[2], &sels[1]), "layer {il}");
     }
 }
 
@@ -58,9 +58,9 @@ fn kernel_throughput() {
         let x: Vec<f32> = (0..t.cols).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
         let mut y = vec![0f32; t.rows];
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        pool.install(|| for _ in 0..3 { cpu_moe::matvec(&t, &x, &mut y) });
+        pool.install(|| for _ in 0..3 { moe::matvec(&t, &x, &mut y) });
         let t0 = std::time::Instant::now();
-        pool.install(|| for _ in 0..50 { cpu_moe::matvec(&t, &x, &mut y) });
+        pool.install(|| for _ in 0..50 { moe::matvec(&t, &x, &mut y) });
         let s = t0.elapsed().as_secs_f64() / 50.0;
         eprintln!("{name} {}: {:.1} us, {:.2} Gweights/s", t.ty.name(), s * 1e6, (t.rows * t.cols) as f64 / s / 1e9);
     }

@@ -3,7 +3,7 @@
 
     tools/kld_compare.py a.bin b.bin [--quiet]
 
-The file (written by `log_probs` in src/main.rs) is llama-perplexity's: `_logits_`, `n`, `n_vocab`, `n_chunks`
+The file (written by `log_probs` in src/cli/main.rs) is llama-perplexity's: `_logits_`, `n`, `n_vocab`, `n_chunks`
 (u32 each), the `n_chunks * n` token ids (u32), then one row per scored position: the row's scale and offset (two
 f32, as their u16 halves) and `n_vocab` u16 values, `logp(v) = offset + q(v) * scale` after dequantization. Two
 builds of the engine that run the same kernels write byte-identical files; a kernel whose sums are reordered moves

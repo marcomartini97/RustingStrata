@@ -4,7 +4,7 @@
 # Usage: python -I tools/gen_tekken_fixture.py <nemochonk.gguf> > tests/fixtures/tekken-tokenizer.gguf
 #
 # Kept: the 1000 control tokens and the 256 byte tokens at their real ids (0 to 1255), then every other token whose
-# byte-level text occurs inside a string literal of the tests in src/nemochonk/chat.rs, in vocabulary order but
+# byte-level text occurs inside a string literal of the tests in src/models/nemochonk/chat.rs, in vocabulary order but
 # renumbered from 1256, and the merges among the kept tokens in their order. Every token BPE builds on the way to a
 # piece is a substring of that piece, so the tests' strings tokenize to the same pieces as with the full vocabulary
 # (the ids of the ordinary tokens differ). Only tokenizer keys are written; no tensors.
@@ -12,7 +12,7 @@ import re
 import struct
 import sys
 
-SRC = "src/nemochonk/chat.rs"
+SRC = "src/models/nemochonk/chat.rs"
 
 
 def read_meta(path):

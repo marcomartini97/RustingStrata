@@ -1,6 +1,6 @@
 //! The sandbox with a real container. Needs docker; pulls `alpine:3.21` if it is missing. Skipped, with a note, when
 //! docker does not answer.
-use rusting_strata::sandbox::{answer, delete, read, run, setup, status, workspace};
+use rusting_strata::server::sandbox::{answer, delete, read, run, setup, status, workspace};
 use serde_json::json;
 use std::time::{Duration, Instant};
 

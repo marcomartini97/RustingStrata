@@ -1,6 +1,6 @@
 //! What a reply is held to besides sampling: the thinking budget, a required tool call and the request's grammar.
 use super::{Arch, Part, Reply, reply::Sink};
-use crate::{ops::Sampler, serve::ChatRequest, tokenizer::Tokenizer};
+use crate::{cpu::ops::Sampler, server::http::ChatRequest, text::tokenizer::Tokenizer};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 
@@ -26,7 +26,7 @@ pub struct Steer {
     budget: usize,
     think_n: usize,
     call: Option<Vec<u32>>,
-    args: Option<crate::grammar::Constraint>,
+    args: Option<crate::text::grammar::Constraint>,
     ban: Option<u32>,
     queue: VecDeque<u32>,
     marks: Marks,
@@ -57,8 +57,8 @@ impl Steer {
             Some(p) => format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {p}}}}}"#),
             None => r#"{"type": "json_object"}"#.into(),
         };
-        let g = crate::grammar::response_format(&serde_json::from_str(&rf)?)?.context("tool arguments grammar")?;
-        s.args = crate::grammar::Constraint::of(&[], Some(std::sync::Arc::new(g)), tok)?;
+        let g = crate::text::grammar::response_format(&serde_json::from_str(&rf)?)?.context("tool arguments grammar")?;
+        s.args = crate::text::grammar::Constraint::of(&[], Some(std::sync::Arc::new(g)), tok)?;
         s.call = Some(call);
         Ok(s)
     }
@@ -126,7 +126,7 @@ impl Decoder {
         if self.smp.think_temp.is_some() || self.smp.answer_temp.is_some() { self.smp.temp = self.smp.phase_temp(part == Part::Think, self.temp); }
         let t = match self.steer.next(self.n, part, logits) {
             Some(t) => { self.smp.note(t as usize); t }
-            None => self.smp.pick(logits).unwrap_or_else(|_| crate::ops::argmax(logits)) as u32,
+            None => self.smp.pick(logits).unwrap_or_else(|_| crate::cpu::ops::argmax(logits)) as u32,
         };
         self.take(tok, t, out)
     }
@@ -135,7 +135,7 @@ impl Decoder {
     pub fn take(&mut self, tok: &Tokenizer, t: u32, out: &mut Sink) -> Took {
         if self.eos.contains(&t) { return Took::End; }
         self.n += 1;
-        crate::term::decoded(1);
+        crate::app::term::decoded(1);
         let was = self.reply.part();
         if !self.reply.push(tok, t, out) { return Took::Stopped; }
         self.steer.took(t, was, self.reply.part(), &mut self.smp);

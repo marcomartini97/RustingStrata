@@ -2,7 +2,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, Buf, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
-use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
+use rusting_strata::{files::{gguf::Gguf, weights::{Tensor, Weights}}, quant::GgmlType};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -75,7 +75,7 @@ fn dequant_and_gemv_match_reference_for_every_type() {
 #[test]
 fn modern_cuda_parity() {
     if std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| !v.trim().is_empty() && !v.to_ascii_lowercase().contains("cuda")) { return; }
-    let open = |width| match rusting_strata::cuda::Gpu::with_vector_width(0, Some(width)) {
+    let open = |width| match rusting_strata::backend::cuda::Gpu::with_vector_width(0, Some(width)) {
         Ok(g) => Some(g),
         Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: cuda: {e:#}"); None }
         Err(e) => panic!("{e:#}"),
@@ -474,7 +474,7 @@ fn gemm_matches_reference_for_every_type() {
             let mut wr = vec![0f32; t.cols];
             let mut want = vec![0f32; m * rows];
             // The path this backend's launcher takes: int8 needs the type policy *and* the arch (sm_70 CUDA has no
-            // int8 tensor cores) *and* 16-byte aligned q8 rows (src/cuda/mod.rs:342).
+            // int8 tensor cores) *and* 16-byte aligned q8 rows (src/backend/cuda/mod.rs:342).
             let int8 = gpu.mmq(t.ty) && t.cols % 128 == 0;
             // CUDA's `__float2half` rounds f16 operands, this Vulkan driver's `OpFConvert` truncates (f16tz).
             // Where the two disagree on this tensor's operands the two f16 GEMMs multiply different numbers.
@@ -1144,7 +1144,7 @@ fn ssm_gates_match_across_backends() {
 
 #[test]
 fn norm_rope_and_gate_ops_match_cpu() {
-    use rusting_strata::ops;
+    use rusting_strata::cpu::ops;
     // Measurement only (M2-T7): relative error against the CPU reference and the differing bits from
     // the first backend, per operation. The assertions below are unchanged.
     let mut seen: std::collections::HashMap<&'static str, Vec<u32>> = std::collections::HashMap::new();
@@ -1331,7 +1331,7 @@ fn argmax_rows_matches_ops_argmax() {
         let dout = gpu.zeros::<i32>(4).unwrap();
         gpu.argmax_rows(dx.addr(), n, 4, dout.addr()).unwrap();
         let got = down::<i32>(gpu, &dout);
-        let want: Vec<i32> = x.chunks(n).map(|r| rusting_strata::ops::argmax(r) as i32).collect();
+        let want: Vec<i32> = x.chunks(n).map(|r| rusting_strata::cpu::ops::argmax(r) as i32).collect();
         assert_eq!(got, want);
         assert_eq!(want[1..], [1000, n as i32 - 1, 77]);
     }
@@ -1354,8 +1354,8 @@ fn router_topk_matches_ops_top_k() {
         let (ids, w) = (down::<i32>(gpu, &dids), down::<f32>(gpu, &dw));
         for r in 0..t {
             let mut p = x[r * n..(r + 1) * n].to_vec();
-            rusting_strata::ops::softmax(&mut p);
-            let want = rusting_strata::ops::top_k(&p, k);
+            rusting_strata::cpu::ops::softmax(&mut p);
+            let want = rusting_strata::cpu::ops::top_k(&p, k);
             assert_eq!(ids[r * k..(r + 1) * k].iter().map(|&i| i as usize).collect::<Vec<_>>(), want, "token {r}");
             let s: f32 = want.iter().map(|&i| p[i]).sum();
             for (j, &i) in want.iter().enumerate() { assert!((w[r * k + j] - p[i] / s * 2.5).abs() < 1e-5, "token {r} {j}"); }
@@ -1366,8 +1366,8 @@ fn router_topk_matches_ops_top_k() {
         let mut wmax = 0f32;
         for r in 0..t {
             let mut p = x[r * n..(r + 1) * n].to_vec();
-            rusting_strata::ops::softmax(&mut p);
-            let want = rusting_strata::ops::top_k(&p, k);
+            rusting_strata::cpu::ops::softmax(&mut p);
+            let want = rusting_strata::cpu::ops::top_k(&p, k);
             let s: f32 = want.iter().map(|&i| p[i]).sum();
             for (j, &i) in want.iter().enumerate() { wmax = wmax.max((w[r * k + j] - p[i] / s * 2.5).abs()); }
         }
@@ -1408,7 +1408,7 @@ fn moe_combine_ungated_shared_multitoken() {
 /// Vulkan an unanswered request then ends in an error, not a hang (CUDA traps, which kills the context).
 #[test]
 fn moe_mailbox_round_trip() {
-    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK, REQ, SKIP};
+    use rusting_strata::cpu::worker::{DONE, IDS, Mailbox, NTOK, REQ, SKIP};
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         eprintln!("backend {bk}");
@@ -1420,7 +1420,7 @@ fn moe_mailbox_round_trip() {
         let table = [5, -1, 2, -1];
         let wts: Vec<f32> = logits.chunks(k).zip(ids.chunks(k)).flat_map(|(l, id)| {
             let mut p = l.to_vec();
-            rusting_strata::ops::softmax(&mut p);
+            rusting_strata::cpu::ops::softmax(&mut p);
             id.iter().map(move |&i| p[i as usize]).collect::<Vec<_>>()
         }).collect();
         let (h, ye, sh, sg, x0) = (xs(n * t), xs(k * t * n), xs(n * t), [0.3f32, -0.7], xs(n * t));
@@ -1567,7 +1567,7 @@ fn moe_mailbox_round_trip() {
 #[test]
 #[ignore]
 fn moe_mailbox_stress_10k() {
-    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK};
+    use rusting_strata::cpu::worker::{DONE, IDS, Mailbox, NTOK};
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         if !gpu.moe_explicit_handoff() { continue; }
@@ -1579,7 +1579,7 @@ fn moe_mailbox_stress_10k() {
         let table = [5, -1, 2, -1];
         let wts: Vec<f32> = logits.chunks(k).zip(ids.chunks(k)).flat_map(|(l, id)| {
             let mut p = l.to_vec();
-            rusting_strata::ops::softmax(&mut p);
+            rusting_strata::cpu::ops::softmax(&mut p);
             id.iter().map(move |&i| p[i as usize]).collect::<Vec<_>>()
         }).collect();
         let h: Vec<f32> = (0..n * t).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();

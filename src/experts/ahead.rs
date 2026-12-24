@@ -4,7 +4,7 @@
 //! runs; its hidden state has to stay on the GPU. Whatever reads from the GPU has to `serve` all layers first, or it
 //! would wait for a GPU that waits.
 use super::{Table, ungated::Shape};
-use crate::{backend::{Backend, Buf}, cpu_worker::{DONE, IDS, REQ, SKIP}, deepseek::mat::dev, quant::GgmlType};
+use crate::{backend::{Backend, Buf}, cpu::worker::{DONE, IDS, REQ, SKIP}, tensor::mat::dev, quant::GgmlType};
 use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};

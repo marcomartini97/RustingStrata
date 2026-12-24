@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{files::gguf::Gguf, models::qwen::{gpu::GpuModel, host::{Model, State}}, cpu::ops, text::tokenizer::Tokenizer};
 
 /// GPU forward matches the CPU reference per position, with all routed experts on the CPU and with the default placement.
 #[test]
@@ -124,7 +124,7 @@ fn mtp_draft_matches_reference() {
 }
 
 fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
-    use rusting_strata::model::Mtp;
+    use rusting_strata::models::qwen::host::Mtp;
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(m, gpu, 256, 0, usize::MAX / 2, 1).unwrap();
@@ -151,7 +151,7 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
 /// token with its own hidden state before it, and the final draft gets the GPU's last hidden state.
 #[test]
 fn mtp_draft_after_prefill_matches_reference() {
-    use rusting_strata::model::Mtp;
+    use rusting_strata::models::qwen::host::Mtp;
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
@@ -454,7 +454,7 @@ fn qwen4_max_rows_match_single() {
     let g = Gguf::open(&p).unwrap();
     let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let n = rusting_strata::gpu_model::step_rows_max();
+    let n = rusting_strata::models::qwen::gpu::step_rows_max();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village", "2 + 2 =",
                                   "The quick brown fox", "import numpy as np\n", "Water boils at", "My favourite colour is"]
         .iter().cycle().take(n).enumerate().map(|(i, s)| tok.encode(&format!("{i}. {s}")).unwrap()).collect();
@@ -545,7 +545,7 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
 /// matches plain greedy token sequences bit-for-bit across both N-gram hits and MTP fallbacks.
 #[test]
 fn hybrid_spec_matches_greedy() {
-    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::engine::ngram::{NgramConfig, NgramDrafter, SpecType};
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
@@ -937,7 +937,7 @@ fn split_matches_single() {
         let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
         for bk in ["cuda", "vulkan"] {
             let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-                Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+                Some(match bk { "cuda" => Box::new(rusting_strata::backend::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::backend::vulkan::Vk::new(0).ok()?) })
             };
             let Some(one) = open() else { continue };
             let run = |gm: &mut GpuModel| -> Vec<Vec<f32>> {
@@ -1046,8 +1046,8 @@ fn slots_match_single() {
     let plan: [&[usize]; 6] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2], &[1]];
     let open = |bk: &str| -> Option<Box<dyn rusting_strata::backend::Backend>> {
         match bk {
-            "cuda" => rusting_strata::cuda::Gpu::new(0).ok().map(|g| Box::new(g) as _),
-            _ => rusting_strata::vulkan::Vk::new(0).ok().map(|g| Box::new(g) as _),
+            "cuda" => rusting_strata::backend::cuda::Gpu::new(0).ok().map(|g| Box::new(g) as _),
+            _ => rusting_strata::backend::vulkan::Vk::new(0).ok().map(|g| Box::new(g) as _),
         }
     };
     // All experts on the CPU, then the default placement, then the layers split in two parts (on the same GPU).
@@ -1323,7 +1323,7 @@ fn batch_speed() {
             for _ in 0..20 { gm.step_batch(&rows).unwrap(); }
             let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
             eprintln!("batch_speed {bk}: {n} rows {ms:.2} ms a step, {:.0} tok/s", n as f64 * 1e3 / ms);
-            if n <= rusting_strata::gpu_model::STEP_ROWS {
+            if n <= rusting_strata::models::qwen::gpu::STEP_ROWS {
                 gm.step_rows(&rows).unwrap();
                 let t = std::time::Instant::now();
                 for _ in 0..20 { gm.step_rows(&rows).unwrap(); }
@@ -1381,7 +1381,7 @@ fn slot_kv_grows() {
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
-    let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
+    let g = Gguf::open_with_moe_options(&p, rusting_strata::files::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
     let m = Model::exact(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
@@ -1390,7 +1390,7 @@ fn split_batch_matches_one_part() {
     rusting_strata::settings::update(|s| s.expert_mb = Some(0));
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-            Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+            Some(match bk { "cuda" => Box::new(rusting_strata::backend::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::backend::vulkan::Vk::new(0).ok()?) })
         };
         let Some(one) = open() else { continue };
         let run = |gm: &mut GpuModel| -> Vec<(u32, Vec<f32>)> {
